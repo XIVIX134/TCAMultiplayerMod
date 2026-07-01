@@ -12,6 +12,8 @@ namespace TCAMultiplayer.Protocol
     public static class PacketSerializer
     {
         private const int MaxPlayerCount = 8;
+        private const int MaxCampaignObjectiveCount = 64;
+        private const int MaxCampaignStrategicTargetCount = 128;
         private const int MaxManifestBytes = 1024 * 1024; // 1 MB
         private const int MaxModSyncChunkBytes = 64 * 1024;
         private const string Tag = "[PacketSerializer]";
@@ -247,6 +249,8 @@ namespace TCAMultiplayer.Protocol
                 w.Write(packet.MaxCriticalHits);
                 w.Write(packet.HitColliderPath ?? "");
                 w.Write(packet.WeaponCategory);
+                w.Write(packet.VictimCampaignEntityId);
+                w.Write(packet.AttackerCampaignEntityId);
                 return ms.ToArray();
             }
         }
@@ -296,6 +300,14 @@ namespace TCAMultiplayer.Protocol
                 // Backward compat: explicit weapon category was appended last.
                 if (r.BaseStream.Position < r.BaseStream.Length)
                     packet.WeaponCategory = r.ReadByte();
+
+                // Backward compat: campaign entity IDs were appended after the
+                // peer-only damage fields.
+                if (r.BaseStream.Position + sizeof(uint) * 2 <= r.BaseStream.Length)
+                {
+                    packet.VictimCampaignEntityId = r.ReadUInt32();
+                    packet.AttackerCampaignEntityId = r.ReadUInt32();
+                }
 
                 return packet;
             });
@@ -923,6 +935,355 @@ namespace TCAMultiplayer.Protocol
         }
 
         // ═══════════════════════════════════════════════════════════
+        //  Campaign PvE packets (84-91)
+        // ═══════════════════════════════════════════════════════════
+
+        public static byte[] SerializeCampaignMissionSelect(CampaignMissionSelectPacket packet)
+        {
+            using (var ms = new MemoryStream())
+            using (var w = new BinaryWriter(ms))
+            {
+                w.Write(packet.CampaignName ?? "");
+                w.Write(packet.CampaignMissionName ?? "");
+                w.Write(packet.ArenaMissionName ?? "");
+                w.Write(packet.MapName ?? "");
+                w.Write(packet.DisplayName ?? "");
+                w.Write(packet.CampaignDisplayName ?? "");
+                w.Write(packet.ArenaDisplayName ?? "");
+                return ms.ToArray();
+            }
+        }
+
+        public static CampaignMissionSelectPacket DeserializeCampaignMissionSelect(byte[] data)
+        {
+            return SafeRead(data, 7, nameof(CampaignMissionSelectPacket), r => new CampaignMissionSelectPacket
+            {
+                CampaignName = r.ReadString(),
+                CampaignMissionName = r.ReadString(),
+                ArenaMissionName = r.ReadString(),
+                MapName = r.ReadString(),
+                DisplayName = r.ReadString(),
+                CampaignDisplayName = r.ReadString(),
+                ArenaDisplayName = r.ReadString()
+            });
+        }
+
+        public static byte[] SerializeCampaignMissionStart(CampaignMissionStartPacket packet)
+        {
+            using (var ms = new MemoryStream())
+            using (var w = new BinaryWriter(ms))
+            {
+                w.Write(packet.CampaignName ?? "");
+                w.Write(packet.CampaignMissionName ?? "");
+                w.Write(packet.ArenaMissionName ?? "");
+                w.Write(packet.MapName ?? "");
+                w.Write(packet.PlayerFaction ?? "");
+                w.Write(packet.HomeBase ?? "");
+                w.Write(packet.RecommendedAircraft ?? "");
+                w.Write(packet.RecommendedLoadout ?? "");
+                w.Write(packet.RecommendedAmmoBelt ?? "");
+                w.Write(packet.StartTimeHours);
+                w.Write(packet.TimePasses);
+                return ms.ToArray();
+            }
+        }
+
+        public static CampaignMissionStartPacket DeserializeCampaignMissionStart(byte[] data)
+        {
+            return SafeRead(data, 14, nameof(CampaignMissionStartPacket), r => new CampaignMissionStartPacket
+            {
+                CampaignName = r.ReadString(),
+                CampaignMissionName = r.ReadString(),
+                ArenaMissionName = r.ReadString(),
+                MapName = r.ReadString(),
+                PlayerFaction = r.ReadString(),
+                HomeBase = r.ReadString(),
+                RecommendedAircraft = r.ReadString(),
+                RecommendedLoadout = r.ReadString(),
+                RecommendedAmmoBelt = r.ReadString(),
+                StartTimeHours = r.ReadSingle(),
+                TimePasses = r.ReadBoolean()
+            });
+        }
+
+        public static byte[] SerializeCampaignRuntimeSnapshot(CampaignRuntimeSnapshotPacket packet)
+        {
+            using (var ms = new MemoryStream())
+            using (var w = new BinaryWriter(ms))
+            {
+                w.Write(packet.Sequence);
+                w.Write(packet.TicketsBlue);
+                w.Write(packet.TicketsRed);
+                w.Write(packet.PilotsAvailable);
+                w.Write(packet.IsMissionComplete);
+                w.Write(packet.CompletionReason);
+
+                var objectives = packet.Objectives ?? Array.Empty<CampaignObjectiveState>();
+                int objectiveCount = Math.Min(objectives.Length, MaxCampaignObjectiveCount);
+                w.Write(objectiveCount);
+                for (int i = 0; i < objectiveCount; i++)
+                {
+                    w.Write(objectives[i].ObjectiveName ?? "");
+                    w.Write(objectives[i].Completed);
+                    w.Write(objectives[i].Failed);
+                }
+
+                var targets = packet.StrategicTargets ?? Array.Empty<CampaignStrategicTargetState>();
+                int targetCount = Math.Min(targets.Length, MaxCampaignStrategicTargetCount);
+                w.Write(targetCount);
+                for (int i = 0; i < targetCount; i++)
+                {
+                    w.Write(targets[i].TargetName ?? "");
+                    w.Write(targets[i].FactionName ?? "");
+                    w.Write(targets[i].Coalition);
+                    w.Write(targets[i].Strength);
+                    w.Write(targets[i].StrengthMax);
+                    w.Write(targets[i].Supply);
+                    w.Write(targets[i].IsDisabled);
+                    w.Write(targets[i].IsBeingCaptured);
+                }
+
+                return ms.ToArray();
+            }
+        }
+
+        public static CampaignRuntimeSnapshotPacket DeserializeCampaignRuntimeSnapshot(byte[] data)
+        {
+            return SafeRead(data, 26, nameof(CampaignRuntimeSnapshotPacket), r =>
+            {
+                var packet = new CampaignRuntimeSnapshotPacket
+                {
+                    Sequence = r.ReadUInt32(),
+                    TicketsBlue = r.ReadInt32(),
+                    TicketsRed = r.ReadInt32(),
+                    PilotsAvailable = r.ReadInt32(),
+                    IsMissionComplete = r.ReadBoolean(),
+                    CompletionReason = r.ReadByte()
+                };
+
+                int objectiveCount = r.ReadInt32();
+                if (objectiveCount < 0 || objectiveCount > MaxCampaignObjectiveCount)
+                {
+                    LogWarning($"{Tag} Invalid objective count in CampaignRuntimeSnapshot: {objectiveCount}");
+                    packet.Objectives = Array.Empty<CampaignObjectiveState>();
+                    packet.StrategicTargets = Array.Empty<CampaignStrategicTargetState>();
+                    return packet;
+                }
+
+                packet.Objectives = new CampaignObjectiveState[objectiveCount];
+                for (int i = 0; i < objectiveCount; i++)
+                {
+                    packet.Objectives[i] = new CampaignObjectiveState
+                    {
+                        ObjectiveName = r.ReadString(),
+                        Completed = r.ReadBoolean(),
+                        Failed = r.ReadBoolean()
+                    };
+                }
+
+                int targetCount = r.ReadInt32();
+                if (targetCount < 0 || targetCount > MaxCampaignStrategicTargetCount)
+                {
+                    LogWarning($"{Tag} Invalid target count in CampaignRuntimeSnapshot: {targetCount}");
+                    packet.StrategicTargets = Array.Empty<CampaignStrategicTargetState>();
+                    return packet;
+                }
+
+                packet.StrategicTargets = new CampaignStrategicTargetState[targetCount];
+                for (int i = 0; i < targetCount; i++)
+                {
+                    packet.StrategicTargets[i] = new CampaignStrategicTargetState
+                    {
+                        TargetName = r.ReadString(),
+                        FactionName = r.ReadString(),
+                        Coalition = r.ReadByte(),
+                        Strength = r.ReadSingle(),
+                        StrengthMax = r.ReadSingle(),
+                        Supply = r.ReadInt32(),
+                        IsDisabled = r.ReadBoolean(),
+                        IsBeingCaptured = r.ReadBoolean()
+                    };
+                }
+
+                return packet;
+            });
+        }
+
+        public static byte[] SerializeCampaignObjectiveEvent(CampaignObjectiveEventPacket packet)
+        {
+            using (var ms = new MemoryStream())
+            using (var w = new BinaryWriter(ms))
+            {
+                w.Write(packet.ObjectiveName ?? "");
+                w.Write(packet.DisplayName ?? "");
+                w.Write(packet.Completed);
+                w.Write(packet.Failed);
+                w.Write(packet.IsPrimary);
+                return ms.ToArray();
+            }
+        }
+
+        public static CampaignObjectiveEventPacket DeserializeCampaignObjectiveEvent(byte[] data)
+        {
+            return SafeRead(data, 5, nameof(CampaignObjectiveEventPacket), r => new CampaignObjectiveEventPacket
+            {
+                ObjectiveName = r.ReadString(),
+                DisplayName = r.ReadString(),
+                Completed = r.ReadBoolean(),
+                Failed = r.ReadBoolean(),
+                IsPrimary = r.ReadBoolean()
+            });
+        }
+
+        public static byte[] SerializeCampaignAttritionEvent(CampaignAttritionEventPacket packet)
+        {
+            using (var ms = new MemoryStream())
+            using (var w = new BinaryWriter(ms))
+            {
+                w.Write(packet.Coalition);
+                w.Write(packet.Damage);
+                w.Write(packet.CurrentTickets);
+                w.Write(packet.MaxTickets);
+                return ms.ToArray();
+            }
+        }
+
+        public static CampaignAttritionEventPacket DeserializeCampaignAttritionEvent(byte[] data)
+        {
+            return SafeRead(data, 13, nameof(CampaignAttritionEventPacket), r => new CampaignAttritionEventPacket
+            {
+                Coalition = r.ReadByte(),
+                Damage = r.ReadInt32(),
+                CurrentTickets = r.ReadInt32(),
+                MaxTickets = r.ReadInt32()
+            });
+        }
+
+        public static byte[] SerializeCampaignStrategicTargetEvent(CampaignStrategicTargetEventPacket packet)
+        {
+            using (var ms = new MemoryStream())
+            using (var w = new BinaryWriter(ms))
+            {
+                w.Write(packet.TargetName ?? "");
+                w.Write(packet.DisplayName ?? "");
+                w.Write(packet.FactionName ?? "");
+                w.Write(packet.Coalition);
+                w.Write(packet.EventType);
+                w.Write(packet.Strength);
+                w.Write(packet.StrengthMax);
+                w.Write(packet.Supply);
+                w.Write(packet.IsDisabled);
+                w.Write(packet.IsBeingCaptured);
+                return ms.ToArray();
+            }
+        }
+
+        public static CampaignStrategicTargetEventPacket DeserializeCampaignStrategicTargetEvent(byte[] data)
+        {
+            return SafeRead(data, 19, nameof(CampaignStrategicTargetEventPacket), r => new CampaignStrategicTargetEventPacket
+            {
+                TargetName = r.ReadString(),
+                DisplayName = r.ReadString(),
+                FactionName = r.ReadString(),
+                Coalition = r.ReadByte(),
+                EventType = r.ReadByte(),
+                Strength = r.ReadSingle(),
+                StrengthMax = r.ReadSingle(),
+                Supply = r.ReadInt32(),
+                IsDisabled = r.ReadBoolean(),
+                IsBeingCaptured = r.ReadBoolean()
+            });
+        }
+
+        public static byte[] SerializeCampaignMissionComplete(CampaignMissionCompletePacket packet)
+        {
+            using (var ms = new MemoryStream())
+            using (var w = new BinaryWriter(ms))
+            {
+                w.Write(packet.Success);
+                w.Write(packet.Reason);
+                w.Write(packet.TicketsBlue);
+                w.Write(packet.TicketsRed);
+                w.Write(packet.PilotsAvailable);
+                return ms.ToArray();
+            }
+        }
+
+        public static CampaignMissionCompletePacket DeserializeCampaignMissionComplete(byte[] data)
+        {
+            return SafeRead(data, 14, nameof(CampaignMissionCompletePacket), r => new CampaignMissionCompletePacket
+            {
+                Success = r.ReadBoolean(),
+                Reason = r.ReadByte(),
+                TicketsBlue = r.ReadInt32(),
+                TicketsRed = r.ReadInt32(),
+                PilotsAvailable = r.ReadInt32()
+            });
+        }
+
+        public static byte[] SerializeCampaignEntityState(CampaignEntityStatePacket packet)
+        {
+            using (var ms = new MemoryStream())
+            using (var w = new BinaryWriter(ms))
+            {
+                w.Write(packet.EntityId);
+                w.Write(packet.EntityType);
+                w.Write(packet.SequenceNumber);
+                w.Write(packet.DataName ?? "");
+                w.Write(packet.FactionName ?? "");
+                w.Write(packet.Coalition);
+                w.Write(packet.PosX);
+                w.Write(packet.PosY);
+                w.Write(packet.PosZ);
+                w.Write(packet.RotX);
+                w.Write(packet.RotY);
+                w.Write(packet.RotZ);
+                w.Write(packet.RotW);
+                w.Write(packet.VelX);
+                w.Write(packet.VelY);
+                w.Write(packet.VelZ);
+                w.Write(packet.AngVelX);
+                w.Write(packet.AngVelY);
+                w.Write(packet.AngVelZ);
+                w.Write(packet.Flags);
+                w.Write(packet.Timestamp);
+                w.Write(packet.IsAlive);
+                w.Write(packet.Destroyed);
+                return ms.ToArray();
+            }
+        }
+
+        public static CampaignEntityStatePacket DeserializeCampaignEntityState(byte[] data)
+        {
+            return SafeRead(data, 75, nameof(CampaignEntityStatePacket), r => new CampaignEntityStatePacket
+            {
+                EntityId = r.ReadUInt32(),
+                EntityType = r.ReadByte(),
+                SequenceNumber = r.ReadUInt32(),
+                DataName = r.ReadString(),
+                FactionName = r.ReadString(),
+                Coalition = r.ReadByte(),
+                PosX = r.ReadDouble(),
+                PosY = r.ReadDouble(),
+                PosZ = r.ReadDouble(),
+                RotX = r.ReadSingle(),
+                RotY = r.ReadSingle(),
+                RotZ = r.ReadSingle(),
+                RotW = r.ReadSingle(),
+                VelX = r.ReadSingle(),
+                VelY = r.ReadSingle(),
+                VelZ = r.ReadSingle(),
+                AngVelX = r.ReadSingle(),
+                AngVelY = r.ReadSingle(),
+                AngVelZ = r.ReadSingle(),
+                Flags = r.ReadByte(),
+                Timestamp = r.ReadSingle(),
+                IsAlive = r.ReadBoolean(),
+                Destroyed = r.ReadBoolean()
+            });
+        }
+
+        // ═══════════════════════════════════════════════════════════
         //  Lobby Packets
         // ═══════════════════════════════════════════════════════════
 
@@ -982,6 +1343,16 @@ namespace TCAMultiplayer.Protocol
                         w.Write(player.IsModSyncing);
                     }
                 }
+
+                // Campaign PvE selection metadata. Appended last so older lobby
+                // state sections keep their offsets.
+                w.Write(packet.CampaignName ?? "");
+                w.Write(packet.CampaignMissionName ?? "");
+                w.Write(packet.ArenaMissionName ?? "");
+                w.Write(packet.CampaignDisplayName ?? "");
+                w.Write(packet.CampaignMissionDisplayName ?? "");
+                w.Write(packet.ArenaMissionDisplayName ?? "");
+                w.Write(packet.CampaignAllowCustomLoadouts);
 
                 return ms.ToArray();
             }
@@ -1061,17 +1432,39 @@ namespace TCAMultiplayer.Protocol
                 }
                 else if (remaining >= sizeof(int))
                 {
+                    // Consume ALL vPlayerCount pairs even if it disagrees with
+                    // playerCount — surplus pairs left unread would misalign the
+                    // campaign fields that follow.
                     int vPlayerCount = r.ReadInt32();
-                    for (int i = 0; i < vPlayerCount && i < playerCount; i++)
+                    for (int i = 0; i < vPlayerCount; i++)
                     {
-                        if (r.BaseStream.Position + 2 <= r.BaseStream.Length)
+                        if (r.BaseStream.Position + 2 > r.BaseStream.Length)
+                            break;
+                        bool isVerified = r.ReadBoolean();
+                        bool isSyncing = r.ReadBoolean();
+                        if (i < playerCount)
                         {
-                            packet.Players[i].IsModsVerified = r.ReadBoolean();
-                            packet.Players[i].IsModSyncing = r.ReadBoolean();
+                            packet.Players[i].IsModsVerified = isVerified;
+                            packet.Players[i].IsModSyncing = isSyncing;
                             packet.Players[i].HasModCompatibilityState = true;
                         }
                     }
                 }
+
+                if (r.BaseStream.Position < r.BaseStream.Length)
+                    packet.CampaignName = r.ReadString();
+                if (r.BaseStream.Position < r.BaseStream.Length)
+                    packet.CampaignMissionName = r.ReadString();
+                if (r.BaseStream.Position < r.BaseStream.Length)
+                    packet.ArenaMissionName = r.ReadString();
+                if (r.BaseStream.Position < r.BaseStream.Length)
+                    packet.CampaignDisplayName = r.ReadString();
+                if (r.BaseStream.Position < r.BaseStream.Length)
+                    packet.CampaignMissionDisplayName = r.ReadString();
+                if (r.BaseStream.Position < r.BaseStream.Length)
+                    packet.ArenaMissionDisplayName = r.ReadString();
+                if (r.BaseStream.Position < r.BaseStream.Length)
+                    packet.CampaignAllowCustomLoadouts = r.ReadBoolean();
 
                 return packet;
             });
@@ -1251,6 +1644,10 @@ namespace TCAMultiplayer.Protocol
                 w.Write(packet.MapName ?? "");
                 w.Write((byte)packet.SpawnType);
                 w.Write((byte)packet.TimeOfDay);
+                w.Write((byte)packet.GameMode);
+                w.Write(packet.CampaignName ?? "");
+                w.Write(packet.CampaignMissionName ?? "");
+                w.Write(packet.ArenaMissionName ?? "");
                 return ms.ToArray();
             }
         }
@@ -1258,13 +1655,25 @@ namespace TCAMultiplayer.Protocol
         public static LobbyStartGamePacket DeserializeLobbyStartGame(byte[] data)
         {
             // Backward compatible: str(1+) + SpawnType(1) + optional TimeOfDay(1)
-            return SafeRead(data, 2, nameof(LobbyStartGamePacket), r => new LobbyStartGamePacket
+            return SafeRead(data, 2, nameof(LobbyStartGamePacket), r =>
             {
-                MapName = r.ReadString(),
-                SpawnType = (LobbySpawnType)r.ReadByte(),
-                TimeOfDay = r.BaseStream.Position < r.BaseStream.Length
-                    ? (TimeOfDay)r.ReadByte()
-                    : TimeOfDay.Morning
+                var packet = new LobbyStartGamePacket
+                {
+                    MapName = r.ReadString(),
+                    SpawnType = (LobbySpawnType)r.ReadByte(),
+                    TimeOfDay = r.BaseStream.Position < r.BaseStream.Length
+                        ? (TimeOfDay)r.ReadByte()
+                        : TimeOfDay.Morning
+                };
+                if (r.BaseStream.Position < r.BaseStream.Length)
+                    packet.GameMode = (MultiplayerGameMode)r.ReadByte();
+                if (r.BaseStream.Position < r.BaseStream.Length)
+                    packet.CampaignName = r.ReadString();
+                if (r.BaseStream.Position < r.BaseStream.Length)
+                    packet.CampaignMissionName = r.ReadString();
+                if (r.BaseStream.Position < r.BaseStream.Length)
+                    packet.ArenaMissionName = r.ReadString();
+                return packet;
             });
         }
 

@@ -4,6 +4,7 @@ using UnityEngine;
 using Falcon.Targeting;
 using Falcon.UniversalAircraft;
 using TCAMultiplayer.Core;
+using TCAMultiplayer.Game;
 using TCAMultiplayer.Protocol;
 using TCAMultiplayer.Sync;
 
@@ -22,6 +23,7 @@ namespace TCAMultiplayer.Combat
         private readonly ConnectionManager _connection;
         private readonly PacketRouter _router;
         private readonly RemoteAircraftManager _remoteManager;
+        private readonly CampaignEntityStateManager _campaignEntities;
         private readonly Func<UniAircraft> _localAircraftProvider;
 
         private readonly Dictionary<ulong, Radar> _remoteRadars = new Dictionary<ulong, Radar>();
@@ -40,13 +42,15 @@ namespace TCAMultiplayer.Combat
             ConnectionManager connection,
             PacketRouter router,
             RemoteAircraftManager remoteManager,
-            Func<UniAircraft> localAircraftProvider = null)
+            Func<UniAircraft> localAircraftProvider = null,
+            CampaignEntityStateManager campaignEntities = null)
         {
             _session = session ?? throw new ArgumentNullException(nameof(session));
             _connection = connection ?? throw new ArgumentNullException(nameof(connection));
             _router = router ?? throw new ArgumentNullException(nameof(router));
             _remoteManager = remoteManager ?? throw new ArgumentNullException(nameof(remoteManager));
             _localAircraftProvider = localAircraftProvider;
+            _campaignEntities = campaignEntities;
 
             _router.Register(PacketType.RadarLock, HandleRadarLockRaw);
             Log.Info(Tag, "Initialized");
@@ -102,13 +106,13 @@ namespace TCAMultiplayer.Combat
             Target currentTarget = _localRadar.LockedTarget;
             if (ReferenceEquals(currentTarget, _lastLockedTarget)) return;
 
-            ulong targetPeerId = ResolvePeerId(currentTarget);
+            ulong targetPeerId = ResolveNetworkTargetId(currentTarget);
             if (currentTarget != null)
             {
                 if (targetPeerId != 0)
                 {
                     SendRadarLockPacket(targetPeerId, true);
-                    Log.Info(Tag, $"Locked peer {targetPeerId} — lock packet sent");
+                    Log.Info(Tag, $"{FormatTargetLock(targetPeerId)} locked - lock packet sent");
                 }
                 else
                 {
@@ -119,7 +123,7 @@ namespace TCAMultiplayer.Combat
                     }
                     // Always log non-peer locks: if a player locks another player and THIS
                     // line appears instead of "Locked peer", peer resolution is the bug.
-                    Log.Info(Tag, $"Local radar locked non-peer target '{currentTarget.name}' (not synced)");
+                    Log.Info(Tag, $"Local radar locked non-network target '{currentTarget.name}' (not synced)");
                 }
             }
             else if (_lastLockedTarget != null)
@@ -671,10 +675,17 @@ namespace TCAMultiplayer.Combat
             }
         }
 
-        /// <summary>Resolve Target → peer ID via remote aircraft lookup. Returns 0 if unknown.</summary>
-        private ulong ResolvePeerId(Target target)
+        /// <summary>Resolve Target to a network target ID. Returns 0 if unknown.</summary>
+        private ulong ResolveNetworkTargetId(Target target)
         {
             if (target == null) return 0;
+
+            if (_campaignEntities != null
+                && _session.GameMode == Core.MultiplayerGameMode.CampaignPvE
+                && _campaignEntities.TryResolveEntityId(target, out uint campaignEntityId))
+            {
+                return NetworkTargetId.FromCampaignEntity(campaignEntityId);
+            }
 
             foreach (var peerId in _remoteManager.GetAllPeerIds())
             {
@@ -688,9 +699,12 @@ namespace TCAMultiplayer.Combat
             return 0;
         }
 
-        /// <summary>Resolve peer ID → Target component (local or remote).</summary>
+        /// <summary>Resolve network target ID to Target component (local, remote, or campaign entity).</summary>
         private Target ResolveTarget(ulong peerId)
         {
+            if (NetworkTargetId.TryGetCampaignEntity(peerId, out uint entityId))
+                return _campaignEntities?.GetTarget(entityId);
+
             if (peerId == _session.LocalPeerId)
             {
                 return FindLocalPlayerTarget()
@@ -701,6 +715,13 @@ namespace TCAMultiplayer.Combat
             var aircraft = _remoteManager.GetAircraft(peerId);
             if (aircraft == null) return null;
             return aircraft.GetComponentInChildren<Target>();
+        }
+
+        private static string FormatTargetLock(ulong targetId)
+        {
+            return NetworkTargetId.TryGetCampaignEntity(targetId, out uint entityId)
+                ? $"Locked campaign entity {entityId}"
+                : $"Locked peer {targetId}";
         }
 
         private Target FindLocalPlayerTarget()

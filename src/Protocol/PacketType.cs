@@ -82,6 +82,18 @@ namespace TCAMultiplayer.Protocol
         ModSyncRequest = 82,         // Client asks host to send differing allowed mod files
         ModSyncChunk = 83,           // Host sends one chunk of the sync package
 
+        // ── Campaign PvE (host authoritative) ────────────────────────
+        CampaignMissionSelect = 84,       // Host selected campaign/mission
+        CampaignMissionStart = 85,        // Host starts selected campaign mission
+        CampaignRuntimeSnapshot = 86,     // Host snapshot of tickets/objectives/targets
+        CampaignObjectiveEvent = 87,      // Host objective completion/failure
+        CampaignAttritionEvent = 88,      // Host attrition/ticket mutation
+        CampaignStrategicTargetEvent = 89,// Host strategic target capture/disable state
+        CampaignMissionComplete = 90,     // Host mission success/failure
+        CampaignEntityState = 91,         // Host-owned AI/entity state
+        CampaignEndSortie = 92,           // A player voluntarily ended their sortie (despawn clone, no death/pilot cost)
+        PerfReport = 93,                  // Client -> host: compact FPS/perf report (diagnostics)
+
         // ── Utility ──────────────────────────────────────────────────
         Ping = 100,
         Pong = 101,
@@ -115,7 +127,8 @@ namespace TCAMultiplayer.Protocol
     public enum MultiplayerGameMode : byte
     {
         FreeForAllDogfight = 0,
-        TeamDogfight = 1
+        TeamDogfight = 1,
+        CampaignPvE = 2
     }
 
     public enum MultiplayerTeam : byte

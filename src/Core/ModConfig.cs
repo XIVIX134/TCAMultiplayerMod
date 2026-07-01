@@ -41,6 +41,8 @@ namespace TCAMultiplayer.Core
         public static ConfigEntry<int> HostSpawnType { get; private set; }
         public static ConfigEntry<int> HostTimeOfDay { get; private set; }
         public static ConfigEntry<bool> HostAircraftCollisions { get; private set; }
+        public static ConfigEntry<bool> HostCampaignCustomLoadouts { get; private set; }
+        public static ConfigEntry<bool> HostCampaignRespawn { get; private set; }
         public static ConfigEntry<int> HostMaxPlayersTotal { get; private set; }
         public static ConfigEntry<int> HostGameMode { get; private set; }
         public static ConfigEntry<int> HostTeamCount { get; private set; }
@@ -114,6 +116,8 @@ namespace TCAMultiplayer.Core
             HostSpawnType           = config.Bind("Host", "SpawnType", 1, "0=Air, 1=Runway, 2=Ramp");
             HostTimeOfDay           = config.Bind("Host", "TimeOfDay", 1, "0=Dawn, 1=Morning, 2=Noon, 3=Afternoon, 4=Evening, 5=Night");
             HostAircraftCollisions  = config.Bind("Host", "AircraftCollisions", true, "Enable aircraft collisions.");
+            HostCampaignCustomLoadouts = config.Bind("Host", "CampaignCustomLoadouts", false, "Allow players to choose aircraft/loadouts/airfields in Campaign PvE instead of using mission defaults.");
+            HostCampaignRespawn     = config.Bind("Host", "CampaignRespawn", true, "Allow re-sortie (respawn) in Campaign PvE while the mission's shared pilot pool lasts, matching native single-player. When false, death is single-life/spectate-only.");
             HostMaxPlayersTotal     = config.Bind("Host", "MaxPlayersTotal", 8, "Maximum players including host. Recommended: 8 (host + 7 peers).");
             HostGameMode            = config.Bind("Host", "GameMode", 0, "0=Free-for-all dogfight, 1=Team dogfight");
             HostTeamCount           = config.Bind("Host", "TeamCount", 2, "Number of teams for Team Dogfight. Valid range: 2-4.");

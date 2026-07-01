@@ -31,6 +31,8 @@ namespace TCAMultiplayer.UI
 
         private bool _active;
         private bool _selectorOpen;
+        private bool _campaignMissionFailed;
+        private bool _builtRespawnAllowed; // what the current canvas was built for
 
         // ── Initialization ──────────────────────────────────────────
 
@@ -41,32 +43,62 @@ namespace TCAMultiplayer.UI
             _spawnManager = spawnManager;
             _session = session;
             _lobby = lobby;
+            // Reset per-session: this component is reused across missions, so a
+            // stale mission-failed flag must not leak into the next mission.
+            _campaignMissionFailed = false;
 
-            if (_respawnManager != null)
-            {
-                _respawnManager.OnDeathDetected += Show;
-                _respawnManager.OnRespawnReady += EnableRespawnButton;
-            }
+            // Death/respawn events are routed by the Plugin: the native map
+            // respawn menu is preferred, and this legacy overlay is the fallback
+            // when the arena menu isn't available.
         }
 
         // ── Show / Hide ─────────────────────────────────────────────
 
         public void Show()
         {
+            _campaignMissionFailed = false; // a normal respawn is never a mission-failed screen
+            Show(respawnAllowed: true);
+        }
+
+        public void ShowSpectateOnly()
+        {
+            _campaignMissionFailed = false; // plain spectate, not the mission-failed screen
+            Show(respawnAllowed: false);
+        }
+
+        public void ShowCampaignMissionFailed()
+        {
+            _campaignMissionFailed = true;
+            if (_canvas != null)
+                Hide(lockCursorForFlight: false);
+            Show(respawnAllowed: false);
+        }
+
+        private void Show(bool respawnAllowed)
+        {
+            // A canvas built without the respawn/aircraft buttons can't grow them
+            // later (ConfigureForRespawnAllowed only toggles existing ones) — if
+            // the requested mode differs from what was built, rebuild from scratch.
+            if (_canvas != null && _builtRespawnAllowed != respawnAllowed)
+                Hide(lockCursorForFlight: false);
+
             // If canvas exists, just re-show with refreshed data
             if (_canvas != null)
             {
                 _canvas.SetActive(true);
                 RefreshScore();
+                ConfigureForRespawnAllowed(respawnAllowed);
                 UnlockCursor();
                 _active = true;
                 return;
             }
 
-            Log.Info(Tag, "Showing native respawn screen");
+            Log.Info(Tag, respawnAllowed
+                ? "Showing native respawn screen"
+                : (_campaignMissionFailed ? "Showing Campaign PvE mission failed screen" : "Showing Campaign PvE spectate screen"));
 
             UnlockCursor();
-            BuildUI();
+            BuildUI(respawnAllowed);
             _active = true;
         }
 
@@ -232,7 +264,7 @@ namespace TCAMultiplayer.UI
                 });
         }
 
-        private void EnableRespawnButton()
+        public void EnableRespawnButton()
         {
             if (_respawnButton != null) _respawnButton.interactable = true;
             Log.Info(Tag, "Respawn available");
@@ -251,9 +283,10 @@ namespace TCAMultiplayer.UI
 
         // ── UI Construction ─────────────────────────────────────────
 
-        private void BuildUI()
+        private void BuildUI(bool respawnAllowed)
         {
             // Create Canvas (DontDestroyOnLoad, above everything)
+            _builtRespawnAllowed = respawnAllowed;
             _canvas = new GameObject("RespawnScreen_Canvas", typeof(RectTransform));
             UnityEngine.Object.DontDestroyOnLoad(_canvas);
             _canvas.hideFlags = HideFlags.HideAndDontSave;
@@ -286,7 +319,7 @@ namespace TCAMultiplayer.UI
             contentRect.anchorMin = new Vector2(0.5f, 0.5f);
             contentRect.anchorMax = new Vector2(0.5f, 0.5f);
             contentRect.pivot = new Vector2(0.5f, 0.5f);
-            contentRect.sizeDelta = new Vector2(500, 350);
+            contentRect.sizeDelta = new Vector2(560, respawnAllowed ? 350 : 390);
 
             // VerticalLayoutGroup
             var layout = _contentRoot.AddComponent<VerticalLayoutGroup>();
@@ -303,7 +336,9 @@ namespace TCAMultiplayer.UI
             panelBg.color = UIFactory.GetPanelFillColor();
             UIFactory.AddNativeBorder(_contentRoot);
 
-            UIFactory.CreateNativeText("AIRCRAFT DESTROYED >", _contentRoot.transform, 30, TextAlignmentOptions.Left);
+            UIFactory.CreateNativeText(
+                respawnAllowed ? "AIRCRAFT DESTROYED >" : (_campaignMissionFailed ? "MISSION FAILED >" : "SPECTATING >"),
+                _contentRoot.transform, 30, TextAlignmentOptions.Left);
 
             // Spacer
             CreateSpacer(_contentRoot.transform, 8);
@@ -318,30 +353,82 @@ namespace TCAMultiplayer.UI
             // Spacer
             CreateSpacer(_contentRoot.transform, 16);
 
-            // Aircraft / loadout for the next life (native selector dialog)
-            var local2 = _session?.GetLocalPlayer();
-            _aircraftButton = UIFactory.CreateNativeButton(
-                GetAircraftButtonText(local2?.SelectedAircraft, local2?.SelectedLoadout),
-                _contentRoot.transform, 40);
-            if (_aircraftButton != null)
-                _aircraftButton.onClick.AddListener(OpenAircraftSelector);
+            if (respawnAllowed)
+            {
+                // Aircraft / loadout for the next life (native selector dialog)
+                var local2 = _session?.GetLocalPlayer();
+                _aircraftButton = UIFactory.CreateNativeButton(
+                    GetAircraftButtonText(local2?.SelectedAircraft, local2?.SelectedLoadout),
+                    _contentRoot.transform, 40);
+                if (_aircraftButton != null)
+                    _aircraftButton.onClick.AddListener(OpenAircraftSelector);
+            }
+            else
+            {
+                _aircraftButton = null;
+                UIFactory.CreateNativeText(
+                    _campaignMissionFailed
+                        ? "<color=#00FF40>Mission lost. Host can retry or return to lobby.</color>"
+                        : "<color=#00FF40>Out of pilots. Spectating until the mission ends or host action.</color>",
+                    _contentRoot.transform, 18, TextAlignmentOptions.Left);
+            }
 
             CreateSpacer(_contentRoot.transform, 8);
 
             // Respawn button (big, green)
-            _respawnButton = UIFactory.CreateNativeButton("RESPAWN >>>", _contentRoot.transform, 60);
-            if (_respawnButton != null)
+            if (respawnAllowed)
             {
-                _respawnButton.onClick.AddListener(DoRespawn);
-                _respawnButton.interactable = false; // Disabled until cooldown elapses
-
-                // Auto-select for controller support
-                if (EventSystem.current != null)
+                _respawnButton = UIFactory.CreateNativeButton("RESPAWN >>>", _contentRoot.transform, 60);
+                if (_respawnButton != null)
                 {
-                    EventSystem.current.SetSelectedGameObject(null);
-                    EventSystem.current.SetSelectedGameObject(_respawnButton.gameObject);
+                    _respawnButton.onClick.AddListener(DoRespawn);
+                    _respawnButton.interactable = false; // Disabled until cooldown elapses
+
+                    // Auto-select for controller support
+                    if (EventSystem.current != null)
+                    {
+                        EventSystem.current.SetSelectedGameObject(null);
+                        EventSystem.current.SetSelectedGameObject(_respawnButton.gameObject);
+                    }
                 }
             }
+            else
+            {
+                _respawnButton = null;
+                if (_session?.IsHost == true)
+                {
+                    if (_campaignMissionFailed)
+                    {
+                        var retryButton = UIFactory.CreateNativeButton("RETRY MISSION >>>", _contentRoot.transform, 52);
+                        if (retryButton != null)
+                            retryButton.onClick.AddListener(() => _lobby?.RetryCampaignMission());
+
+                        var lobbyButton = UIFactory.CreateNativeButton("RETURN TO LOBBY >", _contentRoot.transform, 52);
+                        if (lobbyButton != null)
+                            lobbyButton.onClick.AddListener(() => _lobby?.ReturnToLobby());
+                    }
+                    else
+                    {
+                        UIFactory.CreateNativeText(
+                            "<color=#00FF40>Waiting for host...</color>",
+                            _contentRoot.transform, 18, TextAlignmentOptions.Left);
+                    }
+                }
+                else
+                {
+                    UIFactory.CreateNativeText(
+                        "<color=#00FF40>Waiting for host...</color>",
+                        _contentRoot.transform, 18, TextAlignmentOptions.Left);
+                }
+            }
+        }
+
+        private void ConfigureForRespawnAllowed(bool respawnAllowed)
+        {
+            if (_respawnButton != null)
+                _respawnButton.gameObject.SetActive(respawnAllowed);
+            if (_aircraftButton != null)
+                _aircraftButton.gameObject.SetActive(respawnAllowed);
         }
 
         private static void CreateSpacer(Transform parent, float height)
@@ -359,6 +446,7 @@ namespace TCAMultiplayer.UI
             if (_respawnManager != null)
             {
                 _respawnManager.OnDeathDetected -= Show;
+                _respawnManager.OnSpectateOnlyDeath -= ShowSpectateOnly;
                 _respawnManager.OnRespawnReady -= EnableRespawnButton;
             }
             if (_canvas != null) UnityEngine.Object.Destroy(_canvas);

@@ -306,7 +306,8 @@ namespace TCAMultiplayer.Game
             if (session == null) return;
 
             ResetMatchTimer();
-            SetActivity("Loading multiplayer flight", BuildLobbyDetails(session));
+            string state = session.IsCampaignPvE ? "Loading campaign mission" : "Loading multiplayer flight";
+            SetActivity(state, BuildLobbyDetails(session));
         }
 
         public void ShowSpawning(GameSession session, string aircraftName = null)
@@ -314,7 +315,8 @@ namespace TCAMultiplayer.Game
             if (session == null) return;
 
             EnsureMatchTimer();
-            SetActivity("Spawning into multiplayer", BuildFlightDetails(session, aircraftName, "Alive"), _matchStartTimestamp);
+            string state = session.IsCampaignPvE ? "Launching sortie" : "Spawning into multiplayer";
+            SetActivity(state, BuildFlightDetails(session, aircraftName, "Alive"), _matchStartTimestamp);
         }
 
         public void ShowInGame(GameSession session, string aircraftName = null)
@@ -322,7 +324,8 @@ namespace TCAMultiplayer.Game
             if (session == null) return;
 
             EnsureMatchTimer();
-            SetActivity("Flying multiplayer", BuildFlightDetails(session, aircraftName, GetLocalLifeState(session)), _matchStartTimestamp);
+            string state = session.IsCampaignPvE ? "Flying campaign mission" : "Flying multiplayer";
+            SetActivity(state, BuildFlightDetails(session, aircraftName, GetLocalLifeState(session)), _matchStartTimestamp);
         }
 
         public void ShowRespawning(GameSession session)
@@ -330,7 +333,19 @@ namespace TCAMultiplayer.Game
             if (session == null) return;
 
             EnsureMatchTimer();
-            SetActivity("Respawning in multiplayer", BuildFlightDetails(session, null, "Respawning"), _matchStartTimestamp);
+            string state = session.IsCampaignPvE ? "Down — returning to briefing" : "Respawning in multiplayer";
+            SetActivity(state, BuildFlightDetails(session, null, "Respawning"), _matchStartTimestamp);
+        }
+
+        /// <summary>Campaign PvE briefing/map screen (pre-flight or between sorties).</summary>
+        public void ShowCampaignBriefing(GameSession session)
+        {
+            if (session == null) return;
+
+            EnsureMatchTimer();
+            string players = $"{session.PlayerCount}/{session.MaxPlayersTotal} pilots";
+            string details = Truncate($"{CampaignLabel(session)} | {players} | {DisplayMapName(session.MapName)}");
+            SetActivity("In campaign briefing", details, _matchStartTimestamp);
         }
 
         public void RestoreMainMenu()
@@ -417,6 +432,9 @@ namespace TCAMultiplayer.Game
 
         private static string DisplayGameMode(GameSession session)
         {
+            if (session.GameMode == MultiplayerGameMode.CampaignPvE)
+                return $"Campaign PvE: {CampaignLabel(session)}";
+
             if (session.GameMode == MultiplayerGameMode.TeamDogfight)
             {
                 int teamCount = GameSession.ClampTeamCountForPlayers(session.TeamCount, session.PlayerCount);
@@ -424,6 +442,19 @@ namespace TCAMultiplayer.Game
             }
 
             return "FFA Dogfight";
+        }
+
+        private static string CampaignLabel(GameSession session)
+        {
+            string campaign = session.CampaignDisplayName;
+            string mission = session.CampaignMissionDisplayName;
+            if (!string.IsNullOrWhiteSpace(campaign) && !string.IsNullOrWhiteSpace(mission))
+                return $"{campaign} / {mission}";
+            if (!string.IsNullOrWhiteSpace(mission))
+                return mission;
+            if (!string.IsNullOrWhiteSpace(campaign))
+                return campaign;
+            return "Campaign mission";
         }
 
         private void SetActivity(string state, string details, long? startTimestamp = null)

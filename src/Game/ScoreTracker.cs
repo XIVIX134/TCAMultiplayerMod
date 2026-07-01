@@ -74,8 +74,10 @@ namespace TCAMultiplayer.Game
         public void RecordKill(ulong killerId, ulong victimId, string weaponName)
         {
             if (_disposed) return;
-            if (_session.ArePlayersOnSameTeam(killerId, victimId))
-                Log.Debug(Tag, $"Ignoring friendly kill killer={killerId} victim={victimId}");
+            // Note: the victim's death is still recorded below; RecordKillInternal
+            // skips only the killer's credit for friendly fire (it is not ignored).
+            if (_session.ShouldTreatPlayerKillAsFriendly(killerId, victimId))
+                Log.Debug(Tag, $"Friendly fire (no kill credit) killer={killerId} victim={victimId}");
 
             RecordKillInternal(killerId, victimId, weaponName, 0, countDeath: true, replaceUncreditedDeath: false);
             OnScoresChanged?.Invoke();
@@ -91,7 +93,7 @@ namespace TCAMultiplayer.Game
         {
             var killer = _session.GetPlayer(killerId);
 
-            bool friendlyKill = _session.ArePlayersOnSameTeam(killerId, victimId);
+            bool friendlyKill = _session.ShouldTreatPlayerKillAsFriendly(killerId, victimId);
             if (killer != null && !friendlyKill)
             {
                 killer.Kills++;
@@ -512,7 +514,7 @@ namespace TCAMultiplayer.Game
         {
             if (report.KillerId != 0
                 && report.KillerId != report.VictimId
-                && _session.ArePlayersOnSameTeam(report.KillerId, report.VictimId))
+                && _session.ShouldTreatPlayerKillAsFriendly(report.KillerId, report.VictimId))
             {
                 Log.Debug(Tag, $"DeathReport friendly fire converted to uncredited death killer={report.KillerId} victim={report.VictimId}");
                 report.KillerId = 0;
@@ -528,7 +530,7 @@ namespace TCAMultiplayer.Game
         {
             if (packet.KillerId != 0
                 && packet.KillerId != packet.VictimId
-                && _session.ArePlayersOnSameTeam(packet.KillerId, packet.VictimId))
+                && _session.ShouldTreatPlayerKillAsFriendly(packet.KillerId, packet.VictimId))
             {
                 Log.Debug(Tag, $"ScoreEvent friendly fire converted to uncredited death killer={packet.KillerId} victim={packet.VictimId}");
                 packet.KillerId = 0;
@@ -582,7 +584,7 @@ namespace TCAMultiplayer.Game
             if (report.KillerId == 0 || report.KillerId == report.VictimId)
                 return true;
 
-            if (_session.ArePlayersOnSameTeam(report.KillerId, report.VictimId))
+            if (_session.ShouldTreatPlayerKillAsFriendly(report.KillerId, report.VictimId))
             {
                 Log.Warning(Tag, $"DeathReport friendly kill ignored killer={report.KillerId} victim={report.VictimId}");
                 return false;
@@ -616,7 +618,7 @@ namespace TCAMultiplayer.Game
             if (packet.KillerId == 0 || packet.KillerId == packet.VictimId)
                 return true;
 
-            if (_session.ArePlayersOnSameTeam(packet.KillerId, packet.VictimId))
+            if (_session.ShouldTreatPlayerKillAsFriendly(packet.KillerId, packet.VictimId))
             {
                 Log.Warning(Tag, $"ScoreEvent friendly kill ignored killer={packet.KillerId} victim={packet.VictimId}");
                 return false;

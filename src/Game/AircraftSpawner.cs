@@ -22,9 +22,11 @@ namespace TCAMultiplayer.Game
 
         private readonly FloatingOriginService _originService;
         private readonly Dictionary<ulong, UniAircraft> _spawnedAircraft = new Dictionary<ulong, UniAircraft>();
+        private readonly Dictionary<uint, UniAircraft> _campaignAircraft = new Dictionary<uint, UniAircraft>();
         private Func<ulong, bool> _isFriendlyPeer;
         private JFaction _enemyFaction; // lazy-initialized on first spawn
         private JFaction _friendlyFaction; // lazy-initialized on first spawn
+        private byte _pendingCampaignCoalition; // coalition for the campaign entity currently being spawned
 
         public AircraftSpawner(FloatingOriginService originService)
         {
@@ -140,6 +142,41 @@ namespace TCAMultiplayer.Game
         }
 
         /// <summary>
+        /// Spawn a host-owned campaign AI aircraft puppet. These are keyed by
+        /// campaign entity IDs, not peer IDs, so dogfight player state remains separate.
+        /// </summary>
+        public UniAircraft SpawnCampaignAircraft(uint entityId, string aircraftType, string factionName,
+            byte coalition, Vector3 localPosition, Quaternion rotation)
+        {
+            EnsureFactions();
+            _pendingCampaignCoalition = coalition;
+            DestroyCampaignAircraft(entityId);
+
+            UniAircraft aircraft = TrySpawnCampaign(aircraftType, entityId, factionName, localPosition, rotation);
+            if (aircraft == null && aircraftType != DefaultAircraftType)
+            {
+                Log.Warning(Tag, $"Campaign aircraft type '{aircraftType}' not found, falling back to {DefaultAircraftType}");
+                aircraft = TrySpawnCampaign(DefaultAircraftType, entityId, factionName, localPosition, rotation);
+            }
+
+            if (aircraft == null)
+            {
+                aircraft = TrySpawnFirstAvailableCampaign(entityId, factionName, localPosition, rotation);
+            }
+
+            if (aircraft == null)
+            {
+                Log.Error(Tag, $"Could not spawn any campaign aircraft for entity {entityId}");
+                return null;
+            }
+
+            ConfigureCampaignEntityControl(entityId, aircraft, factionName);
+            _campaignAircraft[entityId] = aircraft;
+            Log.Info(Tag, $"Spawned campaign aircraft '{aircraft.name}' for entity {entityId}");
+            return aircraft;
+        }
+
+        /// <summary>
         /// Apply a loadout to a peer's aircraft post-spawn.
         /// Call after SpawnRemoteAircraft when loadout info is available.
         /// </summary>
@@ -194,6 +231,17 @@ namespace TCAMultiplayer.Game
             }
         }
 
+        public void DestroyCampaignAircraft(uint entityId)
+        {
+            if (_campaignAircraft.TryGetValue(entityId, out var aircraft))
+            {
+                if (aircraft != null && aircraft.gameObject != null)
+                    UnityEngine.Object.Destroy(aircraft.gameObject);
+                _campaignAircraft.Remove(entityId);
+                Log.Info(Tag, $"Destroyed campaign aircraft entity {entityId}");
+            }
+        }
+
         /// <summary>Get a peer's spawned aircraft, or null.</summary>
         public UniAircraft GetAircraft(ulong peerId)
         {
@@ -201,10 +249,23 @@ namespace TCAMultiplayer.Game
             return aircraft;
         }
 
+        public UniAircraft GetCampaignAircraft(uint entityId)
+        {
+            _campaignAircraft.TryGetValue(entityId, out var aircraft);
+            return aircraft;
+        }
+
         /// <summary>Check if a peer has a live spawned aircraft.</summary>
         public bool HasAircraft(ulong peerId)
         {
             return _spawnedAircraft.TryGetValue(peerId, out var aircraft)
+                && aircraft != null
+                && aircraft.gameObject != null;
+        }
+
+        public bool HasCampaignAircraft(uint entityId)
+        {
+            return _campaignAircraft.TryGetValue(entityId, out var aircraft)
                 && aircraft != null
                 && aircraft.gameObject != null;
         }
@@ -219,6 +280,12 @@ namespace TCAMultiplayer.Game
                 }
             }
             _spawnedAircraft.Clear();
+            foreach (var kvp in _campaignAircraft)
+            {
+                if (kvp.Value != null && kvp.Value.gameObject != null)
+                    UnityEngine.Object.Destroy(kvp.Value.gameObject);
+            }
+            _campaignAircraft.Clear();
             Log.Info(Tag, "Disposed — all remote aircraft destroyed");
         }
 
@@ -256,6 +323,30 @@ namespace TCAMultiplayer.Game
             }
         }
 
+        private UniAircraft TrySpawnCampaign(string aircraftType, uint entityId, string factionName,
+            Vector3 position, Quaternion rotation)
+        {
+            try
+            {
+                string name = $"MP_CampaignEntity_{entityId}_{aircraftType}";
+                UniAircraft aircraft = GameDataAircraft.SpawnAircraft(
+                    name,
+                    aircraftType,
+                    ResolveCampaignFaction(factionName, _pendingCampaignCoalition),
+                    PilotSkill.Ace,
+                    position,
+                    rotation,
+                    true);
+
+                return aircraft;
+            }
+            catch (Exception ex)
+            {
+                Log.Warning(Tag, $"Campaign SpawnAircraft threw for '{aircraftType}': {ex.Message}");
+                return null;
+            }
+        }
+
         /// <summary>
         /// Last-resort fallback: try the first aircraft type available in game data.
         /// Handles case where even the default type is missing.
@@ -275,6 +366,29 @@ namespace TCAMultiplayer.Game
                 string fallbackType = available[0];
                 Log.Warning(Tag, $"Last resort: trying first available aircraft '{fallbackType}'");
                 return TrySpawn(fallbackType, peerId, position, rotation);
+            }
+            catch (Exception ex)
+            {
+                Log.Error(Tag, $"Failed to enumerate aircraft types: {ex.Message}");
+                return null;
+            }
+        }
+
+        private UniAircraft TrySpawnFirstAvailableCampaign(uint entityId, string factionName,
+            Vector3 position, Quaternion rotation)
+        {
+            try
+            {
+                List<string> available = GameDataAircraft.GetListOfAllAircraft();
+                if (available == null || available.Count == 0)
+                {
+                    Log.Error(Tag, "No aircraft types available in game data");
+                    return null;
+                }
+
+                string fallbackType = available[0];
+                Log.Warning(Tag, $"Campaign last resort: trying first available aircraft '{fallbackType}'");
+                return TrySpawnCampaign(fallbackType, entityId, factionName, position, rotation);
             }
             catch (Exception ex)
             {
@@ -316,6 +430,24 @@ namespace TCAMultiplayer.Game
             aircraft.WeaponControls = new WeaponInput();
 
             DisableNativeAircraftLoop(aircraft);
+        }
+
+        private void ConfigureCampaignEntityControl(uint entityId, UniAircraft aircraft, string factionName)
+        {
+            var go = aircraft.gameObject;
+
+            ConfigurePhysics(go);
+            ConfigureTargetingForFaction(aircraft, ResolveCampaignFaction(factionName, _pendingCampaignCoalition));
+            ConfigureDamageable(go);
+            DisableGameplayComponents(go);
+            DisableRemoteMotionAndVisibilityComponents(go);
+            DisableCockpitCam(go);
+            ConfigureAnimators(go);
+
+            aircraft.IsPilotBypassed = true;
+            aircraft.WeaponControls = new WeaponInput();
+            DisableNativeAircraftLoop(aircraft);
+            Log.Debug(Tag, $"Campaign entity {entityId} configured for host-owned network control");
         }
 
         /// <summary>
@@ -383,6 +515,14 @@ namespace TCAMultiplayer.Game
             if (faction == null)
                 return;
 
+            ConfigureTargetingForFaction(aircraft, faction);
+        }
+
+        private void ConfigureTargetingForFaction(UniAircraft aircraft, JFaction faction)
+        {
+            var target = aircraft.gameObject.GetComponentInChildren<Target>();
+            if (target == null || faction == null) return;
+
             // SetFaction sets both Faction string and Coalition from the JFaction
             target.SetFaction(faction);
 
@@ -397,6 +537,37 @@ namespace TCAMultiplayer.Game
             target.enabled = true;
 
             Log.Debug(Tag, $"Target configured: {faction.Coalition} coalition, Fighter type");
+        }
+
+        private static JFaction ResolveFaction(string factionName, JFaction fallback)
+        {
+            if (!string.IsNullOrWhiteSpace(factionName))
+            {
+                var faction = GameDataFactions.GetByName(factionName);
+                if (faction != null)
+                    return faction;
+            }
+
+            return fallback;
+        }
+
+        /// <summary>
+        /// Resolve a campaign entity's faction by name, falling back to the map's
+        /// primary faction for the entity's own coalition (not blindly to the enemy
+        /// faction) so a friendly AI never shows up hostile on a name mismatch.
+        /// </summary>
+        public JFaction ResolveCampaignFaction(string factionName, byte coalition)
+        {
+            EnsureFactions();
+
+            if (!string.IsNullOrWhiteSpace(factionName))
+            {
+                var faction = GameDataFactions.GetByName(factionName);
+                if (faction != null)
+                    return faction;
+            }
+
+            return (Coalition)coalition == Coalition.Blue ? _friendlyFaction : _enemyFaction;
         }
 
         /// <summary>

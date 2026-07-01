@@ -18,6 +18,7 @@ namespace TCAMultiplayer.Combat
         private readonly ConnectionManager _connection;
         private readonly PacketRouter _router;
         private readonly RemoteAircraftManager _remoteManager;
+        private readonly CampaignEntityStateManager _campaignEntities;
         private readonly FloatingOriginService _originService;
         private readonly RemoteMunitionSpawner _spawner;
         private readonly HashSet<int> _sentBombDrops = new HashSet<int>();
@@ -29,12 +30,14 @@ namespace TCAMultiplayer.Combat
 
         public BombSyncSystem(
             GameSession session, ConnectionManager connection, PacketRouter router,
-            RemoteAircraftManager remoteManager, FloatingOriginService originService)
+            RemoteAircraftManager remoteManager, FloatingOriginService originService,
+            CampaignEntityStateManager campaignEntities = null)
         {
             _session = session ?? throw new ArgumentNullException(nameof(session));
             _connection = connection ?? throw new ArgumentNullException(nameof(connection));
             _router = router ?? throw new ArgumentNullException(nameof(router));
             _remoteManager = remoteManager ?? throw new ArgumentNullException(nameof(remoteManager));
+            _campaignEntities = campaignEntities;
             _originService = originService ?? throw new ArgumentNullException(nameof(originService));
             _spawner = new RemoteMunitionSpawner(_originService, _remoteManager);
             _router.Register(PacketType.BombDrop, HandleBombDropRaw);
@@ -74,6 +77,13 @@ namespace TCAMultiplayer.Combat
 
         private bool IsLocalMunition(Munition munition)
         {
+            if (!_session.IsHost
+                && _session.GameMode == Core.MultiplayerGameMode.CampaignPvE
+                && _campaignEntities?.IsCampaignEntityTarget(munition.Ownship) == true)
+            {
+                return false;
+            }
+
             var ownship = munition.Ownship;
             if (ownship == null) return false;
             foreach (var peerId in _remoteManager.GetAllPeerIds())
@@ -150,7 +160,16 @@ namespace TCAMultiplayer.Combat
                 return;
             }
 
-            if (key.HasNetworkId && _remoteBombs.ContainsKey(key))
+            // A legitimate remote bomb always carries a non-zero network id (local
+            // ids start at 1). Reject id-0 active drops: they would spawn a munition
+            // we can never track, clean up on disconnect, or destroy on sync.
+            if (!key.HasNetworkId)
+            {
+                Log.Warning(Tag, $"Rejecting remote bomb with no network id (shooter={packet.ShooterId})");
+                return;
+            }
+
+            if (_remoteBombs.ContainsKey(key))
             {
                 Log.Warning(Tag, $"Duplicate bomb netId={packet.BombInstanceId} shooter={packet.ShooterId}");
                 return;

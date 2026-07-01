@@ -87,8 +87,12 @@ namespace TCAMultiplayer.Tests
         }
 
         [Test]
-        public void CompareTo_ChangedModLoadOrder_IsSyncableMismatch()
+        public void CompareTo_ChangedModLoadOrder_IsNeverBlocking()
         {
+            // ModLoadOrder.json hashes the full enabled-mod list, so it always
+            // differs once the client has any (allowed) extra mods. It must never
+            // count as a changed/blocking file, or every client with extra mods is
+            // permanently stuck at "1 changed" and re-syncs forever.
             var client = new ModFileManifest();
             var host = new ModFileManifest();
             client.Files.Add(new ModFileManifest.ModFileEntry
@@ -108,8 +112,9 @@ namespace TCAMultiplayer.Tests
 
             var diff = client.CompareTo(host);
 
-            Assert.AreEqual(1, diff.Changed.Count);
+            Assert.AreEqual(0, diff.Changed.Count);
             Assert.AreEqual(0, diff.Unsyncable.Count);
+            Assert.IsTrue(diff.IsCompatible, diff.ToSummary());
         }
 
         [Test]

@@ -460,6 +460,8 @@ namespace TCAMultiplayer.Tests
                 MaxCriticalHits = 2,
                 DamageType = DamageApplicationType.Impact,
                 WeaponCategory = DamageWeaponCategory.Gun,
+                VictimCampaignEntityId = 42,
+                AttackerCampaignEntityId = 7,
                 HitPosX = 1234.5678,
                 HitPosY = 2345.6789,
                 HitPosZ = 3456.7890,
@@ -481,6 +483,8 @@ namespace TCAMultiplayer.Tests
             Assert.AreEqual(original.MaxCriticalHits, result.MaxCriticalHits);
             Assert.AreEqual(original.DamageType, result.DamageType);
             Assert.AreEqual(original.WeaponCategory, result.WeaponCategory);
+            Assert.AreEqual(original.VictimCampaignEntityId, result.VictimCampaignEntityId);
+            Assert.AreEqual(original.AttackerCampaignEntityId, result.AttackerCampaignEntityId);
             Assert.AreEqual(original.HitPosX, result.HitPosX, 0.0001);
             Assert.AreEqual(original.HitPosY, result.HitPosY, 0.0001);
             Assert.AreEqual(original.HitPosZ, result.HitPosZ, 0.0001);
@@ -504,8 +508,8 @@ namespace TCAMultiplayer.Tests
             byte[] full = PacketSerializer.SerializeDamage(original);
 
             // Strip the trailing part-name string (1 length byte + 8 chars)
-            // and the later critical-hit fields plus empty collider/category.
-            byte[] legacy = new byte[full.Length - 19];
+            // and the later critical-hit, collider/category, and campaign-ID fields.
+            byte[] legacy = new byte[full.Length - 27];
             System.Array.Copy(full, legacy, legacy.Length);
 
             var result = PacketSerializer.DeserializeDamage(legacy);
@@ -516,6 +520,8 @@ namespace TCAMultiplayer.Tests
             Assert.AreEqual(0, result.CriticalHitChance);
             Assert.AreEqual(0, result.MaxCriticalHits);
             Assert.AreEqual(DamageWeaponCategory.Unknown, result.WeaponCategory);
+            Assert.AreEqual(0u, result.VictimCampaignEntityId);
+            Assert.AreEqual(0u, result.AttackerCampaignEntityId);
         }
 
         [Test]
@@ -536,8 +542,8 @@ namespace TCAMultiplayer.Tests
             };
             byte[] full = PacketSerializer.SerializeDamage(original);
 
-            // Strip the appended critical-hit fields and later empty collider/category.
-            byte[] legacy = new byte[full.Length - 10];
+            // Strip the appended critical-hit fields and later empty collider/category/campaign IDs.
+            byte[] legacy = new byte[full.Length - 18];
             System.Array.Copy(full, legacy, legacy.Length);
 
             var result = PacketSerializer.DeserializeDamage(legacy);
@@ -546,6 +552,8 @@ namespace TCAMultiplayer.Tests
             Assert.AreEqual(0, result.CriticalHitChance);
             Assert.AreEqual(0, result.MaxCriticalHits);
             Assert.AreEqual(DamageWeaponCategory.Unknown, result.WeaponCategory);
+            Assert.AreEqual(0u, result.VictimCampaignEntityId);
+            Assert.AreEqual(0u, result.AttackerCampaignEntityId);
         }
 
         [Test]
@@ -569,8 +577,8 @@ namespace TCAMultiplayer.Tests
             byte[] full = PacketSerializer.SerializeDamage(original);
 
             // Short ASCII string: one 7-bit length byte plus the path bytes,
-            // followed by the later weapon-category byte.
-            byte[] legacy = new byte[full.Length - (2 + original.HitColliderPath.Length)];
+            // followed by the later weapon-category and campaign-ID fields.
+            byte[] legacy = new byte[full.Length - (10 + original.HitColliderPath.Length)];
             System.Array.Copy(full, legacy, legacy.Length);
 
             var result = PacketSerializer.DeserializeDamage(legacy);
@@ -580,6 +588,8 @@ namespace TCAMultiplayer.Tests
             Assert.AreEqual(2, result.MaxCriticalHits);
             Assert.IsTrue(string.IsNullOrEmpty(result.HitColliderPath));
             Assert.AreEqual(DamageWeaponCategory.Unknown, result.WeaponCategory);
+            Assert.AreEqual(0u, result.VictimCampaignEntityId);
+            Assert.AreEqual(0u, result.AttackerCampaignEntityId);
         }
 
         [Test]
@@ -602,7 +612,7 @@ namespace TCAMultiplayer.Tests
             };
             byte[] full = PacketSerializer.SerializeDamage(original);
 
-            byte[] legacy = new byte[full.Length - 1];
+            byte[] legacy = new byte[full.Length - 9];
             System.Array.Copy(full, legacy, legacy.Length);
 
             var result = PacketSerializer.DeserializeDamage(legacy);
@@ -612,6 +622,8 @@ namespace TCAMultiplayer.Tests
             Assert.AreEqual(2, result.MaxCriticalHits);
             Assert.AreEqual("Damage/WingLeft/Hitbox", result.HitColliderPath);
             Assert.AreEqual(DamageWeaponCategory.Unknown, result.WeaponCategory);
+            Assert.AreEqual(0u, result.VictimCampaignEntityId);
+            Assert.AreEqual(0u, result.AttackerCampaignEntityId);
         }
 
         [Test]
@@ -711,6 +723,7 @@ namespace TCAMultiplayer.Tests
                 GameStarted = false,
                 GameLoading = true,
                 AircraftCollisionsEnabled = true,
+                CampaignAllowCustomLoadouts = true,
                 TimeOfDay = TimeOfDay.Evening,
                 GameMode = MultiplayerGameMode.TeamDogfight,
                 MaxPlayersTotal = 8,
@@ -759,6 +772,7 @@ namespace TCAMultiplayer.Tests
             Assert.AreEqual(original.GameStarted, result.GameStarted);
             Assert.AreEqual(original.GameLoading, result.GameLoading);
             Assert.AreEqual(original.AircraftCollisionsEnabled, result.AircraftCollisionsEnabled);
+            Assert.AreEqual(original.CampaignAllowCustomLoadouts, result.CampaignAllowCustomLoadouts);
             Assert.AreEqual(original.TimeOfDay, result.TimeOfDay);
             Assert.AreEqual(original.GameMode, result.GameMode);
             Assert.AreEqual(original.MaxPlayersTotal, result.MaxPlayersTotal);
@@ -1826,6 +1840,138 @@ namespace TCAMultiplayer.Tests
         {
             var result = PacketSerializer.DeserializeAircraftChanged(new byte[3]);
             Assert.AreEqual(0UL, result.PlayerId);
+        }
+
+        [Test]
+        public void CampaignMissionSelect_Roundtrip()
+        {
+            var original = new CampaignMissionSelectPacket
+            {
+                CampaignName = "DesertStorm",
+                CampaignMissionName = "Opening Move",
+                ArenaMissionName = "Arena_OpeningMove",
+                MapName = "ActionIsland",
+                DisplayName = "Opening Move",
+                CampaignDisplayName = "Desert Storm",
+                ArenaDisplayName = "Arena_OpeningMove"
+            };
+
+            var result = PacketSerializer.DeserializeCampaignMissionSelect(
+                PacketSerializer.SerializeCampaignMissionSelect(original));
+
+            Assert.AreEqual(original.CampaignName, result.CampaignName);
+            Assert.AreEqual(original.CampaignMissionName, result.CampaignMissionName);
+            Assert.AreEqual(original.ArenaMissionName, result.ArenaMissionName);
+            Assert.AreEqual(original.MapName, result.MapName);
+            Assert.AreEqual(original.DisplayName, result.DisplayName);
+        }
+
+        [Test]
+        public void CampaignRuntimeSnapshot_Roundtrip()
+        {
+            var original = new CampaignRuntimeSnapshotPacket
+            {
+                Sequence = 12,
+                TicketsBlue = 90,
+                TicketsRed = 50,
+                PilotsAvailable = 7,
+                IsMissionComplete = true,
+                CompletionReason = 1,
+                Objectives = new[]
+                {
+                    new CampaignObjectiveState { ObjectiveName = "CAPTURE_ALPHA", Completed = true, Failed = false },
+                    new CampaignObjectiveState { ObjectiveName = "DEFEND_HOME", Completed = false, Failed = true }
+                },
+                StrategicTargets = new[]
+                {
+                    new CampaignStrategicTargetState
+                    {
+                        TargetName = "Alpha",
+                        FactionName = "USA",
+                        Coalition = 1,
+                        Strength = 25.5f,
+                        StrengthMax = 100f,
+                        Supply = 12,
+                        IsDisabled = true,
+                        IsBeingCaptured = false
+                    }
+                }
+            };
+
+            var result = PacketSerializer.DeserializeCampaignRuntimeSnapshot(
+                PacketSerializer.SerializeCampaignRuntimeSnapshot(original));
+
+            Assert.AreEqual(original.Sequence, result.Sequence);
+            Assert.AreEqual(original.TicketsBlue, result.TicketsBlue);
+            Assert.AreEqual(original.TicketsRed, result.TicketsRed);
+            Assert.AreEqual(original.PilotsAvailable, result.PilotsAvailable);
+            Assert.IsTrue(result.IsMissionComplete);
+            Assert.AreEqual(2, result.Objectives.Length);
+            Assert.AreEqual("CAPTURE_ALPHA", result.Objectives[0].ObjectiveName);
+            Assert.IsTrue(result.Objectives[0].Completed);
+            Assert.AreEqual(1, result.StrategicTargets.Length);
+            Assert.AreEqual("Alpha", result.StrategicTargets[0].TargetName);
+            Assert.AreEqual(25.5f, result.StrategicTargets[0].Strength, 0.001f);
+        }
+
+        [Test]
+        public void CampaignEntityState_Roundtrip()
+        {
+            var original = new CampaignEntityStatePacket
+            {
+                EntityId = 42,
+                EntityType = CampaignEntityStatePacket.EntityTypeAircraft,
+                SequenceNumber = 99,
+                DataName = "MiG-29",
+                FactionName = "OPFOR",
+                Coalition = 2,
+                PosX = 12345.25,
+                PosY = 678.5,
+                PosZ = -9123.75,
+                RotX = 0.1f,
+                RotY = 0.2f,
+                RotZ = 0.3f,
+                RotW = 0.9f,
+                VelX = 10f,
+                VelY = -1f,
+                VelZ = 20f,
+                AngVelX = 0.01f,
+                AngVelY = 0.02f,
+                AngVelZ = 0.03f,
+                Flags = 0x8A,
+                Timestamp = 12.5f,
+                IsAlive = true,
+                Destroyed = true
+            };
+
+            var result = PacketSerializer.DeserializeCampaignEntityState(
+                PacketSerializer.SerializeCampaignEntityState(original));
+
+            Assert.AreEqual(original.EntityId, result.EntityId);
+            Assert.AreEqual(original.EntityType, result.EntityType);
+            Assert.AreEqual(original.SequenceNumber, result.SequenceNumber);
+            Assert.AreEqual(original.DataName, result.DataName);
+            Assert.AreEqual(original.FactionName, result.FactionName);
+            Assert.AreEqual(original.Coalition, result.Coalition);
+            Assert.AreEqual(original.PosX, result.PosX, 0.001);
+            Assert.AreEqual(original.RotW, result.RotW, 0.001f);
+            Assert.AreEqual(original.AngVelZ, result.AngVelZ, 0.001f);
+            Assert.AreEqual(original.Flags, result.Flags);
+            Assert.AreEqual(original.Timestamp, result.Timestamp, 0.001f);
+            Assert.IsTrue(result.IsAlive);
+            Assert.IsTrue(result.Destroyed);
+        }
+
+        [Test]
+        public void CampaignPackets_Truncated_ReturnDefault()
+        {
+            Assert.AreEqual(null, PacketSerializer.DeserializeCampaignMissionSelect(new byte[1]).CampaignName);
+            Assert.AreEqual(0, PacketSerializer.DeserializeCampaignRuntimeSnapshot(new byte[4]).TicketsBlue);
+            Assert.AreEqual(null, PacketSerializer.DeserializeCampaignObjectiveEvent(new byte[1]).ObjectiveName);
+            Assert.AreEqual(0, PacketSerializer.DeserializeCampaignAttritionEvent(new byte[2]).CurrentTickets);
+            Assert.AreEqual(null, PacketSerializer.DeserializeCampaignStrategicTargetEvent(new byte[2]).TargetName);
+            Assert.AreEqual(0, PacketSerializer.DeserializeCampaignMissionComplete(new byte[2]).TicketsBlue);
+            Assert.AreEqual(0u, PacketSerializer.DeserializeCampaignEntityState(new byte[8]).EntityId);
         }
     }
 }

@@ -534,7 +534,7 @@ namespace TCAMultiplayer.Tests
         }
 
         [Test]
-        public void GameSession_ArePlayersOnSameTeam_OnlyTrueInTeamMode()
+        public void GameSession_ArePlayersOnSameTeam_TrueInTeamAndCampaignModes()
         {
             using (var session = new GameSession(isHost: true))
             {
@@ -545,9 +545,19 @@ namespace TCAMultiplayer.Tests
                 second.Team = MultiplayerTeam.Team1;
 
                 Assert.IsFalse(session.ArePlayersOnSameTeam(1, 2));
+                Assert.IsFalse(session.ShouldSuppressFriendlyPlayerDamage(1, 2));
 
                 session.GameMode = MultiplayerGameMode.TeamDogfight;
                 Assert.IsTrue(session.ArePlayersOnSameTeam(1, 2));
+                Assert.IsTrue(session.ShouldSuppressFriendlyPlayerDamage(1, 2));
+                Assert.IsTrue(session.ShouldTreatPlayerKillAsFriendly(1, 2));
+
+                session.GameMode = MultiplayerGameMode.CampaignPvE;
+                Assert.IsTrue(session.ArePlayersOnSameTeam(1, 2));
+                Assert.IsFalse(session.ShouldSuppressFriendlyPlayerDamage(1, 2));
+                Assert.IsFalse(session.ShouldTreatPlayerKillAsFriendly(1, 2));
+
+                session.GameMode = MultiplayerGameMode.TeamDogfight;
 
                 second.Team = MultiplayerTeam.Team2;
                 Assert.IsFalse(session.ArePlayersOnSameTeam(1, 2));

@@ -1118,63 +1118,7 @@ namespace TCAMultiplayer.UI
             UIFactory.CreateNativeText("MISSION SETUP >", parent, 20, TextAlignmentOptions.Left);
             UIFactory.CreateDivider(parent, 0.16f);
 
-            var mapNames = MapHelper.GetSelectableMapNames();
-            string curMap = session?.MapName ?? MapHelper.GetDefaultMapName();
-            int selectedMapIdx = IndexOfOrZero(mapNames, curMap);
-            var mapDisplayNames = mapNames.Select(MapHelper.GetMapDisplayName).ToList();
-            var mapButton = Track(UIFactory.CreateLabeledSelector(
-                "Map >", mapDisplayNames, selectedMapIdx, parent,
-                isHost ? idx =>
-                {
-                    _lobby?.SetMap(mapNames[idx]);
-                    if (ModConfig.LastAirfield != null)
-                        ModConfig.LastAirfield.Value = MapHelper.GetDefaultAirfieldName(mapNames[idx]);
-                    RefreshUI();
-                } : (Action<int>)null));
-            if (mapButton != null)
-            {
-                if (isHost)
-                {
-                    mapButton.onClick.RemoveAllListeners();
-                    mapButton.onClick.AddListener(() =>
-                    {
-                        UIFactory.ShowNativeMapSelector(curMap, selectedMap =>
-                        {
-                            _lobby?.SetMap(selectedMap);
-                            if (ModConfig.LastAirfield != null)
-                                ModConfig.LastAirfield.Value = MapHelper.GetDefaultAirfieldName(selectedMap);
-                            RefreshUI();
-                        });
-                    });
-                }
-                else
-                {
-                    mapButton.interactable = false;
-                }
-            }
-
-            var spawnTypes = new List<string> { "Air Start", "Runway", "Ramp" };
-            int spawnIdx = Mathf.Clamp((int)(session?.SpawnType ?? Core.LobbySpawnType.Runway), 0, spawnTypes.Count - 1);
-            var spawnButton = Track(UIFactory.CreateLabeledSelector(
-                "Start >", spawnTypes, spawnIdx, parent,
-                isHost ? idx =>
-                {
-                    _lobby?.SetSpawnType((Core.LobbySpawnType)idx);
-                    if (ModConfig.HostSpawnType != null) ModConfig.HostSpawnType.Value = idx;
-                    RefreshUI();
-                } : (Action<int>)null));
-            if (spawnButton != null && !isHost) spawnButton.interactable = false;
-
-            var times = new List<string> { "Dawn", "Morning", "Noon", "Afternoon", "Evening", "Night" };
-            int timeIdx = Mathf.Clamp((int)(session?.TimeOfDay ?? TimeOfDaySetting.Morning), 0, times.Count - 1);
-            var timeButton = Track(UIFactory.CreateLabeledSelector(
-                "Time >", times, timeIdx, parent,
-                isHost ? idx =>
-                {
-                    _lobby?.SetTimeOfDay((TimeOfDaySetting)idx);
-                    if (ModConfig.HostTimeOfDay != null) ModConfig.HostTimeOfDay.Value = idx;
-                } : (Action<int>)null));
-            if (timeButton != null && !isHost) timeButton.interactable = false;
+            bool isCampaignPvE = session?.GameMode == MultiplayerGameMode.CampaignPvE;
 
             var modes = BuildModeOptions();
             int modeIdx = ModeIndex(session?.GameMode ?? MultiplayerGameMode.FreeForAllDogfight);
@@ -1188,6 +1132,74 @@ namespace TCAMultiplayer.UI
                     RefreshUI();
                 } : (Action<int>)null));
             if (modeButton != null && !isHost) modeButton.interactable = false;
+
+            if (isCampaignPvE)
+                DrawCampaignMissionSelector(parent, session, isHost);
+
+            string curMap = session?.MapName ?? MapHelper.GetDefaultMapName();
+
+            // Map / Start / Time come from the campaign mission itself, so these
+            // selectors only appear for non-campaign modes (where the host picks
+            // them). Hiding them for campaign also removes the red "locked" rows.
+            if (!isCampaignPvE)
+            {
+                var mapNames = MapHelper.GetSelectableMapNames();
+                int selectedMapIdx = IndexOfOrZero(mapNames, curMap);
+                var mapDisplayNames = mapNames.Select(MapHelper.GetMapDisplayName).ToList();
+                var mapButton = Track(UIFactory.CreateLabeledSelector(
+                    "Map >", mapDisplayNames, selectedMapIdx, parent,
+                    isHost ? idx =>
+                    {
+                        _lobby?.SetMap(mapNames[idx]);
+                        if (ModConfig.LastAirfield != null)
+                            ModConfig.LastAirfield.Value = MapHelper.GetDefaultAirfieldName(mapNames[idx]);
+                        RefreshUI();
+                    } : (Action<int>)null));
+                if (mapButton != null)
+                {
+                    if (isHost)
+                    {
+                        mapButton.onClick.RemoveAllListeners();
+                        mapButton.onClick.AddListener(() =>
+                        {
+                            UIFactory.ShowNativeMapSelector(curMap, selectedMap =>
+                            {
+                                _lobby?.SetMap(selectedMap);
+                                if (ModConfig.LastAirfield != null)
+                                    ModConfig.LastAirfield.Value = MapHelper.GetDefaultAirfieldName(selectedMap);
+                                RefreshUI();
+                            });
+                        });
+                    }
+                    else
+                    {
+                        mapButton.interactable = false;
+                    }
+                }
+
+                var spawnTypes = new List<string> { "Air Start", "Runway", "Ramp" };
+                int spawnIdx = Mathf.Clamp((int)(session?.SpawnType ?? Core.LobbySpawnType.Runway), 0, spawnTypes.Count - 1);
+                var spawnButton = Track(UIFactory.CreateLabeledSelector(
+                    "Start >", spawnTypes, spawnIdx, parent,
+                    isHost ? idx =>
+                    {
+                        _lobby?.SetSpawnType((Core.LobbySpawnType)idx);
+                        if (ModConfig.HostSpawnType != null) ModConfig.HostSpawnType.Value = idx;
+                        RefreshUI();
+                    } : (Action<int>)null));
+                if (spawnButton != null && !isHost) spawnButton.interactable = false;
+
+                var times = new List<string> { "Dawn", "Morning", "Noon", "Afternoon", "Evening", "Night" };
+                int timeIdx = Mathf.Clamp((int)(session?.TimeOfDay ?? TimeOfDaySetting.Morning), 0, times.Count - 1);
+                var timeButton = Track(UIFactory.CreateLabeledSelector(
+                    "Time >", times, timeIdx, parent,
+                    isHost ? idx =>
+                    {
+                        _lobby?.SetTimeOfDay((TimeOfDaySetting)idx);
+                        if (ModConfig.HostTimeOfDay != null) ModConfig.HostTimeOfDay.Value = idx;
+                    } : (Action<int>)null));
+                if (timeButton != null && !isHost) timeButton.interactable = false;
+            }
 
             if (ShowTeamCountSelection(session))
             {
@@ -1210,7 +1222,7 @@ namespace TCAMultiplayer.UI
             if (isHost)
             {
                 var toggle = UIFactory.CreateLabeledToggle(
-                    "Collisions >", session?.AircraftCollisionsEnabled ?? false, parent);
+                    "Collisions", session?.AircraftCollisionsEnabled ?? false, parent);
                 if (toggle != null)
                 {
                     toggle.onValueChanged.AddListener(v =>
@@ -1220,15 +1232,97 @@ namespace TCAMultiplayer.UI
                             ModConfig.HostAircraftCollisions.Value = v;
                     });
                 }
+                // (Campaign custom aircraft/loadouts are always on — no toggle.)
             }
             else
             {
                 UIFactory.CreateNativeText(
-                    $"Collisions > <color={Green}>{((session?.AircraftCollisionsEnabled ?? false) ? "ON" : "OFF")}</color>",
+                    $"Collisions: <color={Green}>{((session?.AircraftCollisionsEnabled ?? false) ? "ON" : "OFF")}</color>",
                     parent, 17, TextAlignmentOptions.Left);
             }
 
-            DrawAircraftSelectors(parent, session, curMap);
+            DrawAircraftSelectors(parent, session, curMap, isCampaignPvE);
+        }
+
+        private void DrawCampaignMissionSelector(Transform parent, GameSession session, bool isHost)
+        {
+            var missions = _lobby?.GetCampaignMissions()?.ToList() ?? new List<CampaignMissionDescriptor>();
+            if (missions.Count == 0)
+            {
+                UIFactory.CreateNativeText($"<color={Green}>NO CAMPAIGN MISSIONS FOUND.</color>", parent, 16, TextAlignmentOptions.Left);
+                return;
+            }
+
+            var current = session?.CampaignMission ?? default;
+            int selectedIdx = 0;
+            for (int i = 0; i < missions.Count; i++)
+            {
+                if (missions[i].Selection.Equals(current))
+                {
+                    selectedIdx = i;
+                    break;
+                }
+            }
+
+            // Mission name only — the native selector auto-shrinks long rows, so
+            // "Campaign / Mission" labels rendered inconsistently. The campaign is
+            // shown on the detail line below instead.
+            var labels = missions
+                .Select(m => m.MissionDisplayName)
+                .ToList();
+
+            var missionButton = Track(UIFactory.CreateLabeledSelector(
+                "Mission >", labels, selectedIdx, parent,
+                isHost ? idx =>
+                {
+                    _lobby?.SetCampaignMission(missions[idx].Selection);
+                    RefreshUI();
+                } : (Action<int>)null));
+            if (missionButton != null && !isHost)
+                missionButton.interactable = false;
+
+            var selected = missions[Mathf.Clamp(selectedIdx, 0, missions.Count - 1)];
+            // The map row is hidden for campaign, so the map lives here. Aircraft
+            // and loadout live on the "Mission aircraft" line below, so they're not
+            // repeated here — just campaign/map and home/objectives.
+            var campaignLine = UIFactory.CreateNativeText(
+                $"<color={DimGreen}>{selected.CampaignDisplayName} / {MapHelper.GetMapDisplayName(selected.MapName)}</color>",
+                parent, 15, TextAlignmentOptions.Left);
+            campaignLine.GetComponent<LayoutElement>().preferredHeight = 22f;
+            var detailText = UIFactory.CreateNativeText(
+                $"<color={DimGreen}>Home: {selected.HomeBase} / Objectives: {selected.PrimaryObjectiveCount} primary, {selected.SecondaryObjectiveCount} secondary</color>",
+                parent, 15, TextAlignmentOptions.Left);
+            detailText.GetComponent<LayoutElement>().preferredHeight = 22f;
+        }
+
+        private void DrawCampaignMissionDefaults(Transform parent, GameSession session)
+        {
+            var descriptor = ResolveSelectedCampaignMission(session);
+            string aircraft = !string.IsNullOrWhiteSpace(descriptor?.RecommendedAircraft)
+                ? descriptor.RecommendedAircraft
+                : session?.GetLocalPlayer()?.SelectedAircraft;
+            string loadout = !string.IsNullOrWhiteSpace(descriptor?.RecommendedLoadout)
+                ? descriptor.RecommendedLoadout
+                : session?.GetLocalPlayer()?.SelectedLoadout;
+            // Home base is shown on the mission detail line above, so it's not
+            // repeated here — just the fixed aircraft + loadout you'll fly.
+            string text = $"Mission aircraft > {aircraft} / {loadout}";
+            UIFactory.CreateNativeText($"<color={DimGreen}>{text}</color>", parent, 15, TextAlignmentOptions.Left);
+        }
+
+        private CampaignMissionDescriptor ResolveSelectedCampaignMission(GameSession session)
+        {
+            if (session == null)
+                return null;
+
+            var missions = _lobby?.GetCampaignMissions();
+            if (missions == null)
+                return null;
+
+            foreach (var mission in missions)
+                if (mission.Selection.Equals(session.CampaignMission))
+                    return mission;
+            return null;
         }
 
         private void DrawTeamSelector(Transform parent, GameSession session)
@@ -1252,7 +1346,7 @@ namespace TCAMultiplayer.UI
             }));
         }
 
-        private void DrawAircraftSelectors(Transform parent, GameSession session, string curMap)
+        private void DrawAircraftSelectors(Transform parent, GameSession session, string curMap, bool isCampaignPvE = false)
         {
             string curAircraft = session?.GetLocalPlayer()?.SelectedAircraft
                 ?? ModConfig.LastAircraft?.Value ?? "AV8B";
@@ -1286,6 +1380,9 @@ namespace TCAMultiplayer.UI
                 }));
             }
 
+            if (isCampaignPvE)
+                return;
+
             string curAirfield = session?.GetLocalPlayer()?.SelectedAirfield
                 ?? ModConfig.LastAirfield?.Value ?? "";
             var airfieldList = MapHelper.GetAirfieldNames(curMap);
@@ -1295,7 +1392,7 @@ namespace TCAMultiplayer.UI
                     curAirfield = MapHelper.GetDefaultAirfieldName(curMap);
                 var airfieldDisplayNames = airfieldList.Select(a => MapHelper.GetAirfieldDisplayName(curMap, a)).ToList();
                 int selectedAirfieldIdx = IndexOfOrZero(airfieldList, curAirfield);
-                Track(UIFactory.CreateLabeledSelector("Airfield >", airfieldDisplayNames, selectedAirfieldIdx, parent, idx =>
+                var airfieldButton = Track(UIFactory.CreateLabeledSelector("Airfield >", airfieldDisplayNames, selectedAirfieldIdx, parent, idx =>
                 {
                     _lobby?.SetAirfield(airfieldList[idx]);
                     if (ModConfig.LastAirfield != null) ModConfig.LastAirfield.Value = airfieldList[idx];
@@ -1891,12 +1988,12 @@ namespace TCAMultiplayer.UI
 
         private static List<string> BuildModeOptions()
         {
-            return new List<string> { "FFA Dogfight", "Team Dogfight" };
+            return new List<string> { "FFA Dogfight", "Team Dogfight", "Campaign PvE" };
         }
 
         private static int ModeIndex(MultiplayerGameMode mode)
         {
-            return Mathf.Clamp((int)mode, 0, 1);
+            return Mathf.Clamp((int)mode, 0, 2);
         }
 
         private static List<string> BuildTeamCountOptions(int playerCount)
@@ -1978,12 +2075,21 @@ namespace TCAMultiplayer.UI
         private static string BuildLobbySubtitle(GameSession session, bool isHost)
         {
             if (session == null) return "Waiting for lobby state.";
-            string map = MapHelper.GetMapDisplayName(session.MapName ?? MapHelper.GetDefaultMapName());
             string role = isHost ? "Host" : "Client";
+            string host = session.HostName ?? "Server";
+            string pilots = $"{session.PlayerCount}/{session.MaxPlayersTotal} pilots";
+
+            // Campaign: mode/mission/map already appear in the MODE and MISSION
+            // rows (and the detail line) below, so keep the header summary minimal
+            // to avoid repeating them.
+            if (session.GameMode == MultiplayerGameMode.CampaignPvE)
+                return $"{role} / {host} / {pilots}";
+
+            string map = MapHelper.GetMapDisplayName(session.MapName ?? MapHelper.GetDefaultMapName());
             string mode = session.GameMode == MultiplayerGameMode.TeamDogfight
                 ? $"Team Dogfight ({GameSession.ClampTeamCountForPlayers(session.TeamCount, session.PlayerCount)} teams)"
                 : "FFA Dogfight";
-            return $"{role} / {session.HostName ?? "Server"} / {map} / {mode} / {session.PlayerCount}/{session.MaxPlayersTotal} pilots";
+            return $"{role} / {host} / {map} / {mode} / {pilots}";
         }
 
         private static string GetLoadoutButtonText(string aircraftName, string loadoutName)
@@ -2071,6 +2177,8 @@ namespace TCAMultiplayer.UI
                 if (!player.IsReady) return false;
                 if (ShowTeamSelection(session)
                     && player.Team == MultiplayerTeam.None) return false;
+                if (session.GameMode == MultiplayerGameMode.CampaignPvE
+                    && !session.CampaignMission.IsValid) return false;
             }
             return true;
         }

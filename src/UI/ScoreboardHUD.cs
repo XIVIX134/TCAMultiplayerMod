@@ -37,6 +37,11 @@ namespace TCAMultiplayer.UI
         private bool _showFullScoreboard;
         private bool _uiBuilt;
 
+        /// <summary>Set by the plugin: hide the whole HUD (K/D chips, kill feed,
+        /// scoreboard) while another screen owns the view — e.g. the map respawn
+        /// menu, which replaces the old respawn overlay.</summary>
+        public static System.Func<bool> SuppressHud;
+
         public void Init(GameSession session, ScoreTracker scoreTracker)
         {
             _session = session;
@@ -48,7 +53,7 @@ namespace TCAMultiplayer.UI
             _showFullScoreboard = Input.GetKey(KeyCode.Tab);
             if (_session == null || _scoreTracker == null) return;
             var state = _session.StateMachine.CurrentState;
-            if (!ShouldShowHud(state))
+            if (!ShouldShowHud(state) || SuppressHud?.Invoke() == true)
             {
                 if (_uiBuilt) HideAll();
                 return;

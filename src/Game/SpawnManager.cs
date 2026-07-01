@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using UnityEngine;
 using Falcon;
+using Falcon.Game2.Arena2;
 using Falcon.UniversalAircraft;
 using Falcon.Factions;
 using Falcon.Utilities;
@@ -26,6 +27,7 @@ namespace TCAMultiplayer.Game
         private readonly AircraftSpawner _spawner;
         private readonly FloatingOriginService _originService;
         private readonly GameEventBridge _eventBridge;
+        private readonly CampaignPvEManager _campaignPvE;
         private JFaction _localFaction; // lazy-initialized in EnsureLocalFaction()
 
         private UniAircraft _localAircraft;
@@ -45,12 +47,14 @@ namespace TCAMultiplayer.Game
             GameSession session,
             AircraftSpawner spawner,
             FloatingOriginService originService,
-            GameEventBridge eventBridge)
+            GameEventBridge eventBridge,
+            CampaignPvEManager campaignPvE = null)
         {
             _session = session ?? throw new ArgumentNullException(nameof(session));
             _spawner = spawner ?? throw new ArgumentNullException(nameof(spawner));
             _originService = originService ?? throw new ArgumentNullException(nameof(originService));
             _eventBridge = eventBridge ?? throw new ArgumentNullException(nameof(eventBridge));
+            _campaignPvE = campaignPvE;
             Log.Info(Tag, "Initialized");
         }
 
@@ -113,6 +117,14 @@ namespace TCAMultiplayer.Game
 
             // Get aircraft from player selection, ModConfig, or first available from game data
             string aircraftType = player.SelectedAircraft;
+            bool useCampaignMissionDefaults = _session.GameMode == MultiplayerGameMode.CampaignPvE
+                && !_session.CampaignAllowCustomLoadouts;
+            if (useCampaignMissionDefaults && _campaignPvE != null)
+            {
+                string campaignAircraft = _campaignPvE.GetRecommendedAircraft(aircraftType);
+                if (!string.IsNullOrWhiteSpace(campaignAircraft))
+                    aircraftType = campaignAircraft;
+            }
             if (string.IsNullOrEmpty(aircraftType))
                 aircraftType = ModConfig.LastAircraft?.Value;
             if (string.IsNullOrEmpty(aircraftType))
@@ -128,23 +140,49 @@ namespace TCAMultiplayer.Game
                 aircraftType = resolvedAircraft;
                 player.SelectedAircraft = resolvedAircraft;
             }
-            string loadoutName = LoadoutHelper.ResolveLoadoutForAircraft(aircraftType, player.SelectedLoadout);
+            string preferredLoadout = player.SelectedLoadout;
+            if (useCampaignMissionDefaults && _campaignPvE != null)
+            {
+                string campaignLoadout = _campaignPvE.GetRecommendedLoadout();
+                if (string.IsNullOrWhiteSpace(campaignLoadout))
+                    campaignLoadout = _campaignPvE.GetFallbackLoadout(aircraftType, preferredLoadout);
+                if (!string.IsNullOrWhiteSpace(campaignLoadout))
+                    preferredLoadout = campaignLoadout;
+            }
+            string loadoutName = LoadoutHelper.ResolveLoadoutForAircraft(aircraftType, preferredLoadout);
             if (!string.Equals(player.SelectedLoadout, loadoutName, StringComparison.Ordinal))
             {
                 Log.Warning(Tag, $"Selected loadout '{player.SelectedLoadout}' unavailable for '{aircraftType}', using '{loadoutName}'");
                 player.SelectedLoadout = loadoutName;
             }
-            Log.Info(Tag, $"Spawning aircraft: {aircraftType}, airfield: {player.SelectedAirfield}, spawn: {_session.SpawnType}");
+            string selectedAirfield = player.SelectedAirfield;
+            object selectedAirfieldObject = null;
+            if (_session.GameMode == MultiplayerGameMode.CampaignPvE && _campaignPvE != null)
+            {
+                string homeBase = _campaignPvE.GetHomeBase();
+                string campaignAirfield = string.IsNullOrWhiteSpace(homeBase)
+                    ? selectedAirfield
+                    : homeBase;
+                if (!string.IsNullOrWhiteSpace(campaignAirfield))
+                {
+                    selectedAirfield = ResolveAirfieldForSpawn(campaignAirfield, out selectedAirfieldObject, logResolution: true);
+                    player.SelectedAirfield = selectedAirfield;
+                    if (!string.Equals(selectedAirfield, campaignAirfield, StringComparison.Ordinal))
+                        Log.Info(Tag, $"Resolved campaign home base '{campaignAirfield}' to airfield '{selectedAirfield}'");
+                }
+            }
+            Log.Info(Tag, $"Spawning aircraft: {aircraftType}, airfield: {selectedAirfield}, spawn: {_session.EffectiveSpawnType}");
 
             // Resolve spawn position from airfield or session spawn type
-            bool isAirStart = _session.SpawnType == LobbySpawnType.InAir;
+            // (EffectiveSpawnType: campaign sorties always launch from the runway).
+            bool isAirStart = _session.EffectiveSpawnType == LobbySpawnType.InAir;
             Vector3 position;
             Quaternion rotation;
-            int spawnSlot = GetSpawnSlot(player.PeerId, player.SelectedAirfield);
-            int spawnCount = GetSpawnSlotCount(player.SelectedAirfield);
-            if (!TryGetSpawnPosition(player.SelectedAirfield, isAirStart, spawnSlot, spawnCount, out position, out rotation))
+            int spawnSlot = GetSpawnSlot(player.PeerId, selectedAirfield);
+            int spawnCount = GetSpawnSlotCount(selectedAirfield);
+            if (!TryGetSpawnPosition(selectedAirfield, selectedAirfieldObject, isAirStart, spawnSlot, spawnCount, out position, out rotation))
             {
-                Log.Error(Tag, $"Cannot spawn on ground: no native spawn point for airfield '{player.SelectedAirfield}'");
+                Log.Error(Tag, $"Cannot spawn on ground: no native spawn point for airfield '{selectedAirfield}'");
                 return null;
             }
 
@@ -168,7 +206,9 @@ namespace TCAMultiplayer.Game
             }
 
             // Apply loadout post-spawn
-            ApplyLoadout(aircraft, loadoutName);
+            ApplyLoadout(aircraft, loadoutName, _session.GameMode == MultiplayerGameMode.CampaignPvE
+                ? _campaignPvE?.GetRecommendedAmmoBelt(aircraftType)
+                : null);
 
             // Subscribe to destruction event for death detection
             aircraft.OnAircraftDestroyed += HandleAircraftDestroyed;
@@ -246,11 +286,12 @@ namespace TCAMultiplayer.Game
         public void GetSpawnPosition(string airfieldName, bool isAirStart,
             out Vector3 position, out Quaternion rotation)
         {
-            TryGetSpawnPosition(airfieldName, isAirStart, 0, 1, out position, out rotation);
+            TryGetSpawnPosition(airfieldName, null, isAirStart, 0, 1, out position, out rotation);
         }
 
         private bool TryGetSpawnPosition(
             string airfieldName,
+            object airfieldObject,
             bool isAirStart,
             int spawnSlot,
             int spawnCount,
@@ -259,7 +300,73 @@ namespace TCAMultiplayer.Game
         {
             // Use AirfieldHelper to resolve real airfield positions from game scene data.
             // This finds the actual Airfield2 component and uses native runway/ramp slots.
-            var spawnType = _session.SpawnType;
+            var spawnType = _session.EffectiveSpawnType;
+
+            if (_session.GameMode == MultiplayerGameMode.CampaignPvE
+                && airfieldObject == null
+                && !string.IsNullOrWhiteSpace(airfieldName))
+            {
+                string resolvedAirfield = ResolveAirfieldForSpawn(airfieldName, out airfieldObject, logResolution: true);
+                if (airfieldObject != null && !string.Equals(resolvedAirfield, airfieldName, StringComparison.Ordinal))
+                    airfieldName = resolvedAirfield;
+            }
+
+            if (airfieldObject != null)
+            {
+                try
+                {
+                    if (AirfieldHelper.TryGetSpawnPoint(
+                            airfieldObject,
+                            spawnType,
+                            spawnSlot,
+                            spawnCount,
+                            out var pos,
+                            out var rot))
+                    {
+                        position = pos;
+                        rotation = rot;
+                        Log.Info(Tag, $"Resolved native airfield object '{airfieldName}' slot {spawnSlot + 1}/{spawnCount} → pos={position}, rot={rotation.eulerAngles}");
+                        return true;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Log.Warning(Tag, $"Native airfield object spawn failed for '{airfieldName}': {ex.Message}");
+                }
+
+                if (_session.GameMode == MultiplayerGameMode.CampaignPvE)
+                {
+                    Log.Warning(Tag, $"Campaign airfield object '{airfieldName}' had no usable {spawnType} spawn point");
+                    if (AirfieldHelper.TryGetDeterministicSpawnPoint(
+                            spawnType,
+                            spawnSlot,
+                            spawnCount,
+                            out var fallbackName,
+                            out var fallbackPos,
+                            out var fallbackRot))
+                    {
+                        position = fallbackPos;
+                        rotation = fallbackRot;
+                        Log.Info(Tag, $"Resolved campaign fallback airfield '{fallbackName}' for '{airfieldName}' slot {spawnSlot + 1}/{spawnCount} → pos={position}, rot={rotation.eulerAngles}");
+                        return true;
+                    }
+                }
+            }
+
+            if (_session.GameMode == MultiplayerGameMode.CampaignPvE)
+            {
+                if (isAirStart)
+                {
+                    position = AirSpawnDefault;
+                    rotation = AirSpawnRotation;
+                    return true;
+                }
+
+                Log.Warning(Tag, $"Could not resolve campaign native ground spawn for airfield '{airfieldName}'");
+                position = Vector3.zero;
+                rotation = Quaternion.identity;
+                return false;
+            }
 
             if (!string.IsNullOrEmpty(airfieldName))
             {
@@ -338,17 +445,222 @@ namespace TCAMultiplayer.Game
         private List<ulong> GetSpawnPeerIdsForAirfield(string airfieldName)
         {
             var peerIds = new List<ulong>();
-            string normalizedAirfield = NormalizeAirfieldName(airfieldName);
+            string normalizedAirfield = NormalizeAirfieldName(ResolveAirfieldForSpawn(airfieldName, out _));
             foreach (var player in _session.Players.Values)
             {
                 if (player == null) continue;
-                if (NormalizeAirfieldName(player.SelectedAirfield) != normalizedAirfield) continue;
+                if (NormalizeAirfieldName(ResolveAirfieldForSpawn(player.SelectedAirfield, out _)) != normalizedAirfield) continue;
                 peerIds.Add(player.PeerId);
             }
 
             if (peerIds.Count == 0)
                 peerIds.Add(_session.LocalPeerId);
             return peerIds;
+        }
+
+        private string ResolveAirfieldForSpawn(string airfieldName, out object airfieldObject, bool logResolution = false)
+        {
+            airfieldObject = null;
+            if (_session.GameMode != MultiplayerGameMode.CampaignPvE)
+                return airfieldName;
+
+            string homeBase = _campaignPvE?.GetHomeBase() ?? "";
+            if (string.IsNullOrWhiteSpace(homeBase))
+                homeBase = airfieldName;
+
+            object arenaHomeAirfield = _campaignPvE?.GetHomeBaseAirfieldObject();
+            string arenaHomeAirfieldName = AirfieldHelper.GetAirfieldName(arenaHomeAirfield);
+            if (arenaHomeAirfield != null && !string.IsNullOrWhiteSpace(arenaHomeAirfieldName))
+            {
+                airfieldObject = arenaHomeAirfield;
+                if (logResolution && string.Equals(airfieldName, homeBase, StringComparison.OrdinalIgnoreCase))
+                    Log.Info(Tag, $"Resolved campaign home base '{homeBase}' through ArenaGame.HomeBase to native airfield '{arenaHomeAirfieldName}'");
+                return arenaHomeAirfieldName;
+            }
+
+            try
+            {
+                // Resolve the mission's home base by its known name first, then any
+                // friendly-faction airfield. This avoids the deterministic fallback
+                // below ever landing on the ENEMY airfield when ArenaGame.HomeBase
+                // isn't populated yet on a given client (the cause of players
+                // spawning at the enemy base).
+                if ((TryResolveCampaignStrategicTarget(homeBase, out var homeTarget)
+                        || TryResolveCampaignStrategicTarget(airfieldName, out homeTarget))
+                    && homeTarget?.Airfield != null)
+                {
+                    airfieldObject = homeTarget.Airfield;
+                    string resolved = AirfieldHelper.GetAirfieldName(homeTarget.Airfield) ?? homeTarget.Airfield.name;
+                    if (logResolution)
+                        Log.Info(Tag, $"Resolved campaign home base '{homeBase}' to native airfield '{resolved}'");
+                    return resolved;
+                }
+
+                var friendlyAirfield = GetPlayerFactionAirfieldObject();
+                if (friendlyAirfield != null)
+                {
+                    airfieldObject = friendlyAirfield;
+                    string resolved = AirfieldHelper.GetAirfieldName(friendlyAirfield) ?? "";
+                    if (logResolution)
+                        Log.Warning(Tag, $"Home base '{homeBase}' airfield not directly available; using friendly-faction airfield '{resolved}'");
+                    if (!string.IsNullOrWhiteSpace(resolved))
+                        return resolved;
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Warning(Tag, $"Campaign home base airfield lookup failed for '{airfieldName}': {ex.Message}");
+            }
+
+            if (AirfieldHelper.TryResolveLoadedAirfieldName(airfieldName, out var loadedName, out var loadedAirfield)
+                && loadedAirfield != null)
+            {
+                airfieldObject = loadedAirfield;
+                if (logResolution)
+                    Log.Info(Tag, $"Resolved campaign airfield '{airfieldName}' to loaded native airfield '{loadedName}'");
+                return loadedName ?? airfieldName;
+            }
+
+            object loadedDefaultAirfieldObject = GetDeterministicLoadedAirfieldObject();
+            if (loadedDefaultAirfieldObject != null)
+            {
+                airfieldObject = loadedDefaultAirfieldObject;
+                string fallbackName = AirfieldHelper.GetAirfieldName(loadedDefaultAirfieldObject) ?? airfieldName;
+                if (logResolution)
+                    Log.Warning(Tag, $"Campaign home base '{airfieldName}' did not resolve to a native airfield; using deterministic loaded airfield '{fallbackName}'");
+                return fallbackName;
+            }
+
+            if (AirfieldHelper.TryGetDeterministicLoadedAirfield(out var deterministicName, out var deterministicObject)
+                && deterministicObject != null)
+            {
+                airfieldObject = deterministicObject;
+                if (logResolution)
+                    Log.Warning(Tag, $"Campaign home base '{airfieldName}' did not resolve to a native airfield; using deterministic loaded airfield '{deterministicName}'");
+                return deterministicName ?? airfieldName;
+            }
+
+            return airfieldName;
+        }
+
+        private static bool TryResolveCampaignStrategicTarget(string name, out StrategicTarget2 target)
+        {
+            target = null;
+            if (string.IsNullOrWhiteSpace(name))
+                return false;
+
+            if (StrategicTarget2.AllLoadedTargetsByMapName != null
+                && StrategicTarget2.AllLoadedTargetsByMapName.TryGetValue(name, out target)
+                && target != null)
+            {
+                return true;
+            }
+
+            string normalized = NormalizeAirfieldName(name);
+            foreach (var entry in StrategicTarget2.AllLoadedTargetsByMapName ?? new Dictionary<string, StrategicTarget2>())
+            {
+                var candidate = entry.Value;
+                if (candidate == null)
+                    continue;
+
+                string airfieldName = AirfieldHelper.GetAirfieldName(candidate.Airfield);
+                if (NormalizeAirfieldName(entry.Key) == normalized
+                    || NormalizeAirfieldName(candidate.name) == normalized
+                    || NormalizeAirfieldName(candidate.DisplayName) == normalized
+                    || NormalizeAirfieldName(candidate.HudName) == normalized
+                    || NormalizeAirfieldName(airfieldName) == normalized)
+                {
+                    target = candidate;
+                    return true;
+                }
+            }
+
+            foreach (var candidate in StrategicTarget2.AllLoadedTarget ?? new List<StrategicTarget2>())
+            {
+                if (candidate == null)
+                    continue;
+
+                string airfieldName = AirfieldHelper.GetAirfieldName(candidate.Airfield);
+                if (NormalizeAirfieldName(candidate.name) == normalized
+                    || NormalizeAirfieldName(candidate.DisplayName) == normalized
+                    || NormalizeAirfieldName(candidate.HudName) == normalized
+                    || NormalizeAirfieldName(airfieldName) == normalized)
+                {
+                    target = candidate;
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        /// <summary>
+        /// Returns the airfield of the player-faction home base, or failing that any
+        /// loaded strategic target on the player's faction that owns an airfield
+        /// (deterministic by map name). Never returns an enemy airfield, so all
+        /// players spawn on the friendly side even when ArenaGame.HomeBase is not
+        /// yet populated.
+        /// </summary>
+        private object GetPlayerFactionAirfieldObject()
+        {
+            try
+            {
+                string playerFaction = _campaignPvE?.GetPlayerFaction() ?? "";
+                var targets = StrategicTarget2.AllLoadedTarget;
+                if (targets == null)
+                    return null;
+
+                StrategicTarget2 best = null;
+                foreach (var target in targets)
+                {
+                    if (target == null || target.Airfield == null)
+                        continue;
+                    if (!string.IsNullOrWhiteSpace(playerFaction)
+                        && !string.Equals(target.Faction?.Name, playerFaction, StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    if (best == null || string.CompareOrdinal(target.name, best.name) < 0)
+                        best = target;
+                }
+
+                return best?.Airfield;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static object GetDeterministicLoadedAirfieldObject()
+        {
+            try
+            {
+                var loadedMap = Falcon.Game2.GameLogic.Instance?.LoadedMap;
+                if (loadedMap == null)
+                    return null;
+
+                if (loadedMap.Airfields != null && loadedMap.Airfields.Count > 0)
+                {
+                    var sortedAirfields = new List<Falcon.Game2.Airfield2>(loadedMap.Airfields);
+                    sortedAirfields.Sort((a, b) => string.CompareOrdinal(a?.name, b?.name));
+                    foreach (var airfield in sortedAirfields)
+                    {
+                        if (airfield != null && !string.IsNullOrWhiteSpace(airfield.name))
+                            return airfield;
+                    }
+                }
+
+                if (loadedMap.DefaultAirfield != null
+                    && !string.IsNullOrWhiteSpace(loadedMap.DefaultAirfield.name))
+                {
+                    return loadedMap.DefaultAirfield;
+                }
+            }
+            catch
+            {
+                // Fall through to null.
+            }
+
+            return null;
         }
 
         private static string NormalizeAirfieldName(string value)
@@ -380,7 +692,7 @@ namespace TCAMultiplayer.Game
                 UniAircraft aircraft = GameDataAircraft.SpawnAircraft(
                     name,
                     aircraftType,
-                    _localFaction,
+                    ResolveLocalFaction(),
                     PilotSkill.Ace,
                     spawnPosition,
                     rotation,
@@ -434,7 +746,23 @@ namespace TCAMultiplayer.Game
         /// <summary>
         /// Apply a loadout to the spawned aircraft via Stores.LoadLoadout.
         /// </summary>
-        private static void ApplyLoadout(UniAircraft aircraft, string loadoutName)
+        private JFaction ResolveLocalFaction()
+        {
+            if (_session.GameMode == MultiplayerGameMode.CampaignPvE && _campaignPvE != null)
+            {
+                string campaignFaction = _campaignPvE.GetPlayerFaction();
+                if (!string.IsNullOrWhiteSpace(campaignFaction))
+                {
+                    var faction = GameDataFactions.GetByName(campaignFaction);
+                    if (faction != null)
+                        return faction;
+                }
+            }
+
+            return _localFaction;
+        }
+
+        private static void ApplyLoadout(UniAircraft aircraft, string loadoutName, string ammoBeltName = null)
         {
             if (string.IsNullOrEmpty(loadoutName)) return;
 
@@ -443,7 +771,10 @@ namespace TCAMultiplayer.Game
                 if (aircraft.Stores != null)
                 {
                     aircraft.Stores.LoadLoadout(loadoutName);
-                    LoadDefaultAmmoBelt(aircraft);
+                    if (!string.IsNullOrWhiteSpace(ammoBeltName))
+                        LoadAmmoBelt(aircraft, ammoBeltName);
+                    else
+                        LoadDefaultAmmoBelt(aircraft);
                     Log.Info(Tag, $"Applied loadout '{loadoutName}'");
                 }
             }
@@ -464,6 +795,15 @@ namespace TCAMultiplayer.Game
 
             aircraft.Stores.LoadAmmoBelt(beltName);
             Log.Info(Tag, $"Applied default ammo belt '{beltName}'");
+        }
+
+        private static void LoadAmmoBelt(UniAircraft aircraft, string beltName)
+        {
+            if (aircraft?.Stores == null || aircraft.FireControl?.Gun == null || string.IsNullOrWhiteSpace(beltName))
+                return;
+
+            aircraft.Stores.LoadAmmoBelt(beltName);
+            Log.Info(Tag, $"Applied ammo belt '{beltName}'");
         }
 
         /// <summary>

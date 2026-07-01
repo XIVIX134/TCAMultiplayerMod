@@ -1,0 +1,1584 @@
+using System;
+using System.Collections.Generic;
+using System.Reflection;
+using System.Runtime.CompilerServices;
+using Cysharp.Threading.Tasks;
+using Falcon;
+using Falcon.Constants;
+using Falcon.Factions;
+using Falcon.Game2;
+using Falcon.Game2.Arena2;
+using Falcon.Game2.UI;
+using Falcon.Targeting;
+using Falcon.UI;
+using Falcon.Utilities;
+using Falcon.World;
+using HarmonyLib;
+using TCAMultiplayer.Core;
+using TCAMultiplayer.Protocol;
+using UnityEngine;
+using UnityEngine.SceneManagement;
+
+namespace TCAMultiplayer.Game
+{
+    /// <summary>
+    /// Owns Campaign PvE lifecycle and host-authoritative Arena runtime sync.
+    /// </summary>
+    public sealed class CampaignPvEManager : IDisposable
+    {
+        private const string Tag = "CAMPAIGN-PVE";
+        private const float SnapshotInterval = 1.0f;
+        private const float MenuUpdateInterval = 0.25f; // arena menu text refresh rate (was every frame)
+        private float _lastMenuUpdateTime;
+
+        private readonly GameSession _session;
+        private readonly ConnectionManager _connection;
+        private readonly PacketRouter _router;
+        private readonly CampaignMissionCatalog _catalog = new CampaignMissionCatalog();
+
+        private ArenaMissionParams _missionParams;
+        private ArenaMissionRuntime _runtime;
+        private bool _disposed;
+        private bool _arenaSceneLoaded;
+        private float _lastSnapshotTime;
+        private uint _snapshotSequence;
+        private bool _missionCompleteBroadcasted;
+        private bool _awaitingSortie;
+        private Action _onStartSortie;
+        private bool _loggedMissingObjectives;
+        private bool _loggedMissingStrategicTargets;
+        private CampaignEntityStateManager _entityStateManager;
+
+        public ArenaMissionParams MissionParams => _missionParams;
+        public ArenaMissionRuntime Runtime => _runtime;
+        public bool IsActive => _runtime != null;
+
+        // The selected mission's designed start time-of-day (e.g. 6.0 = dawn,
+        // 18.0 = dusk) and whether the sun advances during flight. Native arena
+        // uses these per-mission; the lobby time picker stays for dogfight modes.
+        // NOTE: read from the mission DESCRIPTOR, not _missionParams.Arena — the
+        // latter is a freshly-constructed ArenaMission whose StartTimeHours is the
+        // default 9.0, never the real mission's time. The descriptor copies the
+        // real values from GameData.Core.ArenaMissions.
+        private float _missionStartTimeHours = 9f;
+        private bool _missionTimePasses;
+        public float MissionStartTimeHours => _missionStartTimeHours;
+        public bool MissionTimePasses => _missionTimePasses;
+        public int RejectedRuntimePacketCount { get; private set; }
+
+        /// <summary>Shared mission pilot pool (host-authoritative, synced via snapshots).</summary>
+        public int PilotsAvailable => _runtime?.PilotsAvailable ?? 0;
+
+        /// <summary>True when a dead player may still re-sortie (respawn enabled and pilots remain).</summary>
+        public bool CanRespawn =>
+            (ModConfig.HostCampaignRespawn?.Value ?? true)
+            && _runtime != null
+            && _runtime.PilotsAvailable > 0;
+
+        /// <summary>
+        /// Host-only: consume one pilot from the shared pool for a confirmed player
+        /// death (any player). Native pilot accounting is suppressed in MP, so this
+        /// is the single source of truth. Forces a snapshot so clients see the new
+        /// count promptly.
+        /// </summary>
+        public void NotifyAuthoritativePlayerDeath()
+        {
+            if (_disposed || !_session.IsHost || _runtime == null)
+                return;
+
+            if (_runtime.PilotsAvailable > 0)
+            {
+                _runtime.PilotsAvailable--;
+                Log.Info(Tag, $"Campaign pilot lost; {_runtime.PilotsAvailable} remaining");
+            }
+
+            BroadcastSnapshot(force: true);
+        }
+        public event Action<bool> OnMissionCompleted;
+        public CampaignEntityStateManager EntityStateManager
+        {
+            get => _entityStateManager;
+            set => _entityStateManager = value;
+        }
+
+        public CampaignPvEManager(GameSession session, ConnectionManager connection, PacketRouter router)
+        {
+            _session = session ?? throw new ArgumentNullException(nameof(session));
+            _connection = connection ?? throw new ArgumentNullException(nameof(connection));
+            _router = router ?? throw new ArgumentNullException(nameof(router));
+
+            _router.Register(PacketType.CampaignMissionStart, HandleMissionStartRaw);
+            _router.Register(PacketType.CampaignRuntimeSnapshot, HandleRuntimeSnapshotRaw);
+            _router.Register(PacketType.CampaignObjectiveEvent, HandleObjectiveEventRaw);
+            _router.Register(PacketType.CampaignAttritionEvent, HandleAttritionEventRaw);
+            _router.Register(PacketType.CampaignStrategicTargetEvent, HandleStrategicTargetEventRaw);
+            _router.Register(PacketType.CampaignMissionComplete, HandleMissionCompleteRaw);
+            _router.Register(PacketType.CampaignEntityState, HandleEntityStateRaw);
+        }
+
+        public async UniTask<bool> LoadArenaSceneAndInitialize(LoadingScreen loadingScreen)
+        {
+            if (_session.GameMode != TCAMultiplayer.Core.MultiplayerGameMode.CampaignPvE)
+                return false;
+
+            var descriptor = _catalog.Resolve(_session.CampaignMission);
+            if (descriptor == null)
+            {
+                Log.Error(Tag, "Cannot initialize Campaign PvE: selected mission is invalid");
+                return false;
+            }
+
+            // Capture the mission's real designed time-of-day (the descriptor read
+            // it from GameData.Core.ArenaMissions; the ArenaMissionParams below does not).
+            _missionStartTimeHours = descriptor.StartTimeHours;
+            _missionTimePasses = descriptor.TimePasses;
+
+            _missionParams = _catalog.CreateMissionParams(descriptor.Selection);
+            if (_missionParams?.Arena == null)
+            {
+                Log.Error(Tag, $"Cannot initialize Campaign PvE: Arena mission '{descriptor.ArenaMissionName}' failed to load");
+                return false;
+            }
+
+            loadingScreen?.SetProgress(0.98f, "ARENA");
+            if (!SceneManager.GetSceneByName(GameScenes.G2Arena).isLoaded)
+            {
+                await SceneManager.LoadSceneAsync(GameScenes.G2Arena, LoadSceneMode.Additive).ToUniTask();
+                _arenaSceneLoaded = true;
+            }
+            else
+            {
+                _arenaSceneLoaded = true;
+            }
+
+            float timeout = Time.realtimeSinceStartup + 10f;
+            while (ArenaGame.Instance == null && Time.realtimeSinceStartup < timeout)
+                await UniTask.Yield();
+
+            if (ArenaGame.Instance == null)
+            {
+                Log.Error(Tag, "ArenaGame.Instance timed out");
+                return false;
+            }
+
+            InitializeArenaRuntime(_missionParams);
+            BroadcastMissionStart(descriptor);
+            BroadcastSnapshot(force: true);
+            Log.Info(Tag, $"Campaign PvE initialized: {descriptor.CampaignDisplayName} / {descriptor.MissionDisplayName}");
+            return true;
+        }
+
+        public bool AwaitingSortie => _awaitingSortie;
+
+        /// <summary>
+        /// Show the native Arena briefing menu (map camera, objectives, mission
+        /// summary, START SORTIE) and defer the local player's spawn until the
+        /// player presses START SORTIE — mirroring native single-player. This is
+        /// the campaign pre-flight screen and also the re-sortie screen between
+        /// lives. <paramref name="onStartSortie"/> runs the actual spawn.
+        /// </summary>
+        public void ShowBriefingMenu(Action onStartSortie, Action onChangeLoadout = null, Action onExitToMenu = null)
+        {
+            _onStartSortie = onStartSortie;
+            _awaitingSortie = true;
+
+            try
+            {
+                SwitchToMapCamera();
+                // The sortie hides the in-world strategic labels to keep the
+                // cockpit clean; re-show them here so the briefing map (and the
+                // re-sortie map after a death) shows the full base overview.
+                ShowArenaIcons(true);
+
+                var menu = ArenaGame.Instance?.MenuUI;
+                // Seed the menu's loadout/aircraft from the player's current
+                // selection so the native LOADOUT button shows what they picked.
+                SeedBriefingSelectionFromPlayer();
+
+                if (menu != null)
+                {
+                    menu.OnTakeOffPressed = HandleTakeOffPressed;
+                    // The native "MAIN MENU" button leaves the match (host -> lobby
+                    // for everyone, client -> disconnect). Relabel it and gate it
+                    // behind the same Yes/No confirmation as the in-game pause menu.
+                    TCAMultiplayer.UI.MapMenuUI.WireExitWithConfirm(menu,
+                        _session.IsHost ? "Return to Lobby" : "Leave Session",
+                        onExitToMenu);
+                    menu.Show(true);
+                    // With custom loadouts on, replace the native rearm dialog
+                    // (loadout/ammo only) with the mod's full aircraft+loadout
+                    // selector so players can also change aircraft. Wired AFTER
+                    // Show(true): the native menu's OnEnable re-adds its own LOADOUT
+                    // listener, so wiring earlier would leave both attached (native
+                    // rearm dialog opening on top of the mod selector).
+                    WireLoadoutButton(menu, onChangeLoadout);
+                    menu.ShowMissionCompleteText(false);
+                    menu.ShowMissionFailedText(false);
+                    // The dogfight map-respawn menu hides the objectives panel;
+                    // campaign has real objectives, so make sure it's visible.
+                    TCAMultiplayer.UI.MapMenuUI.SetObjectivesVisible(menu, true);
+                    menu.UpdateObjectivesText();
+                    menu.UpdateSummaryText();
+                    menu.EnableSorties(CanSortieNow());
+                }
+
+                UnityEngine.Cursor.lockState = CursorLockMode.None;
+                UnityEngine.Cursor.visible = true;
+                Log.Info(Tag, "Campaign briefing menu shown; awaiting START SORTIE");
+            }
+            catch (Exception ex)
+            {
+                Log.Warning(Tag, $"Failed to show campaign briefing menu: {ex.Message}; sortieing immediately");
+                HandleTakeOffPressed();
+            }
+        }
+
+        private bool CanSortieNow()
+        {
+            return _runtime != null && _runtime.PilotsAvailable > 0 && !_runtime.IsMissionComplete;
+        }
+
+        /// <summary>
+        /// Present the briefing map as the mission-failed screen: MISSION FAILED
+        /// banner, the host's TAKE OFF button repurposed as RETRY MISSION
+        /// (restarts the mission for everyone), and Return to Lobby for all.
+        /// Returns false when the native menu isn't available so the caller can
+        /// fall back to the legacy overlay.
+        /// </summary>
+        public bool ShowMissionFailedBriefing(Action onRetry, Action onChangeLoadout, Action onExitToMenu)
+        {
+            var menu = ArenaGame.Instance?.MenuUI;
+            if (menu == null)
+                return false;
+
+            ShowBriefingMenu(onRetry, onChangeLoadout, onExitToMenu);
+            try
+            {
+                menu.ShowMissionFailedText(true);
+                if (_session.IsHost && onRetry != null)
+                    TCAMultiplayer.UI.MapMenuUI.SetTakeOffState(menu, true, "Retry Mission >>>");
+                else
+                    TCAMultiplayer.UI.MapMenuUI.SetTakeOffState(menu, false, "Waiting for Host");
+            }
+            catch (Exception ex)
+            {
+                Log.Warning(Tag, $"Failed to style mission-failed briefing: {ex.Message}");
+            }
+            return true;
+        }
+
+        private void HandleTakeOffPressed()
+        {
+            if (!_awaitingSortie)
+                return;
+            _awaitingSortie = false;
+
+            // Carry the briefing-menu loadout choice into the spawn selection.
+            ApplyBriefingSelectionToPlayer();
+
+            var callback = _onStartSortie;
+            _onStartSortie = null;
+            TCAMultiplayer.UI.MapMenuUI.CloseConfirmDialog();
+            try
+            {
+                ArenaGame.Instance?.MenuUI?.Show(false);
+            }
+            catch { }
+
+            Log.Info(Tag, "START SORTIE pressed; launching local player");
+            callback?.Invoke();
+        }
+
+        /// <summary>
+        /// Tear down the arena when the session returns to the lobby: hide the
+        /// briefing menu, stop the runtime, and unload the arena scene — while
+        /// keeping the manager alive for the next mission. Without this the
+        /// briefing menu/map is left stacked under the lobby UI.
+        /// </summary>
+        public void ResetForLobby()
+        {
+            _awaitingSortie = false;
+            _onStartSortie = null;
+            TCAMultiplayer.UI.MapMenuUI.CloseConfirmDialog();
+            try
+            {
+                ArenaGame.Instance?.MenuUI?.Show(false);
+            }
+            catch { }
+
+            if (_arenaSceneLoaded)
+                DisposeNativeArena();
+            _arenaSceneLoaded = false;
+        }
+
+        // Custom-loadout campaigns let players pick aircraft/loadout on the
+        // briefing menu (native LOADOUT button writes ArenaGame.Selected*). Bridge
+        // that to the player's session selection, which the spawner reads.
+        private void SeedBriefingSelectionFromPlayer()
+        {
+            if (!_session.CampaignAllowCustomLoadouts)
+                return;
+            var arenaGame = ArenaGame.Instance;
+            var player = _session.GetLocalPlayer();
+            if (arenaGame == null || player == null)
+                return;
+            if (!string.IsNullOrWhiteSpace(player.SelectedAircraft))
+                arenaGame.SelectedAircraft = player.SelectedAircraft;
+            if (!string.IsNullOrWhiteSpace(player.SelectedLoadout))
+                arenaGame.SelectedLoadout = player.SelectedLoadout;
+        }
+
+        private void ApplyBriefingSelectionToPlayer()
+        {
+            if (!_session.CampaignAllowCustomLoadouts)
+                return;
+            var arenaGame = ArenaGame.Instance;
+            var player = _session.GetLocalPlayer();
+            if (arenaGame == null || player == null)
+                return;
+            if (!string.IsNullOrWhiteSpace(arenaGame.SelectedAircraft))
+                player.SelectedAircraft = arenaGame.SelectedAircraft;
+            if (!string.IsNullOrWhiteSpace(arenaGame.SelectedLoadout))
+                player.SelectedLoadout = arenaGame.SelectedLoadout;
+        }
+
+        /// <summary>
+        /// Re-sync the briefing display after the player changes aircraft/loadout
+        /// in the mod's selector (called by the session-provided loadout callback).
+        /// </summary>
+        public void RefreshBriefingSelection()
+        {
+            SeedBriefingSelectionFromPlayer();
+            try
+            {
+                ArenaGame.Instance?.MenuUI?.UpdateSummaryText();
+            }
+            catch { }
+        }
+
+        // Repoint the briefing LOADOUT button at the mod's selector when one is
+        // provided (custom loadouts on); otherwise leave the native rearm dialog.
+        private void WireLoadoutButton(object menu, Action onChangeLoadout)
+        {
+            if (menu == null || onChangeLoadout == null)
+                return;
+            try
+            {
+                var field = menu.GetType().GetField("LoadoutButton",
+                    BindingFlags.Instance | BindingFlags.NonPublic);
+                if (field?.GetValue(menu) is UnityEngine.UI.Button button)
+                {
+                    button.onClick.RemoveAllListeners();
+                    button.onClick.AddListener(() => onChangeLoadout());
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Warning(Tag, $"Failed to wire briefing LOADOUT button: {ex.Message}");
+            }
+        }
+
+        // Toggle the native in-world strategic-target labels/icons (base names,
+        // supply, building/vehicle text). Shown on the briefing map, hidden in
+        // the cockpit during the sortie — matching native arena. hackShowAll=true
+        // forces every StrategicTarget2Visual + vehicle icon on/off.
+        private static void ShowArenaIcons(bool show)
+        {
+            try
+            {
+                var flightGame = FlightGame.Instance;
+                if (flightGame == null)
+                    return;
+                var method = typeof(FlightGame).GetMethod("SetArenaIconsVisible",
+                    BindingFlags.Instance | BindingFlags.NonPublic);
+                method?.Invoke(flightGame, new object[] { show, true });
+            }
+            catch { }
+        }
+
+        /// <summary>Switch to the strategic map camera (e.g. when a sortie ends,
+        /// before showing results and the briefing menu).</summary>
+        public void SwitchToMapView() => SwitchToMapCamera();
+
+        private static void SwitchToMapCamera()
+        {
+            try
+            {
+                var cameras = FlightGame.Instance?.Cameras;
+                if (cameras == null)
+                    return;
+                var method = cameras.GetType().GetMethod("SwitchToMapCamera");
+                if (method == null)
+                    return;
+                var pars = method.GetParameters();
+                object arg = pars.Length == 1 ? Activator.CreateInstance(pars[0].ParameterType) : null;
+                method.Invoke(cameras, pars.Length == 1 ? new[] { arg } : null);
+            }
+            catch { }
+        }
+
+        public void Update(float deltaTime)
+        {
+            if (_disposed || _runtime == null)
+                return;
+
+            _entityStateManager?.Update();
+
+            if (_session.IsHost)
+            {
+                try
+                {
+                    _runtime.Tick();
+                    ThrottledUpdateArenaMenu();
+                    if (_runtime.IsMissionComplete && !_missionCompleteBroadcasted)
+                    {
+                        _missionCompleteBroadcasted = true;
+                        BroadcastMissionComplete();
+                    }
+
+                    float now = Time.time;
+                    if (now - _lastSnapshotTime >= SnapshotInterval)
+                        BroadcastSnapshot(force: false);
+                }
+                catch (Exception ex)
+                {
+                    Log.Warning(Tag, $"Campaign PvE update failed: {ex.Message}");
+                }
+            }
+            else
+            {
+                ThrottledUpdateArenaMenu();
+            }
+        }
+
+        private void ThrottledUpdateArenaMenu()
+        {
+            float now = Time.time;
+            if (now - _lastMenuUpdateTime < MenuUpdateInterval)
+                return;
+            _lastMenuUpdateTime = now;
+            UpdateArenaMenu();
+        }
+
+        public string GetHomeBase()
+        {
+            return _missionParams?.Arena?.HomeBase ?? "";
+        }
+
+        public object GetHomeBaseAirfieldObject()
+        {
+            try
+            {
+                return ArenaGame.Instance?.HomeBase?.Airfield;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        public string GetHomeBaseAirfieldName()
+        {
+            try
+            {
+                var airfield = GetHomeBaseAirfieldObject();
+                return airfield != null ? AirfieldHelper.GetAirfieldName(airfield) ?? "" : "";
+            }
+            catch
+            {
+                return "";
+            }
+        }
+
+        public string GetPlayerFaction()
+        {
+            return _missionParams?.Arena?.PlayerFaction ?? "";
+        }
+
+        public string GetRecommendedAircraft(string current)
+        {
+            var arena = _missionParams?.Arena;
+            if (arena == null)
+                return current;
+
+            if (!string.IsNullOrWhiteSpace(current) && arena.PlayableAircraft != null)
+            {
+                foreach (var allowed in arena.PlayableAircraft)
+                    if (string.Equals(allowed, current, StringComparison.OrdinalIgnoreCase))
+                        return allowed;
+            }
+
+            if (!string.IsNullOrWhiteSpace(arena.SelectedAircraft))
+                return arena.SelectedAircraft;
+
+            return arena.PlayableAircraft != null && arena.PlayableAircraft.Count > 0
+                ? arena.PlayableAircraft[0]
+                : current;
+        }
+
+        public string GetRecommendedLoadout()
+        {
+            return _missionParams?.Arena?.PlayerLoadout ?? "";
+        }
+
+        public string GetFallbackLoadout(string aircraftName, string current)
+        {
+            string recommended = GetRecommendedLoadout();
+            if (!string.IsNullOrWhiteSpace(recommended))
+                return recommended;
+
+            string resolvedCurrent = LoadoutHelper.ResolveLoadoutForAircraft(aircraftName, current);
+            if (!string.IsNullOrWhiteSpace(resolvedCurrent))
+                return resolvedCurrent;
+
+            return LoadoutHelper.GetDefaultLoadoutForAircraft(aircraftName ?? "");
+        }
+
+        public string GetRecommendedAmmoBelt(string aircraftName)
+        {
+            var belt = _missionParams?.Arena?.PlayerAmmoBelt;
+            return string.IsNullOrWhiteSpace(belt)
+                ? GameDataLoadouts.GetDefaultAmmoBeltName(aircraftName ?? "")
+                : belt;
+        }
+
+        public void FailMissionFromAllPlayersDead()
+        {
+            if (_disposed || !_session.IsHost || _runtime == null || _missionCompleteBroadcasted)
+                return;
+
+            _missionCompleteBroadcasted = true;
+            try
+            {
+                _runtime.CompletedReason = ResolveMissionFailedReason();
+                HarmonyLib.Traverse.Create(_runtime).Property("IsMissionComplete").SetValue(true);
+                SetArenaGameProperty("IsArenaMissionComplete", true);
+                StrategicTarget2.StopArenaLogic();
+                ArenaGame.Instance?.MenuUI?.ShowMissionFailedText(true);
+            }
+            catch (Exception ex)
+            {
+                Log.Warning(Tag, $"Failed to mark Campaign PvE mission failed after player deaths: {ex.Message}");
+            }
+
+            // BroadcastMissionComplete raises OnMissionCompleted(false) internally —
+            // do NOT invoke it again here or subscribers (results screen / lobby
+            // return) fire twice.
+            BroadcastMissionComplete(successOverride: false, reasonOverride: ResolveMissionFailedReason());
+            BroadcastSnapshot(force: true);
+            Log.Info(Tag, "Campaign PvE mission failed: all friendly players are dead");
+        }
+
+        private static ArenaMissionCompleteReason ResolveMissionFailedReason()
+        {
+            // Native uses AllPilotsLost when the squadron's pilot pool is exhausted
+            // (ArenaMissionRuntime). The old string-search list misspelled every
+            // candidate, so it silently fell through to PrimaryObjectivesFailed.
+            return ArenaMissionCompleteReason.AllPilotsLost;
+        }
+
+        private void InitializeArenaRuntime(ArenaMissionParams missionParams)
+        {
+            TeardownRuntimeOnly();
+
+            var arenaGame = ArenaGame.Instance;
+            var arena = missionParams.Arena;
+            arenaGame.ArenaParams = missionParams;
+            arenaGame.SelectedLoadout = arena.PlayerLoadout ?? "";
+            arenaGame.SelectedAircraft = string.IsNullOrWhiteSpace(arena.SelectedAircraft)
+                ? GetRecommendedAircraft("")
+                : arena.SelectedAircraft;
+            arenaGame.SelectedAmmoBelt = string.IsNullOrWhiteSpace(arena.PlayerAmmoBelt)
+                ? GameDataLoadouts.GetDefaultAmmoBeltName(arenaGame.SelectedAircraft)
+                : arena.PlayerAmmoBelt;
+
+            SetArenaGameProperty("IsArenaRunning", true);
+            SetArenaGameProperty("IsArenaClosing", false);
+            SetArenaGameProperty("IsArenaSortieRunning", true);
+            SetArenaGameProperty("IsArenaMissionComplete", false);
+
+            if (_session.IsHost)
+                StrategicTarget2.StartArenaLogic();
+            _runtime = new ArenaMissionRuntime(missionParams);
+            if (_session.IsHost)
+                ScalePilotPoolForPlayerCount(_runtime);
+            SetArenaGameProperty("Runtime", _runtime);
+
+            // Instantiate the mission's custom (world-positioned) strategic targets
+            // before the per-target init below looks them up — on host and client
+            // alike — mirroring native ArenaGame.StartArena.
+            CreateCustomStrategicTargets(arena);
+
+            InitializeArenaUi(arenaGame, _runtime);
+            if (_session.IsHost)
+                InitializeStrategicTargetsHost(arenaGame, missionParams);
+            else
+                InitializeStrategicTargetsClient(arenaGame, missionParams);
+
+            MissionEvents.OnArenaObjectiveComplete = (Action<ArenaObjective>)Delegate.Combine(
+                MissionEvents.OnArenaObjectiveComplete,
+                new Action<ArenaObjective>(HandleObjectiveComplete));
+            MissionEvents.OnArenaObjectiveFailed = (Action<ArenaObjective>)Delegate.Combine(
+                MissionEvents.OnArenaObjectiveFailed,
+                new Action<ArenaObjective>(HandleObjectiveFailed));
+            MissionEvents.OnArenaAttrition = (Action<ArenaAttritionEvent>)Delegate.Combine(
+                MissionEvents.OnArenaAttrition,
+                new Action<ArenaAttritionEvent>(HandleArenaAttrition));
+            MissionEvents.OnStrategicTargetBeingCaptured = (Action<StrategicTargetCapturingEvent>)Delegate.Combine(
+                MissionEvents.OnStrategicTargetBeingCaptured,
+                new Action<StrategicTargetCapturingEvent>(HandleStrategicTargetCapturing));
+            MissionEvents.OnStrategicTargetCaptured = (Action<StrategicTargetCapturedEvent>)Delegate.Combine(
+                MissionEvents.OnStrategicTargetCaptured,
+                new Action<StrategicTargetCapturedEvent>(HandleStrategicTargetCaptured));
+            MissionEvents.OnStrategicTargetDisabled = (Action<StrategicTargetDisabledEvent>)Delegate.Combine(
+                MissionEvents.OnStrategicTargetDisabled,
+                new Action<StrategicTargetDisabledEvent>(HandleStrategicTargetDisabled));
+            MissionEvents.OnArenaSuccess = (Action<ArenaCompleteEvent>)Delegate.Combine(
+                MissionEvents.OnArenaSuccess,
+                new Action<ArenaCompleteEvent>(HandleArenaComplete));
+            MissionEvents.OnArenaFail = (Action<ArenaCompleteEvent>)Delegate.Combine(
+                MissionEvents.OnArenaFail,
+                new Action<ArenaCompleteEvent>(HandleArenaComplete));
+        }
+
+        /// <summary>
+        /// Host-side co-op pilot scaling: a single player gets the mission's own
+        /// pilot budget; every ADDITIONAL player adds 1.5 pilots to the shared
+        /// pool (rounded up): pool = ceil(missionPilots + 1.5 × (players − 1)).
+        /// E.g. 3 mission pilots -> 1 player: 3, 2 players: 5, 3 players: 6.
+        /// Clients receive the scaled value through the runtime snapshots (the
+        /// host is authoritative for the pool).
+        /// </summary>
+        private void ScalePilotPoolForPlayerCount(ArenaMissionRuntime runtime)
+        {
+            try
+            {
+                int basePilots = runtime.PilotsAvailable;
+                int players = Math.Max(1, _session.PlayerCount);
+                int scaled = Math.Max(basePilots,
+                    (int)Math.Ceiling(basePilots + 1.5 * (players - 1)));
+                if (scaled == runtime.PilotsAvailable)
+                    return;
+                runtime.PilotsAvailable = scaled;
+                Log.Info(Tag, $"Campaign pilot pool scaled for co-op: {basePilots} base + 1.5 x {players - 1} extra player(s) = {scaled}");
+            }
+            catch (Exception ex)
+            {
+                Log.Warning(Tag, $"Pilot pool scaling failed: {ex.Message}");
+            }
+        }
+
+        private void InitializeArenaUi(ArenaGame arenaGame, ArenaMissionRuntime runtime)
+        {
+            try
+            {
+                arenaGame.MenuUI?.ShowMissionCompleteText(false);
+                arenaGame.MenuUI?.ShowMissionFailedText(false);
+                arenaGame.AttritionDisplay?.Initialize(runtime);
+                arenaGame.AttritionDisplay?.Shutdown();
+                arenaGame.MenuUI?.Show(false);
+            }
+            catch (Exception ex)
+            {
+                Log.Warning(Tag, $"Arena UI initialization failed: {ex.Message}");
+            }
+        }
+
+        // Custom strategic targets are positioned by world coordinate rather than
+        // pre-placed on the map, so the native arena instantiates them at runtime
+        // (ArenaGame.StartArena). Without this, targets like Seiryu / Gohei / the
+        // Landing and Checkpoint points are "not found on loaded map" and their
+        // capture/disable objectives and links never work. We instantiate the same
+        // StrategicTargetPrefab the native game uses, on host and client alike.
+        private void CreateCustomStrategicTargets(ArenaMission arena)
+        {
+            var customTargets = arena?.CustomStrategicTargets;
+            if (customTargets == null || customTargets.Count == 0)
+                return;
+
+            var arenaGame = ArenaGame.Instance;
+            if (arenaGame == null)
+                return;
+
+            var prefabField = typeof(ArenaGame).GetField("StrategicTargetPrefab",
+                BindingFlags.Instance | BindingFlags.NonPublic);
+            if (!(prefabField?.GetValue(arenaGame) is StrategicTarget2 prefab) || prefab == null)
+            {
+                Log.Warning(Tag, "StrategicTargetPrefab unavailable; cannot create custom strategic targets");
+                return;
+            }
+
+            int created = 0;
+            foreach (var custom in customTargets)
+            {
+                if (custom == null || string.IsNullOrWhiteSpace(custom.MapName))
+                    continue;
+                // Already present (pre-placed on the map, or created on a prior init).
+                if (StrategicTarget2.AllLoadedTargetsByMapName.ContainsKey(custom.MapName))
+                    continue;
+
+                try
+                {
+                    Vector3 position = custom.WorldPosition.ToVector3();
+                    Quaternion rotation = Quaternion.Euler(0f, custom.Heading, 0f);
+                    var target = UnityEngine.Object.Instantiate(prefab, position, rotation);
+                    target.name = custom.MapName;
+                    target.Radius = custom.Radius;
+                    if (custom.Spawns != null)
+                    {
+                        foreach (var spawn in custom.Spawns)
+                            target.Spawns.Add(new SpawnPoint
+                            {
+                                Heading = spawn.Heading,
+                                Position = spawn.Position.ToVector3()
+                            });
+                    }
+                    target.RunLateOnEnable(); // registers it in AllLoadedTargetsByMapName
+                    created++;
+                }
+                catch (Exception ex)
+                {
+                    Log.Warning(Tag, $"Failed to create custom strategic target '{custom.MapName}': {ex.Message}");
+                }
+            }
+            Log.Info(Tag, $"Created {created}/{customTargets.Count} custom strategic targets");
+        }
+
+        private void InitializeStrategicTargetsHost(ArenaGame arenaGame, ArenaMissionParams missionParams)
+        {
+            var arena = missionParams.Arena;
+            StrategicTarget2.DisableAllTargets();
+
+            if (arena.StrategicTargets == null && !_loggedMissingStrategicTargets)
+            {
+                _loggedMissingStrategicTargets = true;
+                Log.Warning(Tag, $"Arena mission '{arena.Name}' has no strategic target list");
+            }
+            foreach (var strategicTarget in arena.StrategicTargets ?? new List<ArenaStrategicTarget>())
+            {
+                if (strategicTarget == null)
+                    continue;
+                if (!StrategicTarget2.AllLoadedTargetsByMapName.TryGetValue(strategicTarget.MapName, out var target))
+                {
+                    Log.Warning(Tag, $"Arena strategic target '{strategicTarget.MapName}' not found on loaded map");
+                    continue;
+                }
+
+                target.InitializeForArena(strategicTarget);
+                target.IsTargetArenaActive = true;
+                target.SetCriticalBuildingsTargetable(true);
+                if ((strategicTarget.Links != null && strategicTarget.Links.Count > 0)
+                    || strategicTarget.ClearDefaultLinks)
+                {
+                    target.Links.Clear();
+                    foreach (string link in strategicTarget.Links ?? new List<string>())
+                    {
+                        if (StrategicTarget2.AllLoadedTargetsByMapName.TryGetValue(link, out var linked))
+                            target.Links.Add(linked);
+                        else
+                            Log.Warning(Tag, $"Could not find target link '{link}' for '{strategicTarget.MapName}'");
+                    }
+                }
+            }
+
+            if (StrategicTarget2.AllLoadedTargetsByMapName.TryGetValue(arena.HomeBase, out var homeBase))
+                SetArenaGameProperty("HomeBase", homeBase);
+            else
+                Log.Warning(Tag, $"Home base '{arena.HomeBase}' was not found on the loaded map");
+
+            SetArenaGameProperty("PlayerCoalition", GameDataFactions.GetCoalitionByName(arena.PlayerFaction));
+
+            try
+            {
+                var flightGame = FlightGame.Instance;
+                Vector3 mapCameraPosition = arena.InitialCamPosition.ToVector3();
+                flightGame?.Cameras?.SetMapCameraPosition(mapCameraPosition);
+                flightGame?.Cameras?.SetMapCameraHeight(arena.InitialCamHeight);
+                SingletonMonobehaviour<Falcon.World.Environment>.Instance.ShowClouds(true);
+                SingletonMonobehaviour<Falcon.World.Environment>.Instance.IsFogEnabled = true;
+            }
+            catch (Exception ex)
+            {
+                Log.Warning(Tag, $"Arena camera/environment setup failed: {ex.Message}");
+            }
+        }
+
+        private void InitializeStrategicTargetsClient(ArenaGame arenaGame, ArenaMissionParams missionParams)
+        {
+            var arena = missionParams.Arena;
+            StrategicTarget2.StopArenaLogic();
+            StrategicTarget2.DisableAllTargets();
+
+            if (arena.StrategicTargets == null && !_loggedMissingStrategicTargets)
+            {
+                _loggedMissingStrategicTargets = true;
+                Log.Warning(Tag, $"Arena mission '{arena.Name}' has no strategic target list");
+            }
+            foreach (var strategicTarget in arena.StrategicTargets ?? new List<ArenaStrategicTarget>())
+            {
+                if (strategicTarget == null)
+                    continue;
+                if (!StrategicTarget2.AllLoadedTargetsByMapName.TryGetValue(strategicTarget.MapName, out var target))
+                    continue;
+
+                target.DisplayName = string.IsNullOrWhiteSpace(strategicTarget.DisplayName)
+                    ? target.name
+                    : strategicTarget.DisplayName;
+                target.HudName = string.IsNullOrWhiteSpace(strategicTarget.HudName)
+                    ? target.name
+                    : strategicTarget.HudName;
+                target.Strength = strategicTarget.Strength;
+                target.StrengthMax = strategicTarget.MaxStrength;
+                target.Supply = strategicTarget.Supply;
+                target.SupplyMax = strategicTarget.MaxSupply;
+                target.SetFaction(strategicTarget.Faction);
+                target.IsTargetArenaActive = true;
+                target.SetCriticalBuildingsTargetable(false);
+
+                // Replicate the host's link wiring so the strategic-map front-line
+                // connection arrows (StrategicTarget2Visual.DrawShapes iterates
+                // Target.Links) render identically on clients. Without this the
+                // client keeps the scene-default links, so the base-to-base arrows
+                // are wrong whenever a mission overrides or clears them.
+                if ((strategicTarget.Links != null && strategicTarget.Links.Count > 0)
+                    || strategicTarget.ClearDefaultLinks)
+                {
+                    target.Links.Clear();
+                    foreach (string link in strategicTarget.Links ?? new List<string>())
+                    {
+                        if (StrategicTarget2.AllLoadedTargetsByMapName.TryGetValue(link, out var linked))
+                            target.Links.Add(linked);
+                    }
+                }
+            }
+
+            if (StrategicTarget2.AllLoadedTargetsByMapName.TryGetValue(arena.HomeBase, out var homeBase))
+                SetArenaGameProperty("HomeBase", homeBase);
+            SetArenaGameProperty("PlayerCoalition", GameDataFactions.GetCoalitionByName(arena.PlayerFaction));
+
+            // Center the strategic-map camera on the mission area, exactly like the
+            // host does. Without this the client's map camera stays at world origin,
+            // so the base markers (the ally/enemy discs) are off-screen and the
+            // map-cursor arrows all point the same wrong way toward the distant
+            // cluster of bases.
+            try
+            {
+                var flightGame = FlightGame.Instance;
+                Vector3 mapCameraPosition = arena.InitialCamPosition.ToVector3();
+                flightGame?.Cameras?.SetMapCameraPosition(mapCameraPosition);
+                flightGame?.Cameras?.SetMapCameraHeight(arena.InitialCamHeight);
+                Log.Info(Tag, $"Client strategic map centered at {mapCameraPosition} (h={arena.InitialCamHeight}); "
+                    + $"{StrategicTarget2.AllLoadedTarget.FindAll(t => t != null && t.IsTargetArenaActive).Count} active targets");
+            }
+            catch (Exception ex)
+            {
+                Log.Warning(Tag, $"Client arena map camera setup failed: {ex.Message}");
+            }
+        }
+
+        private void SetArenaGameProperty(string name, object value)
+        {
+            try
+            {
+                HarmonyLib.Traverse.Create(ArenaGame.Instance).Property(name).SetValue(value);
+            }
+            catch
+            {
+                try
+                {
+                    HarmonyLib.Traverse.Create(ArenaGame.Instance).Field($"<{name}>k__BackingField").SetValue(value);
+                }
+                catch (Exception ex)
+                {
+                    Log.Warning(Tag, $"Failed to set ArenaGame.{name}: {ex.Message}");
+                }
+            }
+        }
+
+        private void UpdateArenaMenu()
+        {
+            try
+            {
+                var menu = ArenaGame.Instance?.MenuUI;
+                if (menu != null && menu.gameObject.activeInHierarchy)
+                {
+                    menu.UpdateObjectivesText();
+                    menu.UpdateSummaryText();
+                    // Single owner of the sortie button: enabled only while the
+                    // player is on the briefing menu with pilots remaining. (Two
+                    // writers per frame was causing the button to flicker.)
+                    menu.EnableSorties(_awaitingSortie && CanSortieNow());
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Warning(Tag, $"Arena menu update failed: {ex.Message}");
+            }
+        }
+
+        private void BroadcastMissionStart(CampaignMissionDescriptor descriptor)
+        {
+            if (!_session.IsHost || descriptor == null)
+                return;
+
+            BroadcastReliable(PacketType.CampaignMissionStart, PacketSerializer.SerializeCampaignMissionStart(
+                new CampaignMissionStartPacket
+                {
+                    CampaignName = descriptor.CampaignName,
+                    CampaignMissionName = descriptor.CampaignMissionName,
+                    ArenaMissionName = descriptor.ArenaMissionName,
+                    MapName = descriptor.MapName,
+                    PlayerFaction = descriptor.PlayerFaction,
+                    HomeBase = descriptor.HomeBase,
+                    RecommendedAircraft = descriptor.RecommendedAircraft,
+                    RecommendedLoadout = descriptor.RecommendedLoadout,
+                    RecommendedAmmoBelt = descriptor.RecommendedAmmoBelt,
+                    StartTimeHours = descriptor.StartTimeHours,
+                    TimePasses = descriptor.TimePasses
+                }));
+        }
+
+        private void BroadcastSnapshot(bool force)
+        {
+            if (!_session.IsHost || _runtime == null)
+                return;
+
+            _lastSnapshotTime = Time.time;
+            BroadcastReliable(PacketType.CampaignRuntimeSnapshot, PacketSerializer.SerializeCampaignRuntimeSnapshot(BuildSnapshot()));
+        }
+
+        private CampaignRuntimeSnapshotPacket BuildSnapshot()
+        {
+            var objectives = new List<CampaignObjectiveState>();
+            var arena = _missionParams?.Arena;
+            if (arena?.Objectives == null && !_loggedMissingObjectives)
+            {
+                _loggedMissingObjectives = true;
+                Log.Info(Tag, "Campaign runtime snapshot: mission has no objective list");
+            }
+            foreach (var objective in arena?.Objectives ?? new List<ArenaObjective>())
+            {
+                if (objective == null)
+                    continue;
+                objectives.Add(new CampaignObjectiveState
+                {
+                    ObjectiveName = objective.Name ?? "",
+                    Completed = _runtime.WasObjectiveAlreadyCompleted(objective),
+                    Failed = _runtime.WasObjectiveAlreadyFailed(objective)
+                });
+            }
+
+            var targets = new List<CampaignStrategicTargetState>();
+            foreach (var target in StrategicTarget2.AllLoadedTarget ?? new List<StrategicTarget2>())
+            {
+                if (target == null || !target.IsTargetArenaActive)
+                    continue;
+
+                targets.Add(new CampaignStrategicTargetState
+                {
+                    TargetName = target.name ?? "",
+                    FactionName = target.Faction?.Name ?? "",
+                    // target.Coalition dereferences Faction — guard it, some targets
+                    // can be active before SetFaction has run.
+                    Coalition = (byte)(target.Faction != null ? target.Coalition : Coalition.Neutral),
+                    Strength = target.Strength,
+                    StrengthMax = target.StrengthMax,
+                    Supply = target.Supply,
+                    IsDisabled = target.IsTargetDestroyed,
+                    IsBeingCaptured = target.IsBeingCaptured
+                });
+            }
+
+            return new CampaignRuntimeSnapshotPacket
+            {
+                Sequence = ++_snapshotSequence,
+                TicketsBlue = _runtime.TicketsBlue,
+                TicketsRed = _runtime.TicketsRed,
+                PilotsAvailable = _runtime.PilotsAvailable,
+                IsMissionComplete = _runtime.IsMissionComplete,
+                CompletionReason = (byte)_runtime.CompletedReason,
+                Objectives = objectives.ToArray(),
+                StrategicTargets = targets.ToArray()
+            };
+        }
+
+        private void HandleObjectiveComplete(ArenaObjective objective)
+        {
+            if (!_session.IsHost || objective == null)
+                return;
+            Log.Info(Tag, $"Objective complete '{objective.Name}'; broadcasting to clients");
+            BroadcastReliable(PacketType.CampaignObjectiveEvent, PacketSerializer.SerializeCampaignObjectiveEvent(
+                new CampaignObjectiveEventPacket
+                {
+                    ObjectiveName = objective.Name,
+                    DisplayName = objective.GetObjectiveName(),
+                    Completed = true,
+                    Failed = false,
+                    IsPrimary = objective.IsPrimary
+                }));
+        }
+
+        private void HandleObjectiveFailed(ArenaObjective objective)
+        {
+            if (!_session.IsHost || objective == null)
+                return;
+            BroadcastReliable(PacketType.CampaignObjectiveEvent, PacketSerializer.SerializeCampaignObjectiveEvent(
+                new CampaignObjectiveEventPacket
+                {
+                    ObjectiveName = objective.Name,
+                    DisplayName = objective.GetObjectiveName(),
+                    Completed = false,
+                    Failed = true,
+                    IsPrimary = objective.IsPrimary
+                }));
+        }
+
+        private void HandleArenaAttrition(ArenaAttritionEvent attrition)
+        {
+            if (!_session.IsHost)
+                return;
+            BroadcastReliable(PacketType.CampaignAttritionEvent, PacketSerializer.SerializeCampaignAttritionEvent(
+                new CampaignAttritionEventPacket
+                {
+                    Coalition = (byte)attrition.Coalition,
+                    Damage = attrition.Damage,
+                    CurrentTickets = attrition.CurrentTickets,
+                    MaxTickets = attrition.MaxTickets
+                }));
+        }
+
+        private void HandleStrategicTargetCapturing(StrategicTargetCapturingEvent evt)
+        {
+            if (!_session.IsHost || evt.Target == null)
+                return;
+            Log.Info(Tag, $"Strategic target '{evt.Target.name}' being captured by {evt.BeingCaptureByFaction?.Name}; broadcasting");
+            BroadcastStrategicTargetEvent(evt.Target, eventType: 1, evt.BeingCaptureByFaction?.Name, evt.BeingCapturedBy);
+        }
+
+        private void HandleStrategicTargetCaptured(StrategicTargetCapturedEvent evt)
+        {
+            if (!_session.IsHost || evt.Target == null)
+                return;
+            BroadcastStrategicTargetEvent(evt.Target, eventType: 2, evt.CapturedByFaction?.Name, evt.CapturedByCoalition);
+        }
+
+        private void HandleStrategicTargetDisabled(StrategicTargetDisabledEvent evt)
+        {
+            if (!_session.IsHost || evt.Target == null)
+                return;
+            BroadcastStrategicTargetEvent(evt.Target, eventType: 3, evt.Target.Faction?.Name, evt.Target.Coalition);
+        }
+
+        private void BroadcastStrategicTargetEvent(StrategicTarget2 target, byte eventType, string factionName, Coalition coalition)
+        {
+            BroadcastReliable(PacketType.CampaignStrategicTargetEvent, PacketSerializer.SerializeCampaignStrategicTargetEvent(
+                new CampaignStrategicTargetEventPacket
+                {
+                    TargetName = target.name ?? "",
+                    DisplayName = target.DisplayName ?? "",
+                    FactionName = factionName ?? "",
+                    Coalition = (byte)coalition,
+                    EventType = eventType,
+                    Strength = target.Strength,
+                    StrengthMax = target.StrengthMax,
+                    Supply = target.Supply,
+                    IsDisabled = target.IsTargetDestroyed,
+                    IsBeingCaptured = target.IsBeingCaptured
+                }));
+        }
+
+        private void HandleArenaComplete(ArenaCompleteEvent complete)
+        {
+            if (!_session.IsHost || _missionCompleteBroadcasted)
+                return;
+            _missionCompleteBroadcasted = true;
+            BroadcastMissionComplete();
+        }
+
+        private void BroadcastMissionComplete()
+        {
+            BroadcastMissionComplete(null, null);
+        }
+
+        private void BroadcastMissionComplete(bool? successOverride, ArenaMissionCompleteReason? reasonOverride)
+        {
+            var reason = reasonOverride ?? _runtime?.CompletedReason ?? ArenaMissionCompleteReason.InProgress;
+            bool success = successOverride ?? IsSuccessReason(reason);
+            BroadcastReliable(PacketType.CampaignMissionComplete, PacketSerializer.SerializeCampaignMissionComplete(
+                new CampaignMissionCompletePacket
+                {
+                    Success = success,
+                    Reason = (byte)reason,
+                    TicketsBlue = _runtime?.TicketsBlue ?? 0,
+                    TicketsRed = _runtime?.TicketsRed ?? 0,
+                    PilotsAvailable = _runtime?.PilotsAvailable ?? 0
+                }));
+            OnMissionCompleted?.Invoke(success);
+        }
+
+        private static bool IsSuccessReason(ArenaMissionCompleteReason reason)
+        {
+            return reason == ArenaMissionCompleteReason.PrimaryObjectivesComplete
+                || reason == ArenaMissionCompleteReason.AttritionSuccess;
+        }
+
+        private void BroadcastReliable(PacketType type, byte[] payload)
+        {
+            _connection.BroadcastReliable(PacketSerializer.Serialize(type, payload));
+        }
+
+        private void HandleMissionStartRaw(ulong from, byte[] data)
+        {
+            if (_session.IsHost && from != _session.LocalPeerId)
+            {
+                RejectedRuntimePacketCount++;
+                Log.Warning(Tag, $"Rejected CampaignMissionStart from peer {from}; host controls campaign runtime");
+                return;
+            }
+            if (_session.IsHost) return;
+            if (!IsFromHost(from, "CampaignMissionStart")) return;
+
+            var (_, payload) = PacketSerializer.Deserialize(data);
+            if (payload == null) return;
+            ValidateMissionAgainstSelection(PacketSerializer.DeserializeCampaignMissionStart(payload));
+        }
+
+        // Cross-check the host's authoritative mission start against this client's
+        // own lobby selection and local catalog resolution. Warn-only: the client
+        // already drives its arena from the synced selection, so a mismatch is a
+        // diagnostic for divergent campaign data rather than a hard failure.
+        private void ValidateMissionAgainstSelection(CampaignMissionStartPacket packet)
+        {
+            var selection = _session.CampaignMission;
+            if (!string.Equals(selection.CampaignName, packet.CampaignName, StringComparison.Ordinal)
+                || !string.Equals(selection.CampaignMissionName, packet.CampaignMissionName, StringComparison.Ordinal)
+                || !string.Equals(selection.ArenaMissionName, packet.ArenaMissionName, StringComparison.Ordinal))
+            {
+                Log.Warning(Tag, $"Campaign mission mismatch: host started '{packet.CampaignName}/{packet.CampaignMissionName}->{packet.ArenaMissionName}' "
+                    + $"but local lobby selection is '{selection.CampaignName}/{selection.CampaignMissionName}->{selection.ArenaMissionName}'");
+                return;
+            }
+
+            var descriptor = _catalog.Resolve(selection);
+            if (descriptor == null)
+            {
+                Log.Warning(Tag, $"Campaign mission '{packet.ArenaMissionName}' could not be resolved from local game data; this client may not load the same mission as the host");
+                return;
+            }
+
+            if (!string.IsNullOrEmpty(packet.MapName)
+                && !string.Equals(descriptor.MapName, packet.MapName, StringComparison.Ordinal))
+            {
+                Log.Warning(Tag, $"Campaign map mismatch for '{packet.ArenaMissionName}': host map '{packet.MapName}' vs local '{descriptor.MapName}'");
+                return;
+            }
+
+            Log.Info(Tag, $"Campaign mission start validated: {packet.CampaignName}/{packet.CampaignMissionName} -> {packet.ArenaMissionName} ({descriptor.MapName})");
+        }
+
+        private void HandleRuntimeSnapshotRaw(ulong from, byte[] data)
+        {
+            if (!CanAcceptHostRuntimePacket(from, "CampaignRuntimeSnapshot"))
+                return;
+
+            var (_, payload) = PacketSerializer.Deserialize(data);
+            if (payload == null) return;
+            var packet = PacketSerializer.DeserializeCampaignRuntimeSnapshot(payload);
+            ApplySnapshot(packet);
+        }
+
+        private void HandleObjectiveEventRaw(ulong from, byte[] data)
+        {
+            if (!CanAcceptHostRuntimePacket(from, "CampaignObjectiveEvent"))
+                return;
+
+            var (_, payload) = PacketSerializer.Deserialize(data);
+            if (payload == null) return;
+            var packet = PacketSerializer.DeserializeCampaignObjectiveEvent(payload);
+            // Apply the objective change immediately (low-latency) so the briefing
+            // objectives panel updates without waiting for the 1 Hz snapshot.
+            ApplyObjectiveStates(new[]
+            {
+                new CampaignObjectiveState
+                {
+                    ObjectiveName = packet.ObjectiveName,
+                    Completed = packet.Completed,
+                    Failed = packet.Failed
+                }
+            });
+
+            // Show the same on-screen banner the host's native runtime shows.
+            // (Host already showed it locally when its runtime fired the event.)
+            if (!_session.IsHost)
+            {
+                string name = string.IsNullOrWhiteSpace(packet.DisplayName) ? packet.ObjectiveName : packet.DisplayName;
+                if (packet.Completed)
+                    ShowFlightMessage("Objective Completed: " + name, objectiveSound: true);
+                else if (packet.Failed)
+                    ShowFlightMessage("Objective Failed: " + name, objectiveSound: false);
+            }
+        }
+
+        private static void ShowFlightMessage(string text, bool objectiveSound)
+        {
+            try
+            {
+                FlightMessages2.AddMessage(
+                    text,
+                    FlightMessageType.Mission,
+                    objectiveSound ? FlightMessageSound.ObjectiveComplete : FlightMessageSound.None,
+                    20f);
+            }
+            catch (Exception ex)
+            {
+                Log.Warning(Tag, $"Failed to show flight message: {ex.Message}");
+            }
+        }
+
+        private void HandleAttritionEventRaw(ulong from, byte[] data)
+        {
+            if (!CanAcceptHostRuntimePacket(from, "CampaignAttritionEvent"))
+                return;
+
+            var (_, payload) = PacketSerializer.Deserialize(data);
+            if (payload == null) return;
+            var packet = PacketSerializer.DeserializeCampaignAttritionEvent(payload);
+            ApplyAttrition(packet);
+        }
+
+        private void HandleStrategicTargetEventRaw(ulong from, byte[] data)
+        {
+            if (!CanAcceptHostRuntimePacket(from, "CampaignStrategicTargetEvent"))
+                return;
+
+            var (_, payload) = PacketSerializer.Deserialize(data);
+            if (payload == null) return;
+            var packet = PacketSerializer.DeserializeCampaignStrategicTargetEvent(payload);
+            ApplyStrategicTarget(packet);
+
+            // EventType 1 = being captured: show the native banner on clients.
+            // (Captured/disabled drive objective-complete events, which show their
+            // own banner via HandleObjectiveEventRaw.)
+            if (!_session.IsHost && packet.EventType == 1)
+            {
+                string displayName = string.IsNullOrWhiteSpace(packet.DisplayName) ? packet.TargetName : packet.DisplayName;
+                bool friendly = ArenaGame.Instance != null
+                    && (Coalition)packet.Coalition == ArenaGame.Instance.PlayerCoalition;
+                string text = friendly
+                    ? $"{displayName} is being captured by our forces!"
+                    : $"{displayName} is being captured by {ResolveFactionDisplayName(packet.FactionName)}!";
+                ShowFlightMessage(text, objectiveSound: true);
+            }
+        }
+
+        private static string ResolveFactionDisplayName(string factionName)
+        {
+            if (string.IsNullOrWhiteSpace(factionName))
+                return "enemy forces";
+            try
+            {
+                var faction = GameDataFactions.GetByName(factionName);
+                if (faction != null && !string.IsNullOrWhiteSpace(faction.DisplayName))
+                    return faction.DisplayName;
+            }
+            catch { }
+            return factionName;
+        }
+
+        private void HandleMissionCompleteRaw(ulong from, byte[] data)
+        {
+            if (!CanAcceptHostRuntimePacket(from, "CampaignMissionComplete"))
+                return;
+
+            var (_, payload) = PacketSerializer.Deserialize(data);
+            if (payload == null) return;
+            var packet = PacketSerializer.DeserializeCampaignMissionComplete(payload);
+            ApplyMissionComplete(packet);
+        }
+
+        private void HandleEntityStateRaw(ulong from, byte[] data)
+        {
+            if (!CanAcceptHostRuntimePacket(from, "CampaignEntityState"))
+                return;
+
+            var (_, payload) = PacketSerializer.Deserialize(data);
+            if (payload == null) return;
+            _entityStateManager?.HandleStatePacket(PacketSerializer.DeserializeCampaignEntityState(payload));
+        }
+
+        private bool CanAcceptHostRuntimePacket(ulong from, string packetName)
+        {
+            if (_session.IsHost)
+            {
+                if (from == _session.LocalPeerId)
+                    return true;
+                RejectedRuntimePacketCount++;
+                Log.Warning(Tag, $"Rejected {packetName} from peer {from}; host controls campaign runtime");
+                return false;
+            }
+
+            if (IsFromHost(from, packetName))
+                return true;
+
+            RejectedRuntimePacketCount++;
+            return false;
+        }
+
+        private static bool IsFromHost(ulong from, string packetName)
+        {
+            if (from == 1)
+                return true;
+            Log.Warning(Tag, $"Rejected {packetName} from non-host peer {from}");
+            return false;
+        }
+
+        private void ApplySnapshot(CampaignRuntimeSnapshotPacket packet)
+        {
+            if (_runtime == null)
+                return;
+
+            _runtime.TicketsBlue = packet.TicketsBlue;
+            _runtime.TicketsRed = packet.TicketsRed;
+            _runtime.PilotsAvailable = packet.PilotsAvailable;
+            ApplyObjectiveStates(packet.Objectives);
+            if (packet.IsMissionComplete)
+                SetRuntimeMissionComplete(packet.CompletionReason);
+
+            if (packet.StrategicTargets != null)
+                foreach (var target in packet.StrategicTargets)
+                    ApplyStrategicTargetState(target);
+
+            try
+            {
+                ArenaGame.Instance?.AttritionDisplay?.SyncWithCurrentState();
+            }
+            catch { }
+        }
+
+        private void ApplyAttrition(CampaignAttritionEventPacket packet)
+        {
+            if (_runtime == null)
+                return;
+
+            if ((Coalition)packet.Coalition == Coalition.Blue)
+                _runtime.TicketsBlue = packet.CurrentTickets;
+            else if ((Coalition)packet.Coalition == Coalition.Red)
+                _runtime.TicketsRed = packet.CurrentTickets;
+        }
+
+        private void ApplyStrategicTarget(CampaignStrategicTargetEventPacket packet)
+        {
+            ApplyStrategicTargetState(new CampaignStrategicTargetState
+            {
+                TargetName = packet.TargetName,
+                FactionName = packet.FactionName,
+                Coalition = packet.Coalition,
+                Strength = packet.Strength,
+                StrengthMax = packet.StrengthMax,
+                Supply = packet.Supply,
+                IsDisabled = packet.IsDisabled,
+                IsBeingCaptured = packet.IsBeingCaptured
+            });
+        }
+
+        private void ApplyStrategicTargetState(CampaignStrategicTargetState state)
+        {
+            if (string.IsNullOrWhiteSpace(state.TargetName))
+                return;
+            if (!StrategicTarget2.AllLoadedTargetsByMapName.TryGetValue(state.TargetName, out var target))
+                return;
+
+            if (!string.IsNullOrWhiteSpace(state.FactionName))
+                target.SetFaction(state.FactionName);
+            target.Strength = state.Strength;
+            target.StrengthMax = state.StrengthMax;
+            target.Supply = state.Supply;
+            target.IsBeingCaptured = state.IsBeingCaptured;
+            target.IsTargetArenaActive = true;
+
+            // IsTargetDestroyed has a private setter natively; clients never run the
+            // critical-building destruction that flips it, so mirror it from the host.
+            try
+            {
+                HarmonyLib.Traverse.Create(target).Property("IsTargetDestroyed").SetValue(state.IsDisabled);
+            }
+            catch { }
+        }
+
+        // Mirror host objective completion/failure into the client runtime's
+        // private CompletedObjectives/FailedObjectives sets so the briefing
+        // objectives panel (WasObjectiveAlreadyCompleted/Failed) reflects reality.
+        private void ApplyObjectiveStates(CampaignObjectiveState[] objectives)
+        {
+            if (_runtime == null || objectives == null || objectives.Length == 0)
+                return;
+
+            try
+            {
+                var completed = HarmonyLib.Traverse.Create(_runtime).Field("CompletedObjectives").GetValue() as HashSet<string>;
+                var failed = HarmonyLib.Traverse.Create(_runtime).Field("FailedObjectives").GetValue() as HashSet<string>;
+                if (completed == null || failed == null)
+                    return;
+
+                foreach (var obj in objectives)
+                {
+                    if (string.IsNullOrEmpty(obj.ObjectiveName))
+                        continue;
+                    if (obj.Completed)
+                    {
+                        completed.Add(obj.ObjectiveName);
+                        failed.Remove(obj.ObjectiveName);
+                    }
+                    else if (obj.Failed)
+                    {
+                        failed.Add(obj.ObjectiveName);
+                        completed.Remove(obj.ObjectiveName);
+                    }
+                    else
+                    {
+                        completed.Remove(obj.ObjectiveName);
+                        failed.Remove(obj.ObjectiveName);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Warning(Tag, $"Failed to apply campaign objective states: {ex.Message}");
+            }
+        }
+
+        private void ApplyMissionComplete(CampaignMissionCompletePacket packet)
+        {
+            if (_runtime == null)
+                return;
+            _runtime.TicketsBlue = packet.TicketsBlue;
+            _runtime.TicketsRed = packet.TicketsRed;
+            _runtime.PilotsAvailable = packet.PilotsAvailable;
+            SetRuntimeMissionComplete(packet.Reason);
+
+            try
+            {
+                if (packet.Success)
+                    ArenaGame.Instance?.MenuUI?.ShowMissionCompleteText(true);
+                else
+                    ArenaGame.Instance?.MenuUI?.ShowMissionFailedText(true);
+            }
+            catch { }
+
+            OnMissionCompleted?.Invoke(packet.Success);
+        }
+
+        private void SetRuntimeMissionComplete(byte reason)
+        {
+            try
+            {
+                _runtime.CompletedReason = (ArenaMissionCompleteReason)reason;
+                HarmonyLib.Traverse.Create(_runtime).Property("IsMissionComplete").SetValue(true);
+                SetArenaGameProperty("IsArenaMissionComplete", true);
+                StrategicTarget2.StopArenaLogic();
+            }
+            catch (Exception ex)
+            {
+                Log.Warning(Tag, $"Failed to apply mission completion: {ex.Message}");
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void TeardownRuntimeOnly()
+        {
+            try
+            {
+                MissionEvents.OnArenaObjectiveComplete = (Action<ArenaObjective>)Delegate.Remove(
+                    MissionEvents.OnArenaObjectiveComplete,
+                    new Action<ArenaObjective>(HandleObjectiveComplete));
+                MissionEvents.OnArenaObjectiveFailed = (Action<ArenaObjective>)Delegate.Remove(
+                    MissionEvents.OnArenaObjectiveFailed,
+                    new Action<ArenaObjective>(HandleObjectiveFailed));
+                MissionEvents.OnArenaAttrition = (Action<ArenaAttritionEvent>)Delegate.Remove(
+                    MissionEvents.OnArenaAttrition,
+                    new Action<ArenaAttritionEvent>(HandleArenaAttrition));
+                MissionEvents.OnStrategicTargetBeingCaptured = (Action<StrategicTargetCapturingEvent>)Delegate.Remove(
+                    MissionEvents.OnStrategicTargetBeingCaptured,
+                    new Action<StrategicTargetCapturingEvent>(HandleStrategicTargetCapturing));
+                MissionEvents.OnStrategicTargetCaptured = (Action<StrategicTargetCapturedEvent>)Delegate.Remove(
+                    MissionEvents.OnStrategicTargetCaptured,
+                    new Action<StrategicTargetCapturedEvent>(HandleStrategicTargetCaptured));
+                MissionEvents.OnStrategicTargetDisabled = (Action<StrategicTargetDisabledEvent>)Delegate.Remove(
+                    MissionEvents.OnStrategicTargetDisabled,
+                    new Action<StrategicTargetDisabledEvent>(HandleStrategicTargetDisabled));
+                MissionEvents.OnArenaSuccess = (Action<ArenaCompleteEvent>)Delegate.Remove(
+                    MissionEvents.OnArenaSuccess,
+                    new Action<ArenaCompleteEvent>(HandleArenaComplete));
+                MissionEvents.OnArenaFail = (Action<ArenaCompleteEvent>)Delegate.Remove(
+                    MissionEvents.OnArenaFail,
+                    new Action<ArenaCompleteEvent>(HandleArenaComplete));
+            }
+            catch (Exception ex)
+            {
+                Log.Warning(Tag, $"Campaign event teardown skipped: {ex.Message}");
+            }
+
+            try
+            {
+                ArenaGame.Instance?.AttritionDisplay?.Shutdown();
+                _runtime?.FinishRunning();
+                StrategicTarget2.StopArenaLogic();
+                StrategicTarget2.DisableAllTargets();
+                if (ArenaGame.Instance != null)
+                {
+                    SetArenaGameProperty("Runtime", null);
+                    SetArenaGameProperty("IsArenaRunning", false);
+                    SetArenaGameProperty("IsArenaSortieRunning", false);
+                    ArenaGame.Instance.MenuUI?.Show(false);
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Warning(Tag, $"Campaign runtime teardown failed: {ex.Message}");
+            }
+
+            _runtime = null;
+            _missionParams = null;
+            _missionCompleteBroadcasted = false;
+            _entityStateManager?.Reset();
+        }
+
+        public void Dispose()
+        {
+            if (_disposed) return;
+            _disposed = true;
+
+            _router.Unregister(PacketType.CampaignMissionStart, HandleMissionStartRaw);
+            _router.Unregister(PacketType.CampaignRuntimeSnapshot, HandleRuntimeSnapshotRaw);
+            _router.Unregister(PacketType.CampaignObjectiveEvent, HandleObjectiveEventRaw);
+            _router.Unregister(PacketType.CampaignAttritionEvent, HandleAttritionEventRaw);
+            _router.Unregister(PacketType.CampaignStrategicTargetEvent, HandleStrategicTargetEventRaw);
+            _router.Unregister(PacketType.CampaignMissionComplete, HandleMissionCompleteRaw);
+            _router.Unregister(PacketType.CampaignEntityState, HandleEntityStateRaw);
+            OnMissionCompleted = null;
+
+            if (_arenaSceneLoaded)
+                DisposeNativeArena();
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void DisposeNativeArena()
+        {
+            TeardownRuntimeOnly();
+
+            if (!_arenaSceneLoaded)
+                return;
+
+            try
+            {
+                var arenaScene = SceneManager.GetSceneByName(GameScenes.G2Arena);
+                if (arenaScene.IsValid() && arenaScene.isLoaded)
+                    SceneManager.UnloadSceneAsync(arenaScene);
+            }
+            catch (Exception ex)
+            {
+                Log.Warning(Tag, $"Failed to unload Arena scene: {ex.Message}");
+            }
+        }
+    }
+}

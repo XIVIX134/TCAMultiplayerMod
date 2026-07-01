@@ -97,6 +97,207 @@ namespace TCAMultiplayer.Tests
         }
 
         [Test]
+        public void ClientLobbyStateMerge_CopiesCampaignSelection()
+        {
+            using (var session = new GameSession(isHost: false))
+            using (var transport = new FakeTransport())
+            using (var connection = new ConnectionManager(transport))
+            {
+                session.LocalPeerId = 2;
+                session.StateMachine.TryTransition(GameState.ClientLobby);
+                var router = new PacketRouter();
+                using (new LobbyManager(session, connection, router))
+                {
+                    router.Route(1, LobbyStateFrame(new LobbyStatePacket
+                    {
+                        HostName = "TCA Server",
+                        MapName = "CampaignMap",
+                        GameMode = Protocol.MultiplayerGameMode.CampaignPvE,
+                        CampaignName = "CampaignA",
+                        CampaignMissionName = "Mission01",
+                        ArenaMissionName = "Arena01",
+                        CampaignDisplayName = "Campaign A",
+                        CampaignMissionDisplayName = "Mission 01",
+                        ArenaMissionDisplayName = "Arena 01",
+                        Revision = 1,
+                        Players = new[]
+                        {
+                            new LobbyPlayerInfo { PeerId = 1, PlayerName = "Host", IsHost = true },
+                            new LobbyPlayerInfo { PeerId = 2, PlayerName = "Client" }
+                        }
+                    }));
+                }
+
+                Assert.AreEqual(Core.MultiplayerGameMode.CampaignPvE, session.GameMode);
+                Assert.AreEqual("CampaignA", session.CampaignMission.CampaignName);
+                Assert.AreEqual("Mission01", session.CampaignMission.CampaignMissionName);
+                Assert.AreEqual("Arena01", session.CampaignMission.ArenaMissionName);
+                Assert.AreEqual("Mission 01", session.CampaignMissionDisplayName);
+            }
+        }
+
+        [Test]
+        public void CampaignPvE_StateMerge_UsesFriendlyTeamForAllPlayers()
+        {
+            using (var session = new GameSession(isHost: false))
+            using (var transport = new FakeTransport())
+            using (var connection = new ConnectionManager(transport))
+            {
+                session.LocalPeerId = 2;
+                session.StateMachine.TryTransition(GameState.ClientLobby);
+                var router = new PacketRouter();
+                using (new LobbyManager(session, connection, router))
+                {
+                    router.Route(1, LobbyStateFrame(new LobbyStatePacket
+                    {
+                        HostName = "TCA Server",
+                        MapName = "CampaignMap",
+                        GameMode = Protocol.MultiplayerGameMode.CampaignPvE,
+                        CampaignName = "CampaignA",
+                        CampaignMissionName = "Mission01",
+                        ArenaMissionName = "Arena01",
+                        Players = new[]
+                        {
+                            new LobbyPlayerInfo { PeerId = 1, PlayerName = "Host", IsHost = true },
+                            new LobbyPlayerInfo { PeerId = 2, PlayerName = "Client" }
+                        }
+                    }));
+                }
+
+                Assert.AreEqual(Core.MultiplayerTeam.Team1, session.GetPlayer(1)?.Team);
+                Assert.AreEqual(Core.MultiplayerTeam.Team1, session.GetPlayer(2)?.Team);
+            }
+        }
+
+        [Test]
+        public void HostSetCampaignPvE_ForcesFriendlyTeamAndCollisionsOn()
+        {
+            using (var session = new GameSession(isHost: true))
+            using (var transport = new FakeTransport())
+            using (var connection = new ConnectionManager(transport))
+            {
+                session.LocalPeerId = 1;
+                session.StateMachine.TryTransition(GameState.HostingLobby);
+                var host = session.AddPlayer(1, "Host");
+                var peer = session.AddPlayer(2, "Peer");
+                host.Team = Core.MultiplayerTeam.None;
+                peer.Team = Core.MultiplayerTeam.Team2;
+                session.AircraftCollisionsEnabled = false;
+
+                var router = new PacketRouter();
+                using (var lobby = new LobbyManager(session, connection, router))
+                {
+                    lobby.SetGameMode(Core.MultiplayerGameMode.CampaignPvE);
+
+                    Assert.IsTrue(session.AircraftCollisionsEnabled);
+                    Assert.AreEqual(Core.MultiplayerTeam.Team1, host.Team);
+                    Assert.AreEqual(Core.MultiplayerTeam.Team1, peer.Team);
+                }
+            }
+        }
+
+        [Test]
+        public void CampaignCustomLoadouts_AlwaysOnAndNotToggleable()
+        {
+            using (var session = new GameSession(isHost: true))
+            using (var transport = new FakeTransport())
+            using (var connection = new ConnectionManager(transport))
+            {
+                session.LocalPeerId = 1;
+                session.StateMachine.TryTransition(GameState.HostingLobby);
+                session.GameMode = Core.MultiplayerGameMode.CampaignPvE;
+                session.AddPlayer(1, "Host");
+                var peer = session.AddPlayer(2, "Peer");
+                peer.IsReady = true;
+
+                var router = new PacketRouter();
+                using (var lobby = new LobbyManager(session, connection, router))
+                {
+                    // Custom aircraft/loadouts are always on in Campaign PvE; an
+                    // attempted toggle is a no-op and must not churn the lobby.
+                    lobby.SetCampaignCustomLoadouts(false);
+
+                    Assert.IsTrue(session.CampaignAllowCustomLoadouts);
+                    Assert.IsTrue(peer.IsReady);
+                }
+            }
+        }
+
+        [Test]
+        public void ClientCampaignMissionSelect_RequiresHost()
+        {
+            using (var session = new GameSession(isHost: false))
+            using (var transport = new FakeTransport())
+            using (var connection = new ConnectionManager(transport))
+            {
+                session.LocalPeerId = 2;
+                session.StateMachine.TryTransition(GameState.ClientLobby);
+                var router = new PacketRouter();
+                using (new LobbyManager(session, connection, router))
+                {
+                    router.Route(3, Frame(PacketType.CampaignMissionSelect,
+                        PacketSerializer.SerializeCampaignMissionSelect(new CampaignMissionSelectPacket
+                        {
+                            CampaignName = "Spoof",
+                            CampaignMissionName = "Bad",
+                            ArenaMissionName = "BadArena",
+                            MapName = "BadMap"
+                        })));
+
+                    router.Route(1, Frame(PacketType.CampaignMissionSelect,
+                        PacketSerializer.SerializeCampaignMissionSelect(new CampaignMissionSelectPacket
+                        {
+                            CampaignName = "CampaignA",
+                            CampaignMissionName = "Mission01",
+                            ArenaMissionName = "Arena01",
+                            MapName = "CampaignMap",
+                            DisplayName = "Mission 01",
+                            CampaignDisplayName = "Campaign A",
+                            ArenaDisplayName = "Arena 01"
+                        })));
+                }
+
+                Assert.AreEqual("CampaignA", session.CampaignMission.CampaignName);
+                Assert.AreEqual("CampaignMap", session.MapName);
+                Assert.AreEqual("Mission 01", session.CampaignMissionDisplayName);
+            }
+        }
+
+        [Test]
+        public void ClientStartGame_CopiesCampaignModeAndSelection()
+        {
+            using (var session = new GameSession(isHost: false))
+            using (var transport = new FakeTransport())
+            using (var connection = new ConnectionManager(transport))
+            {
+                session.LocalPeerId = 2;
+                session.StateMachine.TryTransition(GameState.ClientLobby);
+                session.AddPlayer(2, "Client");
+                var router = new PacketRouter();
+                using (new LobbyManager(session, connection, router))
+                {
+                    router.Route(1, Frame(PacketType.LobbyStartGame,
+                        PacketSerializer.SerializeLobbyStartGame(new LobbyStartGamePacket
+                        {
+                            MapName = "CampaignMap",
+                            SpawnType = Protocol.LobbySpawnType.Runway,
+                            TimeOfDay = Protocol.TimeOfDay.Morning,
+                            GameMode = Protocol.MultiplayerGameMode.CampaignPvE,
+                            CampaignName = "CampaignA",
+                            CampaignMissionName = "Mission01",
+                            ArenaMissionName = "Arena01"
+                        })));
+                }
+
+                Assert.AreEqual(GameState.Loading, session.StateMachine.CurrentState);
+                Assert.AreEqual(Core.MultiplayerGameMode.CampaignPvE, session.GameMode);
+                Assert.AreEqual("CampaignA", session.CampaignMission.CampaignName);
+                Assert.AreEqual("Mission01", session.CampaignMission.CampaignMissionName);
+                Assert.AreEqual("Arena01", session.CampaignMission.ArenaMissionName);
+            }
+        }
+
+        [Test]
         public void ClientLobbyStateMerge_DoesNotTreatMissingLocalLoadoutAsClean()
         {
             using (var session = new GameSession(isHost: false))

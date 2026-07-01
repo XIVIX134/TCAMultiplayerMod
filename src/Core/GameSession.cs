@@ -41,9 +41,26 @@ namespace TCAMultiplayer.Core
         public LobbySpawnType SpawnType { get; set; } = LobbySpawnType.Runway;
         public TimeOfDaySetting TimeOfDay { get; set; } = TimeOfDaySetting.Morning;
         public bool AircraftCollisionsEnabled { get; set; } = true;
+        // Campaign PvE always allows aircraft/loadout selection — the briefing
+        // menu's LOADOUT button shows the full aircraft list, so forcing mission
+        // defaults is obsolete. The setter is a no-op so every existing call
+        // site (lobby toggle, wire sync, config) keeps compiling and the value
+        // can never be turned off by an older host.
+        public bool CampaignAllowCustomLoadouts { get => true; set { } }
+        /// <summary>
+        /// The spawn type actually used when launching a sortie. Campaign PvE
+        /// always launches from the home-base runway (native arena behaviour);
+        /// the lobby's spawn-type setting only applies to dogfight modes, so a
+        /// stale "In Air" pick from free-for-all can't leak into a campaign.
+        /// </summary>
+        public LobbySpawnType EffectiveSpawnType => IsCampaignPvE ? LobbySpawnType.Runway : SpawnType;
         public MultiplayerGameMode GameMode { get; set; } = MultiplayerGameMode.FreeForAllDogfight;
         public int MaxPlayersTotal { get; set; } = 8;
         public int TeamCount { get; set; } = 2;
+        public CampaignMissionSelection CampaignMission { get; set; } = CampaignMissionSelection.Empty;
+        public string CampaignDisplayName { get; set; } = "";
+        public string CampaignMissionDisplayName { get; set; } = "";
+        public string CampaignArenaDisplayName { get; set; } = "";
 
         // ── Events ──────────────────────────────────────────────────────
         public event Action<PlayerInfo> OnPlayerJoined;
@@ -124,6 +141,7 @@ namespace TCAMultiplayer.Core
         }
 
         public bool IsTeamMode => GameMode == MultiplayerGameMode.TeamDogfight;
+        public bool IsCampaignPvE => GameMode == MultiplayerGameMode.CampaignPvE;
 
         public static int ClampMaxPlayersTotal(int value)
         {
@@ -161,7 +179,9 @@ namespace TCAMultiplayer.Core
 
         public bool ArePlayersOnSameTeam(ulong firstPeerId, ulong secondPeerId)
         {
-            if (!IsTeamMode || firstPeerId == secondPeerId)
+            if (firstPeerId == secondPeerId)
+                return false;
+            if (!IsTeamMode && !IsCampaignPvE)
                 return false;
 
             var first = GetPlayer(firstPeerId);
@@ -170,6 +190,16 @@ namespace TCAMultiplayer.Core
                 && second != null
                 && first.Team != MultiplayerTeam.None
                 && first.Team == second.Team;
+        }
+
+        public bool ShouldSuppressFriendlyPlayerDamage(ulong firstPeerId, ulong secondPeerId)
+        {
+            return IsTeamMode && ArePlayersOnSameTeam(firstPeerId, secondPeerId);
+        }
+
+        public bool ShouldTreatPlayerKillAsFriendly(ulong firstPeerId, ulong secondPeerId)
+        {
+            return IsTeamMode && ArePlayersOnSameTeam(firstPeerId, secondPeerId);
         }
 
         /// <summary>

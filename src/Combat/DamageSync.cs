@@ -6,6 +6,7 @@ using Falcon.Damage;
 using Falcon.Stores;
 using Falcon.Targeting;
 using Falcon.UniversalAircraft;
+using Falcon.Vehicles;
 using TCAMultiplayer.Core;
 using TCAMultiplayer.Game;
 using TCAMultiplayer.Protocol;
@@ -28,6 +29,7 @@ namespace TCAMultiplayer.Combat
         private readonly ConnectionManager _connection;
         private readonly PacketRouter _router;
         private readonly RemoteAircraftManager _remoteManager;
+        private readonly CampaignEntityStateManager _campaignEntities;
         private readonly FloatingOriginService _originService;
         private readonly Func<UniAircraft> _localAircraftProvider;
         private readonly ApplicationEventSequencer _damageSequencer = new ApplicationEventSequencer();
@@ -42,6 +44,7 @@ namespace TCAMultiplayer.Combat
             ConnectionManager connection,
             PacketRouter router,
             RemoteAircraftManager remoteManager,
+            CampaignEntityStateManager campaignEntities,
             FloatingOriginService originService,
             Func<UniAircraft> localAircraftProvider = null)
         {
@@ -49,6 +52,7 @@ namespace TCAMultiplayer.Combat
             _connection = connection ?? throw new ArgumentNullException(nameof(connection));
             _router = router ?? throw new ArgumentNullException(nameof(router));
             _remoteManager = remoteManager ?? throw new ArgumentNullException(nameof(remoteManager));
+            _campaignEntities = campaignEntities;
             _originService = originService ?? throw new ArgumentNullException(nameof(originService));
             _localAircraftProvider = localAircraftProvider;
 
@@ -86,14 +90,25 @@ namespace TCAMultiplayer.Combat
                 Log.Warning(Tag, $"Rejected DamageDealt from peer {fromPeerId} for attacker {packet.AttackerId}");
                 return;
             }
-            if (packet.VictimId == 0)
+            if (_session.IsHost && fromPeerId != _session.LocalPeerId && packet.AttackerCampaignEntityId != 0)
+            {
+                Log.Warning(Tag, $"Rejected DamageDealt from peer {fromPeerId} spoofing campaign attacker {packet.AttackerCampaignEntityId}");
+                return;
+            }
+            if (packet.VictimId == 0 && packet.VictimCampaignEntityId == 0)
                 return;
             if (packet.AttackerId == _session.LocalPeerId)
                 return;
             if (!TryAcceptDamageEvent(packet))
                 return;
 
-            if (_session.ArePlayersOnSameTeam(packet.AttackerId, packet.VictimId))
+            if (packet.VictimCampaignEntityId != 0)
+            {
+                ApplyDamageToCampaignEntity(packet);
+                return;
+            }
+
+            if (_session.ShouldSuppressFriendlyPlayerDamage(packet.AttackerId, packet.VictimId))
             {
                 Log.Debug(Tag, $"Ignoring friendly damage attacker={packet.AttackerId} victim={packet.VictimId}");
                 return;
@@ -156,7 +171,7 @@ namespace TCAMultiplayer.Combat
                 return;
             }
 
-            Target attackerTarget = ResolveAttackerTarget(packet.AttackerId);
+            Target attackerTarget = ResolveAttackerTarget(packet);
             ApplyDamageToAircraft(localAircraft, localDamageable, packet, attackerTarget, isLocalVictim: true);
         }
 
@@ -181,8 +196,76 @@ namespace TCAMultiplayer.Combat
             if (damageable == null || damageable.IsDestroyed)
                 return;
 
-            Target attackerTarget = ResolveAttackerTarget(packet.AttackerId);
-            ApplyDamageToAircraft(aircraft, damageable, packet, attackerTarget, isLocalVictim: false);
+            Target attackerTarget = ResolveAttackerTarget(packet);
+            ApplyDamageToAircraft(
+                aircraft,
+                damageable,
+                packet,
+                attackerTarget,
+                isLocalVictim: false,
+                allowDestroyOverride: _session.IsHost);
+        }
+
+        private void ApplyDamageToCampaignEntity(DamagePacket packet)
+        {
+            if (_campaignEntities == null || packet.VictimCampaignEntityId == 0)
+                return;
+
+            if (TryApplyDamageToCampaignAircraft(packet))
+                return;
+
+            if (TryApplyDamageToCampaignVehicle(packet))
+                return;
+
+            Log.Debug(Tag, $"Ignoring damage for unspawned campaign entity {packet.VictimCampaignEntityId} weapon={packet.WeaponName}");
+        }
+
+        private bool TryApplyDamageToCampaignAircraft(DamagePacket packet)
+        {
+            var aircraft = _campaignEntities.GetAircraft(packet.VictimCampaignEntityId);
+            if (aircraft == null)
+            {
+                return false;
+            }
+
+            var damageable = FindPrimaryDamageable(aircraft);
+            if (damageable == null || damageable.IsDestroyed)
+                return true;
+
+            Target attackerTarget = ResolveAttackerTarget(packet);
+            // Host is the damage authority for campaign AI; allow the final
+            // blow to actually destroy the aircraft (vehicle path already does).
+            ApplyDamageToAircraft(aircraft, damageable, packet, attackerTarget, isLocalVictim: false,
+                allowDestroyOverride: _session.IsHost);
+            return true;
+        }
+
+        private bool TryApplyDamageToCampaignVehicle(DamagePacket packet)
+        {
+            var vehicle = _campaignEntities.GetVehicle(packet.VictimCampaignEntityId);
+            if (vehicle == null)
+                return false;
+
+            var damageable = vehicle.Damage ?? vehicle.GetComponentInChildren<Damageable>();
+            if (damageable == null || damageable.IsDestroyed)
+                return true;
+
+            Vector3 localHitPos = _originService.AbsoluteToLocal(
+                packet.HitPosX, packet.HitPosY, packet.HitPosZ);
+            var damageSource = new DamageSource(
+                packet.Damage,
+                packet.Penetration,
+                packet.CriticalHitChance,
+                packet.MaxCriticalHits,
+                ResolveAttackerTarget(packet),
+                damageable.GetComponent<Collider>() ?? damageable.GetComponentInChildren<Collider>(),
+                localHitPos,
+                true,
+                packet.WeaponName ?? "Unknown");
+
+            ApplyNetworkDamage(damageable, damageSource, packet.DamageType, allowDestroy: _session.IsHost);
+            Log.Info(Tag, $"Applied {packet.Damage} dmg from {packet.AttackerId} to campaign vehicle {packet.VictimCampaignEntityId} weapon={packet.WeaponName}");
+            return true;
         }
 
         private void ApplyDamageToAircraft(
@@ -190,7 +273,8 @@ namespace TCAMultiplayer.Combat
             Damageable primaryDamageable,
             DamagePacket packet,
             Target attackerTarget,
-            bool isLocalVictim)
+            bool isLocalVictim,
+            bool? allowDestroyOverride = null)
         {
             Vector3 localHitPos = _originService.AbsoluteToLocal(
                 packet.HitPosX, packet.HitPosY, packet.HitPosZ);
@@ -212,7 +296,8 @@ namespace TCAMultiplayer.Combat
             if (isLocalVictim)
                 OnRemoteDamageApplied?.Invoke(packet.AttackerId, packet.WeaponName);
 
-            ApplyNetworkDamage(targetDamageable, damageSource, packet.DamageType, allowDestroy: isLocalVictim);
+            bool allowDestroy = allowDestroyOverride ?? isLocalVictim;
+            ApplyNetworkDamage(targetDamageable, damageSource, packet.DamageType, allowDestroy);
 
             Log.Info(Tag, $"{(isLocalVictim ? "Applied" : "Mirrored clone")} {packet.Damage} dmg " +
                           $"from {packet.AttackerId} to {packet.VictimId} " +
@@ -271,7 +356,9 @@ namespace TCAMultiplayer.Combat
             foreach (var aircraft in allAircraft)
             {
                 var damageable = aircraft.gameObject.GetComponentInChildren<Damageable>();
-                if (damageable != null && !_remoteManager.IsRemoteCloneDamageable(damageable))
+                if (damageable != null
+                    && !_remoteManager.IsRemoteCloneDamageable(damageable)
+                    && !(_campaignEntities?.IsCampaignEntityDamageable(damageable) ?? false))
                     return aircraft;
             }
             return null;
@@ -291,6 +378,13 @@ namespace TCAMultiplayer.Combat
             var aircraft = _remoteManager.GetAircraft(attackerPeerId);
             if (aircraft == null) return null;
             return aircraft.gameObject.GetComponentInChildren<Target>();
+        }
+
+        private Target ResolveAttackerTarget(DamagePacket packet)
+        {
+            if (packet.AttackerCampaignEntityId != 0)
+                return _campaignEntities?.GetTarget(packet.AttackerCampaignEntityId);
+            return ResolveAttackerTarget(packet.AttackerId);
         }
 
         /// <summary>
@@ -383,6 +477,8 @@ namespace TCAMultiplayer.Combat
         private bool IsRemoteClone(UniAircraft aircraft)
         {
             if (aircraft == null) return false;
+            if (_campaignEntities?.TryResolveEntityId(aircraft, out _) == true)
+                return true;
             foreach (var peerId in _remoteManager.GetAllPeerIds())
             {
                 if (_remoteManager.GetAircraft(peerId) == aircraft)
@@ -439,8 +535,10 @@ namespace TCAMultiplayer.Combat
             // silently dropping every part hit — the main cause of "my hits
             // didn't register" desync.
             ulong victimPeerId = 0;
+            uint victimCampaignEntityId = 0;
             var ownerAircraft = cloneDamageable.GetComponentInParent<UniAircraft>();
-            if (ownerAircraft != null)
+            if (ownerAircraft != null
+                && _campaignEntities?.TryResolveEntityId(ownerAircraft, out victimCampaignEntityId) != true)
             {
                 foreach (var peerId in _remoteManager.GetAllPeerIds())
                 {
@@ -451,19 +549,26 @@ namespace TCAMultiplayer.Combat
                     }
                 }
             }
-            if (victimPeerId == 0)
+            if (victimPeerId == 0 && victimCampaignEntityId == 0)
+            {
+                var ownerVehicle = cloneDamageable.GetComponentInParent<JVehicle2>();
+                if (ownerVehicle != null)
+                    _campaignEntities?.TryResolveEntityId(ownerVehicle, out victimCampaignEntityId);
+            }
+            if (victimPeerId == 0 && victimCampaignEntityId == 0)
             {
                 Log.Warning(Tag, $"Blocked clone damage with unresolvable owner " +
                                  $"(damageable={cloneDamageable.name}, weapon={source.Weapon ?? "Unknown"})");
                 return;
             }
-            if (_session.ArePlayersOnSameTeam(_session.LocalPeerId, victimPeerId))
+            if (victimPeerId != 0 && _session.ShouldSuppressFriendlyPlayerDamage(_session.LocalPeerId, victimPeerId))
             {
                 Log.Debug(Tag, $"Ignoring friendly clone damage victim={victimPeerId} weapon={source.Weapon}");
                 return;
             }
-            var victim = _session.GetPlayer(victimPeerId);
-            if (victim != null
+            var victim = victimPeerId != 0 ? _session.GetPlayer(victimPeerId) : null;
+            if (victimPeerId != 0
+                && victim != null
                 && (victim.IsAwaitingRespawn || (victim.LifeId != 0 && !victim.IsAlive)))
             {
                 Log.Debug(Tag, $"Ignoring clone damage for dead/respawning peer {victimPeerId} weapon={source.Weapon}");
@@ -479,6 +584,8 @@ namespace TCAMultiplayer.Combat
                 ? DamageApplicationType.Explosion
                 : DamageApplicationType.Impact;
             byte weaponCategory = ResolveWeaponCategory(source, isExplosion);
+            uint attackerCampaignEntityId = 0;
+            _campaignEntities?.TryResolveEntityId(source.SourceTarget, out attackerCampaignEntityId);
             var eventId = _damageSequencer.Next(
                 _session.LocalPeerId,
                 localLifeId,
@@ -509,12 +616,17 @@ namespace TCAMultiplayer.Combat
                 HitPosZ = absZ,
                 WeaponName = source.Weapon ?? "Unknown",
                 HitPartName = hitPartName,
-                HitColliderPath = hitColliderPath
+                HitColliderPath = hitColliderPath,
+                AttackerCampaignEntityId = attackerCampaignEntityId,
+                VictimCampaignEntityId = victimCampaignEntityId
             };
 
             ApplyNetworkDamage(cloneDamageable, source, packet.DamageType, allowDestroy: false);
             SendDamage(victimPeerId, packet);
-            Log.Info(Tag, $"Forwarded {source.Damage} damage to peer {victimPeerId} " +
+            string victimLabel = victimCampaignEntityId != 0
+                ? $"campaign entity {victimCampaignEntityId}"
+                : $"peer {victimPeerId}";
+            Log.Info(Tag, $"Forwarded {source.Damage} damage to {victimLabel} " +
                           $"type={(isExplosion ? "explosion" : "impact")} " +
                           $"category={FormatWeaponCategory(weaponCategory)} weapon={source.Weapon} event={eventId}");
         }

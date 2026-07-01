@@ -256,9 +256,17 @@ namespace TCAMultiplayer.Compatibility
                     continue;
                 }
 
-                bool sizeChanged = !IsModLoadOrderPath(hostFile.Path) && localFile.Size != hostFile.Size;
-                if (!string.Equals(localFile.Sha256, hostFile.Sha256, StringComparison.Ordinal)
-                    || sizeChanged)
+                // ModLoadOrder.json hashes the FULL enabled-mod list, so it always
+                // differs once the client has any extra mods (now allowed) and a
+                // sync of it would wipe the client's extra mods. Never treat it as a
+                // blocking change — only real shared mod files must match. (Size was
+                // already excluded; the Sha256 path was the missing half that left
+                // every client with extra mods permanently "1 changed".)
+                bool isLoadOrder = IsModLoadOrderPath(hostFile.Path);
+                bool sizeChanged = !isLoadOrder && localFile.Size != hostFile.Size;
+                bool hashChanged = !isLoadOrder
+                    && !string.Equals(localFile.Sha256, hostFile.Sha256, StringComparison.Ordinal);
+                if (hashChanged || sizeChanged)
                 {
                     diff.Changed.Add(hostFile);
                     if (!hostFile.SyncAllowed)
@@ -445,6 +453,7 @@ namespace TCAMultiplayer.Compatibility
                     }
 
                     var disabledExternalMods = DisableExternalModsForDeletedPaths(deletions, rootFull);
+                    EnableSyncedModsInLoadOrder(writes, rootFull);
                     var hostManifest = Deserialize(hostManifestData);
                     var localManifest = Collect(disabledExternalMods.DestinationFolders);
                     var remaining = localManifest.CompareTo(hostManifest);
@@ -605,6 +614,87 @@ namespace TCAMultiplayer.Compatibility
                 return path;
             }
             return ResolveModsSafePath(modsRootFull, relativePath);
+        }
+
+        /// <summary>
+        /// A synced mod that isn't in the client's ModLoadOrder.json never loads —
+        /// the files arrive but the game ignores them, so the client still runs
+        /// without the host's mod content. After applying host files, make sure
+        /// every mod folder we just wrote has an enabled load-order entry (the
+        /// host runs these mods enabled; that's why their files are in the match
+        /// manifest).
+        /// </summary>
+        private static void EnableSyncedModsInLoadOrder(
+            IEnumerable<SyncPackageFile> writes,
+            string modsRootFull)
+        {
+            try
+            {
+                var topFolders = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var file in writes ?? Enumerable.Empty<SyncPackageFile>())
+                {
+                    string topFolder = GetTopLevelManifestFolder(file.RelativePath);
+                    if (!string.IsNullOrWhiteSpace(topFolder))
+                        topFolders.Add(topFolder);
+                }
+                if (topFolders.Count == 0)
+                    return;
+
+                string loadOrderPath = ModLoadOrderPath;
+                if (string.IsNullOrWhiteSpace(loadOrderPath))
+                    return;
+                if (!TryReadModLoadOrder(loadOrderPath, out var loadOrder))
+                    return;
+
+                bool changed = false;
+                int enabledCount = 0;
+                foreach (string folder in topFolders)
+                {
+                    string modDefinitionPath;
+                    try { modDefinitionPath = ResolveModsSafePath(modsRootFull, folder + "/Mod.json"); }
+                    catch { continue; }
+                    if (!File.Exists(modDefinitionPath))
+                        continue;
+
+                    string name = null;
+                    try
+                    {
+                        if (!TryReadJsonStringProperty(File.ReadAllText(modDefinitionPath), "Name", out name))
+                            continue;
+                    }
+                    catch { continue; }
+                    if (string.IsNullOrWhiteSpace(name))
+                        continue;
+
+                    var entry = loadOrder.Mods
+                        .FirstOrDefault(mod => mod != null && string.Equals(mod.Name, name, StringComparison.Ordinal));
+                    if (entry == null)
+                    {
+                        loadOrder.Mods.Add(new ModLoadOrderData.ModEntry { Name = name, IsEnabled = true });
+                        enabledCount++;
+                        changed = true;
+                    }
+                    else if (!entry.IsEnabled)
+                    {
+                        entry.IsEnabled = true;
+                        enabledCount++;
+                        changed = true;
+                    }
+                }
+
+                if (!changed)
+                    return;
+
+                string loadOrderDirectory = Path.GetDirectoryName(loadOrderPath);
+                if (!string.IsNullOrWhiteSpace(loadOrderDirectory))
+                    Directory.CreateDirectory(loadOrderDirectory);
+                File.WriteAllText(loadOrderPath, SerializeModLoadOrder(loadOrder));
+                Log.Info(Tag, $"Enabled {enabledCount} synced mod(s) in {ModLoadOrderFileName}");
+            }
+            catch (Exception ex)
+            {
+                Log.Warning(Tag, $"Could not update {ModLoadOrderFileName} for synced mods: {ex.Message}");
+            }
         }
 
         private static ExternalModDisablePlan DisableExternalModsForDeletedPaths(
@@ -1128,7 +1218,13 @@ namespace TCAMultiplayer.Compatibility
             public List<ModFileEntry> Changed { get; } = new List<ModFileEntry>();
             public List<ModFileEntry> Extra { get; } = new List<ModFileEntry>();
             public List<string> Unsyncable { get; } = new List<string>();
-            public bool IsCompatible => Missing.Count == 0 && Changed.Count == 0 && Extra.Count == 0;
+            // Extra files (mods the CLIENT has that the host lacks) don't affect
+            // the host-driven session, and a host->client sync can only add/replace
+            // files, never delete the client's — so requiring zero Extra meant a
+            // client with even one extra file could NEVER verify no matter how many
+            // times it synced (download 25 MB, apply, recheck, still "N extra",
+            // loop forever). Only shared files must match.
+            public bool IsCompatible => Missing.Count == 0 && Changed.Count == 0;
             public IEnumerable<ModFileEntry> RequiredHostFiles => Missing.Concat(Changed);
 
             public string ToSummary()

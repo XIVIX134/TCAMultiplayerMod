@@ -122,7 +122,7 @@ namespace TCAMultiplayer.Game
                 weapon = fallbackWeapon;
                 reason = "recent-remote-damage";
             }
-            if (_session.ArePlayersOnSameTeam(killerId, _session.LocalPeerId))
+            if (_session.ShouldSuppressFriendlyPlayerDamage(killerId, _session.LocalPeerId))
             {
                 killerId = 0;
                 reason = "friendly-fire";

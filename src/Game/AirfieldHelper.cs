@@ -22,6 +22,7 @@ namespace TCAMultiplayer.Game
         private static PropertyInfo _loadedMapProp;
         private static MethodInfo _getAirfieldByNameMethod;
         private static FieldInfo _displayNameField;
+        private static FieldInfo _strategicTargetAirfieldField;
         private static FieldInfo _runwaysField;
         private static FieldInfo _rampSpawnsField;
         private static MethodInfo _getRunwaySpawnMethod;
@@ -71,6 +72,9 @@ namespace TCAMultiplayer.Game
                 {
                     Log.Warning(Tag, "[AirfieldHelper] Airfield2 type not found");
                 }
+
+                var strategicTargetType = Type.GetType("Falcon.Game2.Arena2.StrategicTarget2, Assembly-CSharp");
+                _strategicTargetAirfieldField = strategicTargetType?.GetField("Airfield", flags);
                 
                 // GameLogic type
                 _gameLogicType = Type.GetType("Falcon.Game2.GameLogic, Assembly-CSharp");
@@ -346,6 +350,34 @@ namespace TCAMultiplayer.Game
                 }
             }
 
+            // Prefer the native loaded-map registry before any generic scene fallback.
+            // Campaign Arena home bases can use strategic-target names whose attached
+            // Airfield2 is only reliably resolved through GameMap.GetAirfieldByMapName.
+            try
+            {
+                var gameLogic = GetGameLogicInstance();
+                if (gameLogic != null && _loadedMapProp != null && _getAirfieldByNameMethod != null)
+                {
+                    var loadedMap = _loadedMapProp.GetValue(gameLogic);
+                    if (loadedMap != null)
+                    {
+                        var airfield = _getAirfieldByNameMethod.Invoke(loadedMap, new object[] { name });
+                        if (airfield != null)
+                        {
+                            _cachedAirfields[name] = airfield;
+                            var resolvedName = GetAirfieldName(airfield);
+                            if (!string.IsNullOrWhiteSpace(resolvedName))
+                                _cachedAirfields[resolvedName] = airfield;
+                            return airfield;
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Warning(Tag, $"[AirfieldHelper] LoadedMap airfield lookup error: {ex.Message}");
+            }
+
             // Direct scene scan fallback (independent from GameLogic map reflection).
             try
             {
@@ -421,6 +453,198 @@ namespace TCAMultiplayer.Game
             return null;
         }
 
+        public static bool TryResolveLoadedAirfieldName(string name, out string resolvedName, out object airfieldObject)
+        {
+            Initialize();
+            resolvedName = null;
+            airfieldObject = null;
+            if (string.IsNullOrWhiteSpace(name))
+                return false;
+
+            string normalizedRequested = NormalizeAirfieldName(name);
+
+            try
+            {
+                GetAirfieldNames();
+                foreach (var kvp in _cachedAirfields)
+                {
+                    if (!IsUnityObjectAlive(kvp.Value)) continue;
+                    if (NormalizeAirfieldName(kvp.Key) != normalizedRequested) continue;
+
+                    airfieldObject = kvp.Value;
+                    resolvedName = GetAirfieldName(kvp.Value) ?? kvp.Key;
+                    return !string.IsNullOrWhiteSpace(resolvedName);
+                }
+
+                var airfields = FindAirfieldComponents(includeInactive: true);
+                if (airfields == null)
+                    return false;
+
+                foreach (var airfieldComp in airfields)
+                {
+                    if (airfieldComp == null || airfieldComp.gameObject == null) continue;
+
+                    string displayName = GetAirfieldDisplayName(airfieldComp);
+                    string objectName = airfieldComp.gameObject.name;
+                    bool isMatch =
+                        string.Equals(displayName, name, StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(objectName, name, StringComparison.OrdinalIgnoreCase) ||
+                        NormalizeAirfieldName(displayName) == normalizedRequested ||
+                        NormalizeAirfieldName(objectName) == normalizedRequested;
+
+                    if (!isMatch) continue;
+
+                    airfieldObject = airfieldComp;
+                    resolvedName = string.IsNullOrWhiteSpace(objectName)
+                        ? displayName
+                        : objectName;
+                    _cachedAirfields[name] = airfieldComp;
+                    if (!string.IsNullOrEmpty(displayName))
+                        _cachedAirfields[displayName] = airfieldComp;
+                    if (!string.IsNullOrEmpty(objectName))
+                        _cachedAirfields[objectName] = airfieldComp;
+                    return !string.IsNullOrWhiteSpace(resolvedName);
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Warning(Tag, $"[AirfieldHelper] Loaded airfield lookup failed for '{name}': {ex.Message}");
+            }
+
+            return false;
+        }
+
+        public static bool TryGetDeterministicLoadedAirfield(out string resolvedName, out object airfieldObject)
+        {
+            Initialize();
+            resolvedName = null;
+            airfieldObject = null;
+
+            try
+            {
+                var airfields = FindAirfieldComponents(includeInactive: true);
+                if (airfields == null || airfields.Length == 0)
+                    return false;
+
+                var candidates = new List<Component>();
+                foreach (var airfield in airfields)
+                {
+                    if (airfield != null && airfield.gameObject != null)
+                        candidates.Add(airfield);
+                }
+
+                candidates.Sort((a, b) => string.CompareOrdinal(GetAirfieldName(a), GetAirfieldName(b)));
+                foreach (var airfield in candidates)
+                {
+                    string name = GetAirfieldName(airfield);
+                    if (string.IsNullOrWhiteSpace(name))
+                        continue;
+
+                    resolvedName = name;
+                    airfieldObject = airfield;
+                    _cachedAirfields[name] = airfield;
+                    return true;
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Warning(Tag, $"[AirfieldHelper] Deterministic loaded airfield lookup failed: {ex.Message}");
+            }
+
+            return false;
+        }
+
+        public static bool TryGetDeterministicSpawnPoint(
+            Core.LobbySpawnType spawnType,
+            int spawnSlot,
+            int spawnCount,
+            out string resolvedName,
+            out Vector3 position,
+            out Quaternion rotation)
+        {
+            Initialize();
+            resolvedName = null;
+            position = Vector3.zero;
+            rotation = Quaternion.identity;
+
+            try
+            {
+                var airfields = FindAirfieldComponents(includeInactive: true);
+                if (airfields == null || airfields.Length == 0)
+                    return false;
+
+                var candidates = new List<Component>();
+                foreach (var airfield in airfields)
+                {
+                    if (airfield != null && airfield.gameObject != null)
+                        candidates.Add(airfield);
+                }
+
+                candidates.Sort((a, b) => string.CompareOrdinal(GetAirfieldName(a), GetAirfieldName(b)));
+                foreach (var airfield in candidates)
+                {
+                    string name = GetAirfieldName(airfield);
+                    if (string.IsNullOrWhiteSpace(name))
+                        continue;
+
+                    if (!TryGetSpawnPoint(airfield, spawnType, spawnSlot, spawnCount, out position, out rotation))
+                        continue;
+
+                    resolvedName = name;
+                    _cachedAirfields[name] = airfield;
+                    return true;
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Warning(Tag, $"[AirfieldHelper] Deterministic spawn lookup failed: {ex.Message}");
+            }
+
+            return false;
+        }
+
+        public static string ResolveAirfieldNameForStrategicTarget(string targetMapName)
+        {
+            Initialize();
+            if (string.IsNullOrWhiteSpace(targetMapName))
+                return targetMapName;
+
+            try
+            {
+                var targetType = Type.GetType("Falcon.Game2.Arena2.StrategicTarget2, Assembly-CSharp");
+                var targetMapField = targetType?.GetField("AllLoadedTargetsByMapName", BindingFlags.Public | BindingFlags.Static);
+                var targetMap = targetMapField?.GetValue(null) as System.Collections.IDictionary;
+                var target = targetMap != null && targetMap.Contains(targetMapName)
+                    ? targetMap[targetMapName]
+                    : null;
+                var airfield = target != null ? _strategicTargetAirfieldField?.GetValue(target) : null;
+                return GetAirfieldName(airfield) ?? targetMapName;
+            }
+            catch (Exception ex)
+            {
+                Log.Warning(Tag, $"[AirfieldHelper] Failed to resolve airfield for strategic target '{targetMapName}': {ex.Message}");
+                return targetMapName;
+            }
+        }
+
+        public static string GetAirfieldName(object airfield)
+        {
+            if (airfield == null)
+                return null;
+
+            try
+            {
+                if (airfield is Component component && component != null)
+                    return component.gameObject?.name;
+            }
+            catch
+            {
+                // Fall through to display name.
+            }
+
+            return GetAirfieldDisplayName(airfield);
+        }
+
         private static string NormalizeAirfieldName(string value)
         {
             if (string.IsNullOrWhiteSpace(value)) return string.Empty;
@@ -460,7 +684,8 @@ namespace TCAMultiplayer.Game
                 }
                 
                 // Try field
-                var instanceField = _gameLogicType.GetField("Instance", BindingFlags.Public | BindingFlags.Static);
+                var instanceField = _gameLogicType.GetField("Instance",
+                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
                 if (instanceField != null)
                 {
                     return instanceField.GetValue(null);
@@ -545,6 +770,12 @@ namespace TCAMultiplayer.Game
             
             try
             {
+                if (airfield is Falcon.Game2.Airfield2 typedAirfield
+                    && TryGetSpawnPoint(typedAirfield, spawnType, spawnSlot, spawnCount, out position, out rotation))
+                {
+                    return true;
+                }
+
                 spawnSlot = Mathf.Max(0, spawnSlot);
                 spawnCount = Mathf.Max(1, spawnCount);
 
@@ -617,6 +848,71 @@ namespace TCAMultiplayer.Game
             return false;
         }
 
+        public static bool TryGetSpawnPoint(
+            Falcon.Game2.Airfield2 airfield,
+            Core.LobbySpawnType spawnType,
+            int spawnSlot,
+            int spawnCount,
+            out Vector3 position,
+            out Quaternion rotation)
+        {
+            position = Vector3.zero;
+            rotation = Quaternion.identity;
+            if (airfield == null) return false;
+
+            try
+            {
+                spawnSlot = Mathf.Max(0, spawnSlot);
+                spawnCount = Mathf.Max(1, spawnCount);
+
+                if (spawnType == Core.LobbySpawnType.Ramp)
+                {
+                    if (TryGetRampSpawnPoint(airfield, spawnSlot, out position, out rotation))
+                        return true;
+
+                    Log.Warning(Tag, $"[AirfieldHelper] Ramp slot {spawnSlot} unavailable; falling back to runway line-up");
+                }
+
+                if (TryGetRunwaySpawnPoint(airfield, spawnSlot, spawnCount, out position, out rotation))
+                {
+                    if (spawnType == Core.LobbySpawnType.InAir)
+                    {
+                        position += Vector3.up * 300f;
+                        position -= rotation * Vector3.forward * 2000f;
+                    }
+
+                    return true;
+                }
+
+                if (spawnType == Core.LobbySpawnType.InAir)
+                {
+                    position = airfield.transform.position;
+                    rotation = airfield.transform.rotation;
+                    return true;
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Error(Tag, $"[AirfieldHelper] GetSpawnPoint error: {ex.Message}");
+            }
+
+            if (spawnType == Core.LobbySpawnType.InAir)
+            {
+                try
+                {
+                    position = airfield.transform.position;
+                    rotation = airfield.transform.rotation;
+                    return true;
+                }
+                catch
+                {
+                    // Airfield component was destroyed; return zero so caller can handle gracefully.
+                }
+            }
+
+            return false;
+        }
+
         private static bool TryGetRunwaySpawnPoint(
             object airfield,
             int spawnSlot,
@@ -636,6 +932,47 @@ namespace TCAMultiplayer.Game
                 return true;
 
             return TryInvokeSpawnTuple(_getRunwaySpawnMethod, airfield, null, out position, out rotation);
+        }
+
+        private static bool TryGetRunwaySpawnPoint(
+            Falcon.Game2.Airfield2 airfield,
+            int spawnSlot,
+            int spawnCount,
+            out Vector3 position,
+            out Quaternion rotation)
+        {
+            position = Vector3.zero;
+            rotation = Quaternion.identity;
+
+            if (airfield == null)
+                return false;
+
+            if (TryGetRunwayLineUpPoint(airfield, spawnSlot, spawnCount, out position, out rotation))
+                return true;
+
+            int runwayCount = airfield.Runways != null ? airfield.Runways.Count : 0;
+            try
+            {
+                if (runwayCount > 0)
+                {
+                    int runwayIndex = spawnSlot % runwayCount;
+                    var runwaySpawn = airfield.GetRunwaySpawn(runwayIndex);
+                    position = runwaySpawn.position;
+                    rotation = runwaySpawn.rotation;
+                    return true;
+                }
+
+                var defaultRunwaySpawn = airfield.GetRunwaySpawn();
+                position = defaultRunwaySpawn.position;
+                rotation = defaultRunwaySpawn.rotation;
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Log.Warning(Tag, $"[AirfieldHelper] Direct runway spawn failed: {ex.Message}");
+            }
+
+            return false;
         }
 
         private static bool TryGetRunwayLineUpPoint(
@@ -685,6 +1022,48 @@ namespace TCAMultiplayer.Game
             return false;
         }
 
+        private static bool TryGetRunwayLineUpPoint(
+            Falcon.Game2.Airfield2 airfield,
+            int spawnSlot,
+            int spawnCount,
+            out Vector3 position,
+            out Quaternion rotation)
+        {
+            position = Vector3.zero;
+            rotation = Quaternion.identity;
+
+            if (airfield == null)
+                return false;
+            if (spawnCount <= 1)
+                return false;
+            if (airfield.Runways == null || airfield.Runways.Count == 0)
+                return false;
+
+            int runwayIndex = spawnSlot % airfield.Runways.Count;
+            int localSlot = spawnSlot / airfield.Runways.Count;
+            int localCount = Mathf.Max(localSlot + 1, Mathf.CeilToInt(spawnCount / (float)airfield.Runways.Count));
+            var runway = airfield.Runways[runwayIndex];
+            if (runway == null)
+                return false;
+
+            try
+            {
+                var points = runway.GetMultipleLineUpPoints(localCount);
+                if (points == null || localSlot >= points.Length)
+                    return false;
+
+                position = points[localSlot];
+                rotation = runway.transform.rotation;
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Log.Warning(Tag, $"[AirfieldHelper] Runway line-up spawn failed: {ex.Message}");
+            }
+
+            return false;
+        }
+
         private static bool TryGetRampSpawnPoint(
             object airfield,
             int spawnSlot,
@@ -707,6 +1086,39 @@ namespace TCAMultiplayer.Game
                 position = spawnTransform.position;
                 rotation = spawnTransform.rotation;
                 return true;
+            }
+
+            return false;
+        }
+
+        private static bool TryGetRampSpawnPoint(
+            Falcon.Game2.Airfield2 airfield,
+            int spawnSlot,
+            out Vector3 position,
+            out Quaternion rotation)
+        {
+            position = Vector3.zero;
+            rotation = Quaternion.identity;
+
+            if (airfield == null)
+                return false;
+
+            try
+            {
+                var rampSpawns = _rampSpawnsField?.GetValue(airfield) as IList;
+                if (rampSpawns == null || spawnSlot < 0 || spawnSlot >= rampSpawns.Count)
+                    return false;
+
+                if (rampSpawns[spawnSlot] is Transform spawnTransform && spawnTransform != null)
+                {
+                    position = spawnTransform.position;
+                    rotation = spawnTransform.rotation;
+                    return true;
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Warning(Tag, $"[AirfieldHelper] Direct ramp spawn failed: {ex.Message}");
             }
 
             return false;
@@ -738,14 +1150,68 @@ namespace TCAMultiplayer.Game
             }
 
             var tupleType = result.GetType();
-            var item1Field = tupleType.GetField("Item1");
-            var item2Field = tupleType.GetField("Item2");
-            if (item1Field == null || item2Field == null)
-                return false;
+            if (TryReadTupleValue(tupleType, result, "Item1", "position", out position)
+                && TryReadTupleValue(tupleType, result, "Item2", "rotation", out rotation))
+            {
+                return true;
+            }
 
-            position = (Vector3)item1Field.GetValue(result);
-            rotation = (Quaternion)item2Field.GetValue(result);
-            return true;
+            if (TryReadFirstValueOfType(tupleType, result, out position)
+                && TryReadFirstValueOfType(tupleType, result, out rotation))
+            {
+                return true;
+            }
+
+            Log.Warning(Tag, $"[AirfieldHelper] Native spawn method '{method.Name}' returned unsupported tuple type '{tupleType.FullName}'");
+            return false;
+        }
+
+        private static bool TryReadTupleValue<T>(Type tupleType, object result, string itemName, string namedItemName, out T value)
+        {
+            value = default;
+            var flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+
+            var field = tupleType.GetField(itemName, flags) ?? tupleType.GetField(namedItemName, flags);
+            if (field != null && field.GetValue(result) is T fieldValue)
+            {
+                value = fieldValue;
+                return true;
+            }
+
+            var property = tupleType.GetProperty(itemName, flags) ?? tupleType.GetProperty(namedItemName, flags);
+            if (property != null && property.GetValue(result) is T propertyValue)
+            {
+                value = propertyValue;
+                return true;
+            }
+
+            return false;
+        }
+
+        private static bool TryReadFirstValueOfType<T>(Type tupleType, object result, out T value)
+        {
+            value = default;
+            var flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+
+            foreach (var field in tupleType.GetFields(flags))
+            {
+                if (field.GetValue(result) is T fieldValue)
+                {
+                    value = fieldValue;
+                    return true;
+                }
+            }
+
+            foreach (var property in tupleType.GetProperties(flags))
+            {
+                if (property.GetValue(result) is T propertyValue)
+                {
+                    value = propertyValue;
+                    return true;
+                }
+            }
+
+            return false;
         }
 
         private static int GetListCount(object value)

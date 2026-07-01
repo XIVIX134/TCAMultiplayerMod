@@ -27,7 +27,8 @@ namespace TCAMultiplayer.Protocol
             PacketType.AircraftChanged,
             PacketType.ExplosionSync,
             PacketType.AircraftDestructionVfx,
-            PacketType.MissilePositionSync
+            PacketType.MissilePositionSync,
+            PacketType.CampaignEndSortie
         };
 
         private const string Tag = "HOST-RELAY";
@@ -109,6 +110,8 @@ namespace TCAMultiplayer.Protocol
                     return PacketSerializer.DeserializeAircraftDestructionVfx(payload).VictimId == fromPeerId;
                 case PacketType.MissilePositionSync:
                     return PacketSerializer.DeserializeMissilePositionSync(payload).ShooterId == fromPeerId;
+                case PacketType.CampaignEndSortie:
+                    return payload.Length >= sizeof(ulong) && BitConverter.ToUInt64(payload, 0) == fromPeerId;
                 case PacketType.CraterSpawn:
                 case PacketType.BuildingDestroy:
                     return true;

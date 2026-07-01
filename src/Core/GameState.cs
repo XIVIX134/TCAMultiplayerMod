@@ -58,13 +58,15 @@ namespace TCAMultiplayer.Core
     }
 
     /// <summary>
-    /// Multiplayer-owned game mode. Native FlightGame remains Freeflight; this
-    /// controls lobby rules, scoring, and friendly-fire behavior.
+    /// Multiplayer-owned game mode. Dogfight modes use native Freeflight with
+    /// mod-owned rules; CampaignPvE uses native Arena data/runtime with
+    /// multiplayer-owned flow and host authority.
     /// </summary>
     public enum MultiplayerGameMode
     {
         FreeForAllDogfight = 0,
-        TeamDogfight = 1
+        TeamDogfight = 1,
+        CampaignPvE = 2
     }
 
     /// <summary>

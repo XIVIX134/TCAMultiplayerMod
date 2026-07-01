@@ -17,11 +17,16 @@ namespace TCAMultiplayer.Game
         private readonly GameSession _session;
         private readonly ConnectionManager _connection;
         private readonly PacketRouter _router;
+        private readonly CampaignMissionCatalog _campaignCatalog;
         private float _lastBroadcastTime;
         private int _lastStateHash;
         private uint _stateRevision;
         private uint _lastAppliedStateRevision;
+        private bool _campaignRetryRequested;
         private bool _disposed;
+        // Peers that were in the lobby when StartGame fired — the set whose
+        // loading completion gates the spawn trigger (mid-load joiners excluded).
+        private readonly HashSet<ulong> _loadingParticipants = new HashSet<ulong>();
         internal static Func<float> TimeProvider = () => Time.time;
 
         public event Action OnLobbyStateChanged;
@@ -40,6 +45,7 @@ namespace TCAMultiplayer.Game
             _session = session ?? throw new ArgumentNullException(nameof(session));
             _connection = connection ?? throw new ArgumentNullException(nameof(connection));
             _router = router ?? throw new ArgumentNullException(nameof(router));
+            _campaignCatalog = new CampaignMissionCatalog();
             _router.Register(PacketType.LobbyState, HandleLobbyStateRaw);
             _router.Register(PacketType.LobbyPlayerJoined, HandlePlayerJoinedRaw);
             _router.Register(PacketType.LobbyPlayerLeft, HandlePlayerLeftRaw);
@@ -53,6 +59,7 @@ namespace TCAMultiplayer.Game
             _router.Register(PacketType.LobbyWelcome, HandleWelcomeRaw);
             _router.Register(PacketType.LobbyReturnToLobby, HandleReturnToLobbyRaw);
             _router.Register(PacketType.LobbyTeamSelect, HandleTeamSelectRaw);
+            _router.Register(PacketType.CampaignMissionSelect, HandleCampaignMissionSelectRaw);
             _router.Register(PacketType.AircraftSelect, HandleAircraftSelectRaw);
             _router.Register(PacketType.LoadoutSelect, HandleLoadoutSelectRaw);
             _session.OnPlayerLeft += HandleSessionPlayerLeft;
@@ -130,6 +137,12 @@ namespace TCAMultiplayer.Game
             OnLobbyStateChanged?.Invoke();
         }
 
+        public void SetCampaignCustomLoadouts(bool enabled)
+        {
+            // Campaign custom aircraft/loadouts are always on (see
+            // GameSession.CampaignAllowCustomLoadouts) — nothing to change.
+        }
+
         public void SetMaxPlayersTotal(int maxPlayersTotal)
         {
             if (!CanHostChangeLobby(nameof(SetMaxPlayersTotal))) return;
@@ -146,19 +159,70 @@ namespace TCAMultiplayer.Game
             if (!CanHostChangeLobby(nameof(SetGameMode))) return;
             if (_session.GameMode == mode) return;
             _session.GameMode = mode;
+            if (mode == Core.MultiplayerGameMode.CampaignPvE)
+            {
+                _session.AircraftCollisionsEnabled = true;
+                try
+                {
+                    EnsureCampaignMissionSelected();
+                }
+                catch (Exception ex)
+                {
+                    Log.Warning(Tag, $"Campaign mission defaults skipped: {ex.Message}");
+                }
+                // Switching into campaign: everyone's baseline is the mission's
+                // default aircraft/loadout, not their dogfight leftovers.
+                ApplyCampaignSelectionToPlayers(seedMissionDefaults: true);
+                if (_session.SpawnType == Core.LobbySpawnType.InAir)
+                    _session.SpawnType = Core.LobbySpawnType.Runway;
+            }
             ClearNonHostReadyForSettingsChange();
             if (mode == Core.MultiplayerGameMode.FreeForAllDogfight)
             {
                 foreach (var p in _session.Players.Values)
                     p.Team = Core.MultiplayerTeam.None;
             }
-            else
+            else if (mode == Core.MultiplayerGameMode.TeamDogfight)
             {
                 ClampTeamStateForCurrentPlayers();
+            }
+            else if (mode == Core.MultiplayerGameMode.CampaignPvE)
+            {
+                ClampTeamStateForCurrentPlayers();
+            }
+            else
+            {
+                foreach (var p in _session.Players.Values)
+                    p.Team = Core.MultiplayerTeam.None;
             }
             BroadcastLobbyState();
             OnLobbyStateChanged?.Invoke();
             Log.Info(Tag, $"Game mode: {_session.GameMode}");
+        }
+
+        public IReadOnlyList<CampaignMissionDescriptor> GetCampaignMissions()
+        {
+            return _campaignCatalog.GetAllUnlockedMissions();
+        }
+
+        public void SetCampaignMission(CampaignMissionSelection selection)
+        {
+            if (!CanHostChangeLobby(nameof(SetCampaignMission))) return;
+            var descriptor = _campaignCatalog.Resolve(selection);
+            if (descriptor == null)
+            {
+                Log.Warning(Tag, $"Ignored invalid campaign mission selection: {selection.CampaignName}/{selection.CampaignMissionName}/{selection.ArenaMissionName}");
+                return;
+            }
+
+            ApplyCampaignDescriptor(descriptor);
+            if (_session.GameMode == Core.MultiplayerGameMode.CampaignPvE)
+                ApplyCampaignSelectionToPlayers(seedMissionDefaults: true); // new mission -> its default loadout is the baseline
+            ClearNonHostReadyForSettingsChange();
+            SendCampaignMissionSelect(descriptor);
+            BroadcastLobbyState();
+            OnLobbyStateChanged?.Invoke();
+            Log.Info(Tag, $"Campaign PvE mission: {descriptor.CampaignDisplayName} / {descriptor.MissionDisplayName} ({descriptor.ArenaMissionName})");
         }
 
         public void SetTeamCount(int teamCount)
@@ -190,9 +254,11 @@ namespace TCAMultiplayer.Game
 
             var player = _session.GetPlayer(peerId);
             if (player == null) return;
-            team = _session.GameMode == Core.MultiplayerGameMode.TeamDogfight
-                ? GameSession.ClampTeam(team, _session.TeamCount)
-                : Core.MultiplayerTeam.None;
+            team = _session.GameMode == Core.MultiplayerGameMode.CampaignPvE
+                ? Core.MultiplayerTeam.Team1
+                : _session.GameMode == Core.MultiplayerGameMode.TeamDogfight
+                    ? GameSession.ClampTeam(team, _session.TeamCount)
+                    : Core.MultiplayerTeam.None;
             bool changed = player.Team != team;
             if (changed)
                 ClearReadyForSelectionChange(player, notifyIfLocal: true);
@@ -207,17 +273,32 @@ namespace TCAMultiplayer.Game
         public void StartGame()
         {
             if (!CanHostChangeLobby(nameof(StartGame))) return;
+            bool bypassReadyChecks = _session.GameMode == Core.MultiplayerGameMode.CampaignPvE
+                && _campaignRetryRequested;
+            _campaignRetryRequested = false;
             foreach (var p in _session.Players.Values)
                 if (!p.IsHost && !p.IsModsVerified)
                 { Log.Warning(Tag, $"Cannot start: {p.PlayerName} is still verifying mods"); return; }
-            foreach (var p in _session.Players.Values)
-                if (!p.IsReady && !p.IsHost)
-                { Log.Warning(Tag, $"Cannot start: {p.PlayerName} not ready"); return; }
+            if (!bypassReadyChecks)
+            {
+                foreach (var p in _session.Players.Values)
+                    if (!p.IsReady && !p.IsHost)
+                    { Log.Warning(Tag, $"Cannot start: {p.PlayerName} not ready"); return; }
+            }
             if (_session.GameMode == Core.MultiplayerGameMode.TeamDogfight)
             {
                 foreach (var p in _session.Players.Values)
                     if (p.Team == Core.MultiplayerTeam.None)
                     { Log.Warning(Tag, $"Cannot start: {p.PlayerName} has no team"); return; }
+            }
+            if (_session.GameMode == Core.MultiplayerGameMode.CampaignPvE)
+            {
+                var descriptor = EnsureCampaignMissionSelected();
+                if (descriptor == null)
+                { Log.Warning(Tag, "Cannot start Campaign PvE: no valid campaign mission selected"); return; }
+
+                ApplyCampaignDescriptor(descriptor);
+                ApplyCampaignSelectionToPlayers();
             }
             if (!_session.StateMachine.TryTransition(GameState.Loading))
             { Log.Warning(Tag, "Cannot transition to Loading"); return; }
@@ -225,11 +306,38 @@ namespace TCAMultiplayer.Game
             {
                 MapName = _session.MapName ?? "ActionIsland",
                 SpawnType = ToWire(_session.SpawnType),
-                TimeOfDay = ToWire(_session.TimeOfDay)
+                TimeOfDay = ToWire(_session.TimeOfDay),
+                GameMode = ToWire(_session.GameMode),
+                CampaignName = _session.CampaignMission.CampaignName,
+                CampaignMissionName = _session.CampaignMission.CampaignMissionName,
+                ArenaMissionName = _session.CampaignMission.ArenaMissionName
             }));
-            foreach (var p in _session.Players.Values) p.IsLoaded = false;
+            if (_session.GameMode == Core.MultiplayerGameMode.CampaignPvE)
+                SendCampaignMissionStart();
+            _loadingParticipants.Clear();
+            foreach (var p in _session.Players.Values)
+            {
+                p.IsLoaded = false;
+                _loadingParticipants.Add(p.PeerId);
+            }
             OnGameStarting?.Invoke(_session.MapName);
             Log.Info(Tag, $"Game starting: {_session.MapName}");
+        }
+
+        public void RetryCampaignMission()
+        {
+            if (!_session.IsHost)
+                return;
+            if (_session.GameMode != Core.MultiplayerGameMode.CampaignPvE)
+            {
+                Log.Warning(Tag, "Ignored RetryCampaignMission outside Campaign PvE");
+                return;
+            }
+
+            _campaignRetryRequested = true;
+            ReturnToLobby();
+            if (IsCurrentState(GameState.HostingLobby))
+                StartGame();
         }
 
         public void ReturnToLobby()
@@ -262,6 +370,13 @@ namespace TCAMultiplayer.Game
             if (!CanChangeAircraftSelection(nameof(SetAircraft))) return;
             var local = _session.GetLocalPlayer(); if (local == null) return;
             name = LoadoutHelper.ResolveAvailableAircraft(name);
+            if (_session.GameMode == Core.MultiplayerGameMode.CampaignPvE
+                && !_session.CampaignAllowCustomLoadouts)
+            {
+                var descriptor = _campaignCatalog.Resolve(_session.CampaignMission);
+                if (descriptor != null)
+                    name = ResolveCampaignAircraft(descriptor, name);
+            }
             bool changed = !string.Equals(local.SelectedAircraft, name, StringComparison.Ordinal);
             local.SelectedAircraft = name;
             PersistAircraft(name);
@@ -288,6 +403,12 @@ namespace TCAMultiplayer.Game
         {
             if (!CanChangeLobbySelection(nameof(SetAirfield))) return;
             var local = _session.GetLocalPlayer(); if (local == null) return;
+            if (_session.GameMode == Core.MultiplayerGameMode.CampaignPvE)
+            {
+                var descriptor = _campaignCatalog.Resolve(_session.CampaignMission);
+                if (descriptor != null)
+                    name = descriptor.HomeBase;
+            }
             bool changed = !string.Equals(local.SelectedAirfield, name, StringComparison.Ordinal);
             if (changed)
                 ClearReadyForSelectionChange(local, notifyIfLocal: true);
@@ -302,6 +423,13 @@ namespace TCAMultiplayer.Game
         {
             if (!CanChangeAircraftSelection(nameof(SetLoadout))) return;
             var local = _session.GetLocalPlayer(); if (local == null) return;
+            if (_session.GameMode == Core.MultiplayerGameMode.CampaignPvE
+                && !_session.CampaignAllowCustomLoadouts)
+            {
+                var descriptor = _campaignCatalog.Resolve(_session.CampaignMission);
+                if (descriptor != null && !string.IsNullOrWhiteSpace(descriptor.RecommendedLoadout))
+                    name = descriptor.RecommendedLoadout;
+            }
             name = LoadoutHelper.ResolveLoadoutForAircraft(local.SelectedAircraft, name);
             bool changed = !string.Equals(local.SelectedLoadout, name, StringComparison.Ordinal);
             if (changed && IsInLobbyState())
@@ -406,9 +534,17 @@ namespace TCAMultiplayer.Game
             _session.MapName = pkt.MapName;
             _session.SpawnType = FromWire(pkt.SpawnType);
             _session.AircraftCollisionsEnabled = pkt.AircraftCollisionsEnabled;
+            _session.CampaignAllowCustomLoadouts = pkt.CampaignAllowCustomLoadouts;
             _session.TimeOfDay = FromWire(pkt.TimeOfDay);
             _session.GameMode = FromWire(pkt.GameMode);
             _session.MaxPlayersTotal = GameSession.ClampMaxPlayersTotal(pkt.MaxPlayersTotal);
+            _session.CampaignMission = new CampaignMissionSelection(
+                pkt.CampaignName,
+                pkt.CampaignMissionName,
+                pkt.ArenaMissionName);
+            _session.CampaignDisplayName = pkt.CampaignDisplayName ?? "";
+            _session.CampaignMissionDisplayName = pkt.CampaignMissionDisplayName ?? "";
+            _session.CampaignArenaDisplayName = pkt.ArenaMissionDisplayName ?? "";
             int incomingPlayerCount = pkt.Players?.Length ?? _session.PlayerCount;
             _session.TeamCount = GameSession.ClampTeamCountForPlayers(pkt.TeamCount, incomingPlayerCount);
             var receivedIds = new HashSet<ulong>();
@@ -425,6 +561,8 @@ namespace TCAMultiplayer.Game
 
                     var pi = _session.AddPlayer(wp.PeerId, playerName);
                     bool preserveLocalSelections = wp.PeerId == _session.LocalPeerId
+                        && (_session.GameMode != Core.MultiplayerGameMode.CampaignPvE
+                            || _session.CampaignAllowCustomLoadouts)
                         && HasLocalSelectionChanged(
                             pi, wp.SelectedAircraft, wp.SelectedAirfield, wp.SelectedLoadout);
 
@@ -452,6 +590,8 @@ namespace TCAMultiplayer.Game
                 if (!receivedIds.Contains(id)) _session.RemovePlayer(id);
             _session.TeamCount = GameSession.ClampTeamCountForPlayers(_session.TeamCount, _session.PlayerCount);
             ClampTeamStateForCurrentPlayers();
+            if (_session.GameMode == Core.MultiplayerGameMode.CampaignPvE)
+                ApplyCampaignSelectionToPlayers();
             OnLobbyStateChanged?.Invoke();
         }
         private void HandlePlayerJoinedRaw(ulong from, byte[] data)
@@ -465,7 +605,9 @@ namespace TCAMultiplayer.Game
             var (_, p) = PacketSerializer.Deserialize(data); if (p == null) return;
             var pkt = PacketSerializer.DeserializeLobbyPlayerJoined(p);
             if (!CanPeerMutatePlayer(from, pkt.PeerId, "LobbyPlayerJoined")) return;
-            _session.AddPlayer(pkt.PeerId, pkt.PlayerName);
+            var joined = _session.AddPlayer(pkt.PeerId, pkt.PlayerName);
+            if (_session.GameMode == Core.MultiplayerGameMode.CampaignPvE)
+                ApplyCampaignSelectionToPlayer(joined);
             ClampTeamStateForCurrentPlayers();
             OnLobbyStateChanged?.Invoke();
             if (_session.IsHost) BroadcastLobbyState();
@@ -509,12 +651,39 @@ namespace TCAMultiplayer.Game
             var pi = _session.GetPlayer(pkt.PeerId);
             if (pi != null)
             {
-                pi.Team = _session.GameMode == Core.MultiplayerGameMode.TeamDogfight
-                    ? GameSession.ClampTeam(FromWire(pkt.Team), _session.TeamCount)
-                    : Core.MultiplayerTeam.None;
+                pi.Team = _session.GameMode == Core.MultiplayerGameMode.CampaignPvE
+                    ? Core.MultiplayerTeam.Team1
+                    : _session.GameMode == Core.MultiplayerGameMode.TeamDogfight
+                        ? GameSession.ClampTeam(FromWire(pkt.Team), _session.TeamCount)
+                        : Core.MultiplayerTeam.None;
             }
             OnLobbyStateChanged?.Invoke();
             if (_session.IsHost) BroadcastLobbyState();
+        }
+        private void HandleCampaignMissionSelectRaw(ulong from, byte[] data)
+        {
+            if (_disposed) return;
+            if (_session.IsHost && from != _session.LocalPeerId)
+            {
+                Log.Warning(Tag, $"Rejected CampaignMissionSelect from peer {from}; host controls campaign mission selection");
+                return;
+            }
+            if (!_session.IsHost && !IsFromHost(from, "CampaignMissionSelect")) return;
+            if (!CanApplyLobbyMutation(from, "CampaignMissionSelect")) return;
+
+            var (_, p) = PacketSerializer.Deserialize(data); if (p == null) return;
+            var pkt = PacketSerializer.DeserializeCampaignMissionSelect(p);
+            _session.CampaignMission = new CampaignMissionSelection(
+                pkt.CampaignName,
+                pkt.CampaignMissionName,
+                pkt.ArenaMissionName);
+            _session.MapName = string.IsNullOrEmpty(pkt.MapName) ? _session.MapName : pkt.MapName;
+            _session.CampaignMissionDisplayName = pkt.DisplayName ?? "";
+            _session.CampaignDisplayName = pkt.CampaignDisplayName ?? "";
+            _session.CampaignArenaDisplayName = pkt.ArenaDisplayName ?? "";
+            if (_session.GameMode == Core.MultiplayerGameMode.CampaignPvE)
+                ApplyCampaignSelectionToPlayers(seedMissionDefaults: true); // host picked a new mission -> reset to its defaults
+            OnLobbyStateChanged?.Invoke();
         }
         private void HandleAirfieldSelectRaw(ulong from, byte[] data)
         {
@@ -525,7 +694,18 @@ namespace TCAMultiplayer.Game
             var pkt = PacketSerializer.DeserializeLobbyAirfieldSelect(p);
             if (!CanPeerMutatePlayer(from, pkt.PeerId, "LobbyAirfieldSelect")) return;
             var pi = _session.GetPlayer(pkt.PeerId);
-            if (pi != null) pi.SelectedAirfield = pkt.AirfieldName;
+            if (pi != null)
+            {
+                if (_session.GameMode == Core.MultiplayerGameMode.CampaignPvE)
+                {
+                    var descriptor = _campaignCatalog.Resolve(_session.CampaignMission);
+                    pi.SelectedAirfield = descriptor?.HomeBase ?? pkt.AirfieldName;
+                }
+                else
+                {
+                    pi.SelectedAirfield = pkt.AirfieldName;
+                }
+            }
             OnLobbyStateChanged?.Invoke();
             if (_session.IsHost) BroadcastLobbyState();
         }
@@ -538,7 +718,21 @@ namespace TCAMultiplayer.Game
             var pkt = PacketSerializer.DeserializeLobbyAircraftSelect(p);
             if (!CanPeerMutatePlayer(from, pkt.PeerId, "AircraftSelect")) return;
             var pi = _session.GetPlayer(pkt.PeerId);
-            if (pi != null) pi.SelectedAircraft = pkt.AircraftName;
+            if (pi != null)
+            {
+                if (_session.GameMode == Core.MultiplayerGameMode.CampaignPvE
+                    && !_session.CampaignAllowCustomLoadouts)
+                {
+                    var descriptor = _campaignCatalog.Resolve(_session.CampaignMission);
+                    pi.SelectedAircraft = descriptor != null
+                        ? ResolveCampaignAircraft(descriptor, pkt.AircraftName)
+                        : pkt.AircraftName;
+                }
+                else
+                {
+                    pi.SelectedAircraft = pkt.AircraftName;
+                }
+            }
             OnLobbyStateChanged?.Invoke();
             // Mid-game, peers learn the new selection from the Respawned packet
             if (_session.IsHost && IsCurrentState(GameState.HostingLobby)) BroadcastLobbyState();
@@ -552,7 +746,21 @@ namespace TCAMultiplayer.Game
             var pkt = PacketSerializer.DeserializeLobbyLoadoutSelect(p);
             if (!CanPeerMutatePlayer(from, pkt.PeerId, "LoadoutSelect")) return;
             var pi = _session.GetPlayer(pkt.PeerId);
-            if (pi != null) pi.SelectedLoadout = pkt.LoadoutName;
+            if (pi != null)
+            {
+                if (_session.GameMode == Core.MultiplayerGameMode.CampaignPvE
+                    && !_session.CampaignAllowCustomLoadouts)
+                {
+                    var descriptor = _campaignCatalog.Resolve(_session.CampaignMission);
+                    pi.SelectedLoadout = descriptor != null && !string.IsNullOrWhiteSpace(descriptor.RecommendedLoadout)
+                        ? LoadoutHelper.ResolveLoadoutForAircraft(pi.SelectedAircraft, descriptor.RecommendedLoadout)
+                        : pkt.LoadoutName;
+                }
+                else
+                {
+                    pi.SelectedLoadout = pkt.LoadoutName;
+                }
+            }
             OnLobbyStateChanged?.Invoke();
             if (_session.IsHost && IsCurrentState(GameState.HostingLobby)) BroadcastLobbyState();
         }
@@ -588,6 +796,13 @@ namespace TCAMultiplayer.Game
             _session.MapName = pkt.MapName;
             _session.SpawnType = FromWire(pkt.SpawnType);
             _session.TimeOfDay = FromWire(pkt.TimeOfDay);
+            _session.GameMode = FromWire(pkt.GameMode);
+            _session.CampaignMission = new CampaignMissionSelection(
+                pkt.CampaignName,
+                pkt.CampaignMissionName,
+                pkt.ArenaMissionName);
+            if (_session.GameMode == Core.MultiplayerGameMode.CampaignPvE)
+                ApplyCampaignSelectionToPlayers();
             EnsureLocalAirfieldForCurrentMap();
             foreach (var pl in _session.Players.Values) pl.IsLoaded = false;
             if (!_session.StateMachine.TryTransition(GameState.Loading))
@@ -974,10 +1189,207 @@ namespace TCAMultiplayer.Game
                 new LobbySpawnSettingsPacket { SpawnType = ToWire(_session.SpawnType), MapName = _session.MapName }));
         }
 
+        private CampaignMissionDescriptor EnsureCampaignMissionSelected()
+        {
+            var previous = _session.CampaignMission;
+            var descriptor = _campaignCatalog.ResolveOrFirst(_session.CampaignMission);
+            if (descriptor == null)
+                return null;
+
+            ApplyCampaignDescriptor(descriptor);
+            // Auto-picking a mission (nothing valid was selected yet) is a
+            // mission change: baseline everyone on its default aircraft/loadout.
+            if (!descriptor.Selection.Equals(previous))
+                ApplyCampaignSelectionToPlayers(seedMissionDefaults: true);
+            return descriptor;
+        }
+
+        private void ApplyCampaignDescriptor(CampaignMissionDescriptor descriptor)
+        {
+            if (descriptor == null)
+                return;
+
+            _session.CampaignMission = descriptor.Selection;
+            _session.CampaignDisplayName = descriptor.CampaignDisplayName ?? "";
+            _session.CampaignMissionDisplayName = descriptor.MissionDisplayName ?? "";
+            _session.CampaignArenaDisplayName = descriptor.ArenaDisplayName ?? "";
+            if (!string.IsNullOrWhiteSpace(descriptor.MapName))
+                _session.MapName = descriptor.MapName;
+        }
+
+        /// <summary>
+        /// Apply the selected campaign mission to every player's selection.
+        /// <paramref name="seedMissionDefaults"/> = true resets aircraft/loadout
+        /// to the mission's defaults (used when the mission is first selected or
+        /// the mode switches to campaign — the mission loadout is the baseline);
+        /// false only fixes up invalid selections, preserving explicit lobby
+        /// picks (used at start-game and on routine lobby-state merges).
+        /// </summary>
+        private void ApplyCampaignSelectionToPlayers(bool seedMissionDefaults = false)
+        {
+            try
+            {
+                var descriptor = _campaignCatalog.Resolve(_session.CampaignMission);
+                if (descriptor == null)
+                    return;
+
+                foreach (var player in _session.Players.Values)
+                    ApplyCampaignSelectionToPlayer(player, descriptor, seedMissionDefaults);
+            }
+            catch (Exception ex)
+            {
+                Log.Warning(Tag, $"Campaign player defaults skipped: {ex.Message}");
+            }
+        }
+
+        private void ApplyCampaignSelectionToPlayer(PlayerInfo player)
+        {
+            try
+            {
+                var descriptor = _campaignCatalog.Resolve(_session.CampaignMission);
+                // A newly joined player never chose anything for THIS mission —
+                // seed them with the mission's default aircraft/loadout.
+                ApplyCampaignSelectionToPlayer(player, descriptor, forceMissionAircraftAndLoadout: true);
+            }
+            catch (Exception ex)
+            {
+                Log.Warning(Tag, $"Campaign defaults skipped for peer {player?.PeerId ?? 0}: {ex.Message}");
+            }
+        }
+
+        private static void ApplyCampaignSelectionToPlayer(
+            PlayerInfo player,
+            CampaignMissionDescriptor descriptor,
+            bool forceMissionAircraftAndLoadout)
+        {
+            if (player == null || descriptor == null)
+                return;
+
+            player.SelectedAirfield = descriptor.HomeBase ?? "";
+            if (forceMissionAircraftAndLoadout)
+            {
+                string aircraft = ResolveCampaignAircraft(descriptor, player.SelectedAircraft);
+                if (!string.IsNullOrWhiteSpace(aircraft))
+                    player.SelectedAircraft = aircraft;
+
+                string requestedLoadout = string.IsNullOrWhiteSpace(descriptor.RecommendedLoadout)
+                    ? SafeDefaultLoadoutForAircraft(player.SelectedAircraft)
+                    : descriptor.RecommendedLoadout;
+                string loadout = SafeResolveLoadoutForAircraft(player.SelectedAircraft, requestedLoadout);
+                if (!string.IsNullOrWhiteSpace(loadout))
+                    player.SelectedLoadout = loadout;
+            }
+            else
+            {
+                string aircraft = LoadoutHelper.ResolveAvailableAircraft(player.SelectedAircraft);
+                if (!string.IsNullOrWhiteSpace(aircraft))
+                    player.SelectedAircraft = aircraft;
+
+                string requestedLoadout = string.IsNullOrWhiteSpace(player.SelectedLoadout)
+                    ? SafeDefaultLoadoutForAircraft(player.SelectedAircraft)
+                    : player.SelectedLoadout;
+                string loadout = SafeResolveLoadoutForAircraft(player.SelectedAircraft, requestedLoadout);
+                if (!string.IsNullOrWhiteSpace(loadout))
+                    player.SelectedLoadout = loadout;
+            }
+
+            player.Team = Core.MultiplayerTeam.Team1;
+        }
+
+        private static string ResolveCampaignAircraft(CampaignMissionDescriptor descriptor, string current)
+        {
+            if (!string.IsNullOrWhiteSpace(current) && descriptor.PlayableAircraft != null)
+            {
+                foreach (var allowed in descriptor.PlayableAircraft)
+                {
+                    if (string.Equals(allowed, current, StringComparison.OrdinalIgnoreCase))
+                        return LoadoutHelper.ResolveAvailableAircraft(allowed);
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(descriptor.RecommendedAircraft))
+                return LoadoutHelper.ResolveAvailableAircraft(descriptor.RecommendedAircraft);
+
+            if (descriptor.PlayableAircraft != null && descriptor.PlayableAircraft.Length > 0)
+                return LoadoutHelper.ResolveAvailableAircraft(descriptor.PlayableAircraft[0]);
+
+            return LoadoutHelper.ResolveAvailableAircraft(current);
+        }
+
+        private static string SafeDefaultLoadoutForAircraft(string aircraft)
+        {
+            try
+            {
+                return LoadoutHelper.GetDefaultLoadoutForAircraft(aircraft);
+            }
+            catch
+            {
+                return "";
+            }
+        }
+
+        private static string SafeResolveLoadoutForAircraft(string aircraft, string requestedLoadout)
+        {
+            try
+            {
+                return LoadoutHelper.ResolveLoadoutForAircraft(aircraft, requestedLoadout);
+            }
+            catch
+            {
+                return requestedLoadout ?? "";
+            }
+        }
+
+        private void SendCampaignMissionSelect(CampaignMissionDescriptor descriptor)
+        {
+            if (descriptor == null)
+                return;
+
+            Send(PacketType.CampaignMissionSelect, PacketSerializer.SerializeCampaignMissionSelect(
+                new CampaignMissionSelectPacket
+                {
+                    CampaignName = descriptor.CampaignName,
+                    CampaignMissionName = descriptor.CampaignMissionName,
+                    ArenaMissionName = descriptor.ArenaMissionName,
+                    MapName = descriptor.MapName,
+                    DisplayName = descriptor.MissionDisplayName,
+                    CampaignDisplayName = descriptor.CampaignDisplayName,
+                    ArenaDisplayName = descriptor.ArenaDisplayName
+                }));
+        }
+
+        private void SendCampaignMissionStart()
+        {
+            var descriptor = _campaignCatalog.Resolve(_session.CampaignMission);
+            if (descriptor == null)
+                return;
+
+            Send(PacketType.CampaignMissionStart, PacketSerializer.SerializeCampaignMissionStart(
+                new CampaignMissionStartPacket
+                {
+                    CampaignName = descriptor.CampaignName,
+                    CampaignMissionName = descriptor.CampaignMissionName,
+                    ArenaMissionName = descriptor.ArenaMissionName,
+                    MapName = descriptor.MapName,
+                    PlayerFaction = descriptor.PlayerFaction,
+                    HomeBase = descriptor.HomeBase,
+                    RecommendedAircraft = descriptor.RecommendedAircraft,
+                    RecommendedLoadout = descriptor.RecommendedLoadout,
+                    RecommendedAmmoBelt = descriptor.RecommendedAmmoBelt,
+                    StartTimeHours = descriptor.StartTimeHours,
+                    TimePasses = descriptor.TimePasses
+                }));
+        }
+
         private void EnsureLocalAirfieldForCurrentMap()
         {
             var local = _session.GetLocalPlayer();
             if (local == null) return;
+            if (_session.GameMode == Core.MultiplayerGameMode.CampaignPvE
+                && !string.IsNullOrWhiteSpace(local.SelectedAirfield))
+            {
+                return;
+            }
             string mapName = _session.MapName ?? MapHelper.GetDefaultMapName();
             if (!string.IsNullOrEmpty(local.SelectedAirfield)
                 && MapHelper.IsAirfieldOnMap(mapName, local.SelectedAirfield))
@@ -1073,10 +1485,17 @@ namespace TCAMultiplayer.Game
                 GameStarted = state == GameState.InGame || state == GameState.Spawning,
                 GameLoading = state == GameState.Loading,
                 AircraftCollisionsEnabled = _session.AircraftCollisionsEnabled,
+                CampaignAllowCustomLoadouts = _session.CampaignAllowCustomLoadouts,
                 TimeOfDay = ToWire(_session.TimeOfDay),
                 GameMode = ToWire(_session.GameMode),
                 MaxPlayersTotal = _session.MaxPlayersTotal,
                 TeamCount = _session.TeamCount,
+                CampaignName = _session.CampaignMission.CampaignName,
+                CampaignMissionName = _session.CampaignMission.CampaignMissionName,
+                ArenaMissionName = _session.CampaignMission.ArenaMissionName,
+                CampaignDisplayName = _session.CampaignDisplayName ?? "",
+                CampaignMissionDisplayName = _session.CampaignMissionDisplayName ?? "",
+                ArenaMissionDisplayName = _session.CampaignArenaDisplayName ?? "",
                 Revision = ++_stateRevision,
                 Players = wire
             };
@@ -1095,6 +1514,12 @@ namespace TCAMultiplayer.Game
         private void ClampTeamStateForCurrentPlayers()
         {
             _session.TeamCount = GameSession.ClampTeamCountForPlayers(_session.TeamCount, _session.PlayerCount);
+            if (_session.GameMode == Core.MultiplayerGameMode.CampaignPvE)
+            {
+                foreach (var p in _session.Players.Values)
+                    p.Team = Core.MultiplayerTeam.Team1;
+                return;
+            }
             if (_session.GameMode != Core.MultiplayerGameMode.TeamDogfight)
             {
                 foreach (var p in _session.Players.Values)
@@ -1116,7 +1541,13 @@ namespace TCAMultiplayer.Game
         private void CheckAllLoaded()
         {
             foreach (var p in _session.Players.Values)
+            {
+                // Only the players that were in the lobby when StartGame fired are
+                // part of this match. A peer that connects mid-load (IsLoaded=false,
+                // never got StartGame) must not block everyone else from spawning.
+                if (_loadingParticipants.Count > 0 && !_loadingParticipants.Contains(p.PeerId)) continue;
                 if (!p.IsLoaded) return;
+            }
             Send(PacketType.LobbySpawnPlayers, PacketSerializer.SerializeLobbySpawnPlayers(
                 new LobbySpawnPlayersPacket { Timestamp = GetTime() }));
             _session.StateMachine.TryTransition(GameState.Spawning);
@@ -1152,6 +1583,10 @@ namespace TCAMultiplayer.Game
             hash = hash * 31 + _session.MaxPlayersTotal;
             hash = hash * 31 + _session.TeamCount;
             hash = hash * 31 + (_session.AircraftCollisionsEnabled ? 1 : 0);
+            hash = hash * 31 + (_session.CampaignAllowCustomLoadouts ? 1 : 0);
+            hash = hash * 31 + (_session.CampaignMission.CampaignName?.GetHashCode() ?? 0);
+            hash = hash * 31 + (_session.CampaignMission.CampaignMissionName?.GetHashCode() ?? 0);
+            hash = hash * 31 + (_session.CampaignMission.ArenaMissionName?.GetHashCode() ?? 0);
             foreach (var p in _session.Players.Values)
             {
                 hash = hash * 31 + (p.PlayerName?.GetHashCode() ?? 0);
@@ -1192,6 +1627,7 @@ namespace TCAMultiplayer.Game
             _router.Unregister(PacketType.LobbyWelcome, HandleWelcomeRaw);
             _router.Unregister(PacketType.LobbyReturnToLobby, HandleReturnToLobbyRaw);
             _router.Unregister(PacketType.LobbyTeamSelect, HandleTeamSelectRaw);
+            _router.Unregister(PacketType.CampaignMissionSelect, HandleCampaignMissionSelectRaw);
             _router.Unregister(PacketType.AircraftSelect, HandleAircraftSelectRaw);
             _router.Unregister(PacketType.LoadoutSelect, HandleLoadoutSelectRaw);
             OnLobbyStateChanged = null;

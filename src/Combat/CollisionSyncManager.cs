@@ -21,6 +21,7 @@ namespace TCAMultiplayer.Combat
         private const string Tag = "COLLISION-SYNC";
         private const float CollisionCheckInterval = 0.1f; // 10Hz
         private const float CollisionRadius = 15f; // meters
+        private const float CampaignCollisionRadius = 5f; // tighter; avoids false positives between friendly runway/formation aircraft
         private const float MinRelativeSpeed = 10f; // m/s threshold
         private const float DamagePerMeterPerSecond = 5f;
         private const float RecentCollisionCooldown = 2f; // seconds
@@ -34,8 +35,10 @@ namespace TCAMultiplayer.Combat
         private UniAircraft _localAircraft;
 
         private float _lastCheckTime;
-        private readonly HashSet<(ulong, ulong)> _recentCollisions = new HashSet<(ulong, ulong)>();
-        private float _recentCollisionClearTime;
+        // Pair -> Time.time of the last collision, so each pair honours its own
+        // cooldown (a global clear let a still-overlapping pair re-hit immediately).
+        private readonly Dictionary<(ulong, ulong), float> _recentCollisions = new Dictionary<(ulong, ulong), float>();
+        private float _lastCooldownPrune;
         private bool _disposed;
 
         public CollisionSyncManager(
@@ -70,11 +73,15 @@ namespace TCAMultiplayer.Combat
 
             float now = Time.time;
 
-            // Clear stale collision cooldowns
-            if (now - _recentCollisionClearTime > RecentCollisionCooldown)
+            // Prune only pairs whose per-pair cooldown has elapsed (keeps the map
+            // small without resetting a pair that's still on cooldown).
+            if (now - _lastCooldownPrune > RecentCollisionCooldown && _recentCollisions.Count > 0)
             {
-                _recentCollisions.Clear();
-                _recentCollisionClearTime = now;
+                _lastCooldownPrune = now;
+                var stale = new List<(ulong, ulong)>();
+                foreach (var kv in _recentCollisions)
+                    if (now - kv.Value > RecentCollisionCooldown) stale.Add(kv.Key);
+                foreach (var key in stale) _recentCollisions.Remove(key);
             }
 
             // Throttle collision checks to 10Hz
@@ -148,16 +155,20 @@ namespace TCAMultiplayer.Combat
             ulong lo = idA < idB ? idA : idB;
             ulong hi = idA < idB ? idB : idA;
 
-            if (_recentCollisions.Contains((lo, hi))) return;
+            if (_recentCollisions.TryGetValue((lo, hi), out float lastHit)
+                && Time.time - lastHit < RecentCollisionCooldown) return;
 
             float distance = Vector3.Distance(posA, posB);
-            if (distance > CollisionRadius) return;
+            float collisionRadius = _session.GameMode == Core.MultiplayerGameMode.CampaignPvE
+                ? CampaignCollisionRadius
+                : CollisionRadius;
+            if (distance > collisionRadius) return;
 
             float relativeSpeed = (velA - velB).magnitude;
             if (relativeSpeed < MinRelativeSpeed) return;
 
             // Collision detected
-            _recentCollisions.Add((lo, hi));
+            _recentCollisions[(lo, hi)] = Time.time;
 
             int damageA = Mathf.CeilToInt(relativeSpeed * DamagePerMeterPerSecond);
             int damageB = damageA; // symmetric damage

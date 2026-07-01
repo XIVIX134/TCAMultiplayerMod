@@ -15,10 +15,17 @@ namespace TCAMultiplayer.Protocol
         public bool GameStarted;
         public bool GameLoading;
         public bool AircraftCollisionsEnabled = true;
+        public bool CampaignAllowCustomLoadouts;
         public TimeOfDay TimeOfDay = TimeOfDay.Morning;
         public MultiplayerGameMode GameMode = MultiplayerGameMode.FreeForAllDogfight;
         public int MaxPlayersTotal = 8;
         public int TeamCount = 2;
+        public string CampaignName;
+        public string CampaignMissionName;
+        public string ArenaMissionName;
+        public string CampaignDisplayName;
+        public string CampaignMissionDisplayName;
+        public string ArenaMissionDisplayName;
         public uint Revision;
         public LobbyPlayerInfo[] Players;
     }
@@ -130,6 +137,147 @@ namespace TCAMultiplayer.Protocol
         public string MapName;
         public LobbySpawnType SpawnType;
         public TimeOfDay TimeOfDay;
+        public MultiplayerGameMode GameMode;
+        public string CampaignName;
+        public string CampaignMissionName;
+        public string ArenaMissionName;
+    }
+
+    /// <summary>
+    /// Host-owned campaign mission selection packet.
+    /// </summary>
+    public struct CampaignMissionSelectPacket
+    {
+        public string CampaignName;
+        public string CampaignMissionName;
+        public string ArenaMissionName;
+        public string MapName;
+        public string DisplayName;
+        public string CampaignDisplayName;
+        public string ArenaDisplayName;
+    }
+
+    /// <summary>
+    /// Host-owned Arena start packet for Campaign PvE.
+    /// </summary>
+    public struct CampaignMissionStartPacket
+    {
+        public string CampaignName;
+        public string CampaignMissionName;
+        public string ArenaMissionName;
+        public string MapName;
+        public string PlayerFaction;
+        public string HomeBase;
+        public string RecommendedAircraft;
+        public string RecommendedLoadout;
+        public string RecommendedAmmoBelt;
+        public float StartTimeHours;
+        public bool TimePasses;
+    }
+
+    public struct CampaignRuntimeSnapshotPacket
+    {
+        public uint Sequence;
+        public int TicketsBlue;
+        public int TicketsRed;
+        public int PilotsAvailable;
+        public bool IsMissionComplete;
+        public byte CompletionReason;
+        public CampaignObjectiveState[] Objectives;
+        public CampaignStrategicTargetState[] StrategicTargets;
+    }
+
+    public struct CampaignObjectiveState
+    {
+        public string ObjectiveName;
+        public bool Completed;
+        public bool Failed;
+    }
+
+    public struct CampaignStrategicTargetState
+    {
+        public string TargetName;
+        public string FactionName;
+        public byte Coalition;
+        public float Strength;
+        public float StrengthMax;
+        public int Supply;
+        public bool IsDisabled;
+        public bool IsBeingCaptured;
+    }
+
+    public struct CampaignObjectiveEventPacket
+    {
+        public string ObjectiveName;
+        public string DisplayName;
+        public bool Completed;
+        public bool Failed;
+        public bool IsPrimary;
+    }
+
+    public struct CampaignAttritionEventPacket
+    {
+        public byte Coalition;
+        public int Damage;
+        public int CurrentTickets;
+        public int MaxTickets;
+    }
+
+    public struct CampaignStrategicTargetEventPacket
+    {
+        public string TargetName;
+        public string DisplayName;
+        public string FactionName;
+        public byte Coalition;
+        public byte EventType;
+        public float Strength;
+        public float StrengthMax;
+        public int Supply;
+        public bool IsDisabled;
+        public bool IsBeingCaptured;
+    }
+
+    public struct CampaignMissionCompletePacket
+    {
+        public bool Success;
+        public byte Reason;
+        public int TicketsBlue;
+        public int TicketsRed;
+        public int PilotsAvailable;
+    }
+
+    public struct CampaignEntityStatePacket
+    {
+        public const byte EntityTypeAircraft = 1;
+        public const byte EntityTypeVehicle = 2;
+
+        public uint EntityId;
+        public byte EntityType;
+        public uint SequenceNumber;
+        public string DataName;
+        public string FactionName;
+        // Coalition of the entity (cast of Falcon Coalition enum). Lets clients
+        // pick the correct friendly/enemy faction when FactionName can't be resolved.
+        public byte Coalition;
+        public double PosX;
+        public double PosY;
+        public double PosZ;
+        public float RotX;
+        public float RotY;
+        public float RotZ;
+        public float RotW;
+        public float VelX;
+        public float VelY;
+        public float VelZ;
+        public float AngVelX;
+        public float AngVelY;
+        public float AngVelZ;
+        public byte Flags;
+        public float Timestamp;
+        public bool IsAlive;
+        // When IsAlive is false: true = killed (play destruction), false = merely
+        // despawned/culled (remove quietly, no explosion).
+        public bool Destroyed;
     }
 
     /// <summary>
@@ -507,6 +655,8 @@ namespace TCAMultiplayer.Protocol
                                     // (backward-compat trailing field; may be empty)
         public string HitColliderPath; // collider transform path under the victim aircraft
                                        // (backward-compat trailing field; may be empty)
+        public uint VictimCampaignEntityId;   // non-zero for host-owned Campaign PvE AI entities
+        public uint AttackerCampaignEntityId; // non-zero when host-owned Campaign PvE AI caused damage
     }
 
     /// <summary>

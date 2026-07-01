@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using TCAMultiplayer.Core;
 using TCAMultiplayer.Protocol;
 
@@ -13,7 +14,16 @@ namespace TCAMultiplayer.Compatibility
     {
         private const string Tag = "MOD-COMPAT";
         private const int SyncChunkSize = 960;
-        private const int SyncChunksPerUpdate = 32;
+        // Per-frame ceiling on newly-sent chunks (caps microbursts).
+        private const int SyncChunksPerUpdate = 96;
+        // Max unacked mod-sync chunks allowed in flight to a peer. The transfer
+        // only tops this window up as ACKs arrive, so it self-paces to the link's
+        // real capacity (throughput ≈ window / RTT) instead of blasting 32 chunks
+        // every frame regardless of whether the link can carry them. Blasting
+        // flooded the VPN link, inflating RTT via bufferbloat (450→2184 ms) and
+        // triggering a retransmit storm that made a 16 MB sync never finish.
+        // ~768 chunks ≈ 740 KB in flight.
+        private const int SyncInFlightWindow = 768;
         private const int MaxSyncPackageBytes = ModFileManifest.MaxSyncPackageBytes;
 
         private readonly GameSession _session;
@@ -30,6 +40,15 @@ namespace TCAMultiplayer.Compatibility
         private uint _nextTransferId = 1;
         private ModFileManifest _hostManifestForPrompt;
         private string _hostManifestHashForPrompt;
+
+        // Client-side verification recovery: after we send our manifest we wait
+        // for the host's verdict. If that verdict is lost (e.g. during a VPN
+        // dropout) the client otherwise sits on the lobby forever. While
+        // awaiting, re-send the manifest periodically — the host re-processes it
+        // idempotently and re-sends the verdict, so verification self-heals.
+        private bool _awaitingVerdict;
+        private float _verdictWaitElapsed;
+        private const float VerdictRetryInterval = 10f;
 
         /// <summary>When false, skip mod file comparison and immediately accept all peers.</summary>
         public bool ModCheckingEnabled { get; set; } = true;
@@ -59,7 +78,27 @@ namespace TCAMultiplayer.Compatibility
 
         public void Update(float deltaTime)
         {
-            if (_disposed || !_session.IsHost || _outgoingTransfers.Count == 0)
+            if (_disposed)
+                return;
+
+            // Client: nudge the host until a verdict arrives (self-heals a verdict
+            // dropped during a link blip, which otherwise strands us in the lobby).
+            if (!_session.IsHost)
+            {
+                if (_awaitingVerdict)
+                {
+                    _verdictWaitElapsed += deltaTime;
+                    if (_verdictWaitElapsed >= VerdictRetryInterval)
+                    {
+                        _verdictWaitElapsed = 0f;
+                        Log.Info(Tag, "No mod compatibility verdict yet — re-sending manifest");
+                        SendManifest();
+                    }
+                }
+                return;
+            }
+
+            if (_outgoingTransfers.Count == 0)
                 return;
 
             _finishedPeers.Clear();
@@ -90,6 +129,13 @@ namespace TCAMultiplayer.Compatibility
             var frame = PacketSerializer.Serialize(PacketType.ModManifest, payload);
             _connection.BroadcastReliable(frame);
             Log.Info(Tag, $"Sent Mods manifest: files={manifest.Files.Count}, hash={manifest.ManifestHash.Substring(0, 16)}");
+
+            // Clients wait for a verdict; arm the retry timer (hosts don't wait).
+            if (!_session.IsHost)
+            {
+                _awaitingVerdict = true;
+                _verdictWaitElapsed = 0f;
+            }
         }
 
         public void RequestSyncFromHost()
@@ -217,6 +263,13 @@ namespace TCAMultiplayer.Compatibility
             else
             {
                 Log.Warning(Tag, $"Peer {fromPeerId} Mods manifest rejected: {reason}");
+                if (diff != null)
+                {
+                    if (diff.Missing.Count > 0)
+                        Log.Info(Tag, $"  missing on client: {string.Join(", ", diff.Missing.Take(8).Select(f => f.Path))}");
+                    if (diff.Changed.Count > 0)
+                        Log.Info(Tag, $"  changed vs host: {string.Join(", ", diff.Changed.Take(8).Select(f => f.Path))}");
+                }
             }
 
             var result = new ModCompatibilityResultPacket
@@ -249,6 +302,9 @@ namespace TCAMultiplayer.Compatibility
 
         private void HandleCompatibilityResult(ModCompatibilityResultPacket packet)
         {
+            // Got a verdict (accept or mismatch) — stop nudging the host.
+            _awaitingVerdict = false;
+
             bool isCompatible = packet.IsCompatible;
             string reason = packet.RejectionReason ?? "";
             string hostVersion = packet.HostModVersion ?? "";
@@ -409,8 +465,18 @@ namespace TCAMultiplayer.Compatibility
             if (transfer == null || transfer.IsComplete)
                 return;
 
+            // Flow control: only top the in-flight window up, never exceed it.
+            // GetReliablePendingCount covers ALL reliable packets to this peer, so
+            // gameplay/lobby traffic keeps priority and the sync fills only the
+            // slack — it can no longer monopolize the reliable channel or flood
+            // the link. When the window is full we skip this frame and retry next.
+            int inFlight = _connection.GetReliablePendingCount(peerId);
+            int budget = Math.Min(SyncChunksPerUpdate, SyncInFlightWindow - inFlight);
+            if (budget <= 0)
+                return;
+
             int sent = 0;
-            while (sent < SyncChunksPerUpdate && !transfer.IsComplete)
+            while (sent < budget && !transfer.IsComplete)
             {
                 int index = transfer.NextChunkIndex;
                 int offset = index * transfer.ChunkSize;

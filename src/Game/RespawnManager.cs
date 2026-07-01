@@ -32,8 +32,25 @@ namespace TCAMultiplayer.Game
         /// <summary>Raised when respawn cooldown elapses (UI shows respawn button).</summary>
         public event Action OnRespawnReady;
 
+        /// <summary>Raised when Campaign PvE uses no-respawn/spectator death flow.</summary>
+        public event Action OnSpectateOnlyDeath;
+
+        /// <summary>
+        /// Raised when a Campaign PvE player dies but can still re-sortie. The
+        /// session shows the native Arena briefing menu; pressing START SORTIE
+        /// calls <see cref="RequestRespawn"/>.
+        /// </summary>
+        public event Action OnCampaignReSortie;
+
         /// <summary>Raised when any peer (local or remote) completes respawn. Args: (peerId, aircraftType).</summary>
         public event Action<ulong, string> OnPeerRespawned;
+
+        /// <summary>
+        /// Campaign PvE respawn gate. Returns true while the shared mission pilot
+        /// pool allows another re-sortie. Wired by the session layer to the
+        /// CampaignPvEManager; null/false means single-life/spectate-only.
+        /// </summary>
+        public Func<bool> CampaignRespawnAllowed;
 
         // ── Constructor ─────────────────────────────────────────────
 
@@ -81,10 +98,29 @@ namespace TCAMultiplayer.Game
             uint lifeId = localPlayer != null ? _session.EndPlayerLife(localPlayer.PeerId) : 0;
 
             _deathTime = Time.time;
-            _awaitingRespawn = true;
 
-            Log.Info(Tag, $"Local death detected, life={lifeId}, cooldown {RespawnCooldown}s");
-            OnDeathDetected?.Invoke();
+            bool campaign = _session.GameMode == Core.MultiplayerGameMode.CampaignPvE;
+            bool canRespawn = !campaign || (CampaignRespawnAllowed?.Invoke() ?? false);
+            _awaitingRespawn = canRespawn;
+
+            if (campaign && !canRespawn)
+            {
+                Log.Info(Tag, $"Campaign PvE local death, life={lifeId}; no pilots remain, spectating");
+                OnSpectateOnlyDeath?.Invoke();
+            }
+            else if (campaign)
+            {
+                // Re-sortie is driven by the native Arena briefing menu, not the
+                // dogfight cooldown/respawn-screen. START SORTIE -> RequestRespawn.
+                _awaitingRespawn = false;
+                Log.Info(Tag, $"Campaign PvE local death, life={lifeId}; returning to briefing menu to re-sortie");
+                OnCampaignReSortie?.Invoke();
+            }
+            else
+            {
+                Log.Info(Tag, $"Local death detected, life={lifeId}, cooldown {RespawnCooldown}s");
+                OnDeathDetected?.Invoke();
+            }
         }
 
         // ── Cooldown ────────────────────────────────────────────────
@@ -97,6 +133,15 @@ namespace TCAMultiplayer.Game
         {
             if (_disposed) return;
             if (!_awaitingRespawn) return;
+
+            // The session can leave Respawning by another path while the cooldown
+            // runs (host return-to-lobby, mission end); don't fire a stale
+            // OnRespawnReady into the lobby.
+            if (_session.StateMachine.CurrentState != GameState.Respawning)
+            {
+                _awaitingRespawn = false;
+                return;
+            }
 
             if (Time.time - _deathTime >= RespawnCooldown)
             {
@@ -115,6 +160,13 @@ namespace TCAMultiplayer.Game
         public void RequestRespawn()
         {
             if (_disposed) return;
+
+            if (_session.GameMode == Core.MultiplayerGameMode.CampaignPvE
+                && (CampaignRespawnAllowed?.Invoke() != true))
+            {
+                Log.Warning(Tag, "Respawn requested in Campaign PvE but no pilots remain");
+                return;
+            }
 
             if (_session.StateMachine.CurrentState != GameState.Respawning)
             {
@@ -181,6 +233,12 @@ namespace TCAMultiplayer.Game
                 Log.Warning(Tag, $"Respawn request from unknown peer {peerId}");
                 return;
             }
+            if (_session.GameMode == Core.MultiplayerGameMode.CampaignPvE
+                && (CampaignRespawnAllowed?.Invoke() != true))
+            {
+                Log.Warning(Tag, $"Rejected Campaign PvE respawn request from peer {peerId}: no pilots remain");
+                return;
+            }
             if (player.IsAlive || !player.IsAwaitingRespawn)
             {
                 Log.Warning(Tag, $"Respawn request from live/non-dead peer {peerId}, ignoring");
@@ -239,6 +297,16 @@ namespace TCAMultiplayer.Game
         {
             Log.Info(Tag, $"Peer {peerId} respawned with {aircraftType}");
 
+            // For the local peer the state transition must succeed BEFORE we commit
+            // a new life or spawn. A stray/late Respawned that arrives after we've
+            // left the Respawning state (host return-to-lobby, mission end) would
+            // otherwise spawn an aircraft in the lobby/loading screen.
+            if (peerId == _session.LocalPeerId && !HandleLocalRespawn(aircraftType))
+            {
+                Log.Warning(Tag, "Ignoring Respawned for local peer: not in a respawnable state");
+                return;
+            }
+
             var player = _session.GetPlayer(peerId);
             uint lifeId = player != null ? _session.BeginPlayerLife(peerId) : 0;
 
@@ -252,11 +320,7 @@ namespace TCAMultiplayer.Game
                     player.SelectedLoadout = loadoutName;
             }
 
-            if (peerId == _session.LocalPeerId)
-            {
-                HandleLocalRespawn(aircraftType);
-            }
-            else
+            if (peerId != _session.LocalPeerId)
             {
                 HandleRemoteRespawn(peerId, aircraftType);
             }
@@ -267,13 +331,15 @@ namespace TCAMultiplayer.Game
 
         // ── Local respawn ───────────────────────────────────────────
 
-        private void HandleLocalRespawn(string aircraftType)
+        // Returns true only if the local peer actually entered Spawning; the caller
+        // must not commit a new life or spawn when this fails.
+        private bool HandleLocalRespawn(string aircraftType)
         {
             // Respawning → Spawning
             if (!_session.StateMachine.TryTransition(GameState.Spawning))
             {
                 Log.Error(Tag, "Failed to transition Respawning → Spawning");
-                return;
+                return false;
             }
 
             Log.Info(Tag, $"Local respawn: entering Spawning ({aircraftType})");
@@ -286,6 +352,8 @@ namespace TCAMultiplayer.Game
             {
                 Log.Warning(Tag, "Spawning → InGame transition deferred (may complete externally)");
             }
+
+            return true;
         }
 
         private void BroadcastAircraftChanged(string aircraftType)
@@ -324,6 +392,8 @@ namespace TCAMultiplayer.Game
 
             OnDeathDetected = null;
             OnRespawnReady = null;
+            OnSpectateOnlyDeath = null;
+            OnCampaignReSortie = null;
             OnPeerRespawned = null;
 
             Log.Info(Tag, "Disposed");

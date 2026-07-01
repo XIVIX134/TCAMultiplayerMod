@@ -24,6 +24,7 @@ namespace TCAMultiplayer.Combat
         private readonly ConnectionManager _connection;
         private readonly PacketRouter _router;
         private readonly RemoteAircraftManager _remoteManager;
+        private readonly CampaignEntityStateManager _campaignEntities;
         private readonly FloatingOriginService _originService;
         private readonly RemoteMunitionSpawner _spawner;
         private readonly HashSet<int> _sentMissileLaunches = new HashSet<int>();
@@ -38,12 +39,14 @@ namespace TCAMultiplayer.Combat
         private bool _disposed;
         public MissileSyncSystem(
             GameSession session, ConnectionManager connection, PacketRouter router,
-            RemoteAircraftManager remoteManager, FloatingOriginService originService)
+            RemoteAircraftManager remoteManager, FloatingOriginService originService,
+            CampaignEntityStateManager campaignEntities = null)
         {
             _session = session ?? throw new ArgumentNullException(nameof(session));
             _connection = connection ?? throw new ArgumentNullException(nameof(connection));
             _router = router ?? throw new ArgumentNullException(nameof(router));
             _remoteManager = remoteManager ?? throw new ArgumentNullException(nameof(remoteManager));
+            _campaignEntities = campaignEntities;
             _originService = originService ?? throw new ArgumentNullException(nameof(originService));
             _spawner = new RemoteMunitionSpawner(_originService, _remoteManager, ResolveTarget);
             _router.Register(PacketType.MissileLaunch, HandleMissileLaunchRaw);
@@ -95,6 +98,13 @@ namespace TCAMultiplayer.Combat
 
         private bool IsLocalMissile(Munition missile)
         {
+            if (!_session.IsHost
+                && _session.GameMode == Core.MultiplayerGameMode.CampaignPvE
+                && _campaignEntities?.IsCampaignEntityTarget(missile.Ownship) == true)
+            {
+                return false;
+            }
+
             var ownship = missile.Ownship;
             if (ownship == null) return false;
             foreach (var peerId in _remoteManager.GetAllPeerIds())
@@ -443,9 +453,19 @@ namespace TCAMultiplayer.Combat
             _lastRemoteMotorStates.Remove(key);
         }
 
-        private ulong ResolvePeerId(Target target)
+        private ulong ResolveNetworkTargetId(Target target)
         {
             if (target == null) return 0;
+            if (_remoteManager == null)
+                return 0;
+
+            if (_campaignEntities != null
+                && _session.GameMode == Core.MultiplayerGameMode.CampaignPvE
+                && _campaignEntities.TryResolveEntityId(target, out uint campaignEntityId))
+            {
+                return NetworkTargetId.FromCampaignEntity(campaignEntityId);
+            }
+
             var ownerAircraft = target.GetComponentInParent<UniAircraft>();
             foreach (var peerId in _remoteManager.GetAllPeerIds())
             {
@@ -460,11 +480,11 @@ namespace TCAMultiplayer.Combat
         {
             if (missile == null) return 0;
 
-            ulong targetId = ResolvePeerId(missile.Target);
+            ulong targetId = ResolveNetworkTargetId(missile.Target);
             if (targetId != 0) return targetId;
 
             if (missile.HasSeeker && missile.Seeker != null)
-                return ResolvePeerId(missile.Seeker.Target);
+                return ResolveNetworkTargetId(missile.Seeker.Target);
 
             return 0;
         }
@@ -492,6 +512,8 @@ namespace TCAMultiplayer.Combat
         private Target ResolveTarget(ulong peerId)
         {
             if (peerId == 0) return null;
+            if (NetworkTargetId.TryGetCampaignEntity(peerId, out uint entityId))
+                return _campaignEntities?.GetTarget(entityId);
             if (peerId == _session.LocalPeerId) return FindLocalPlayerTarget();
             var aircraft = _remoteManager.GetAircraft(peerId);
             return aircraft != null ? aircraft.GetComponentInChildren<Target>() : null;
