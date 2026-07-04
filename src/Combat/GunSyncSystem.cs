@@ -191,6 +191,12 @@ namespace TCAMultiplayer.Combat
 
             try
             {
+                // Clone guns are cosmetic; keep them fed so they never run dry
+                // ahead of the owner's real gun (the owner's HasAmmo gate stops
+                // the firing packets when the real gun is actually empty).
+                if (gun.UseAmmo && gun.Ammo <= 0)
+                    gun.Reload();
+
                 var shooter = fireControl.GetComponentInParent<UniAircraft>();
                 foreach (var collider in BuildVisualOnlyIgnoredColliders(shooter))
                     gun.AddIgnoredCollider(collider);

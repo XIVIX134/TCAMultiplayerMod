@@ -29,7 +29,9 @@ namespace TCAMultiplayer.Game
         private const string Tag = "CAMPAIGN-PVE";
         private const float SnapshotInterval = 1.0f;
         private const float MenuUpdateInterval = 0.25f; // arena menu text refresh rate (was every frame)
+        private const float TimeSyncInterval = 5.0f; // only sync time every 5s to avoid jitter
         private float _lastMenuUpdateTime;
+        private float _lastTimeSyncTime;
 
         private readonly GameSession _session;
         private readonly ConnectionManager _connection;
@@ -42,6 +44,11 @@ namespace TCAMultiplayer.Game
         private bool _arenaSceneLoaded;
         private float _lastSnapshotTime;
         private uint _snapshotSequence;
+        // Client-side: last applied snapshot sequence. The reliable channel is
+        // NOT ordered (dedup only), so a retransmit-delayed older snapshot can
+        // arrive after a newer one and must not regress state.
+        private uint _lastAppliedSnapshotSequence;
+        private bool _hasAppliedSnapshot;
         private bool _missionCompleteBroadcasted;
         private bool _awaitingSortie;
         private Action _onStartSortie;
@@ -62,6 +69,7 @@ namespace TCAMultiplayer.Game
         // real values from GameData.Core.ArenaMissions.
         private float _missionStartTimeHours = 9f;
         private bool _missionTimePasses;
+        private float _hostCurrentTimeSeconds;  // Host's actual time when mission starts
         public float MissionStartTimeHours => _missionStartTimeHours;
         public bool MissionTimePasses => _missionTimePasses;
         public int RejectedRuntimePacketCount { get; private set; }
@@ -71,7 +79,9 @@ namespace TCAMultiplayer.Game
 
         /// <summary>True when a dead player may still re-sortie (respawn enabled and pilots remain).</summary>
         public bool CanRespawn =>
-            (ModConfig.HostCampaignRespawn?.Value ?? true)
+            (_session.IsHost
+                ? (ModConfig.HostCampaignRespawn?.Value ?? true)
+                : _session.CampaignRespawnEnabled)
             && _runtime != null
             && _runtime.PilotsAvailable > 0;
 
@@ -92,7 +102,7 @@ namespace TCAMultiplayer.Game
                 Log.Info(Tag, $"Campaign pilot lost; {_runtime.PilotsAvailable} remaining");
             }
 
-            BroadcastSnapshot(force: true);
+            BroadcastSnapshot();
         }
         public event Action<bool> OnMissionCompleted;
         public CampaignEntityStateManager EntityStateManager
@@ -163,7 +173,7 @@ namespace TCAMultiplayer.Game
 
             InitializeArenaRuntime(_missionParams);
             BroadcastMissionStart(descriptor);
-            BroadcastSnapshot(force: true);
+            BroadcastSnapshot();
             Log.Info(Tag, $"Campaign PvE initialized: {descriptor.CampaignDisplayName} / {descriptor.MissionDisplayName}");
             return true;
         }
@@ -184,11 +194,11 @@ namespace TCAMultiplayer.Game
 
             try
             {
-                SwitchToMapCamera();
+                TCAMultiplayer.UI.MapMenuUI.SwitchToMapCamera();
                 // The sortie hides the in-world strategic labels to keep the
                 // cockpit clean; re-show them here so the briefing map (and the
                 // re-sortie map after a death) shows the full base overview.
-                ShowArenaIcons(true);
+                TCAMultiplayer.UI.MapMenuUI.ShowArenaIcons(true);
 
                 var menu = ArenaGame.Instance?.MenuUI;
                 // Seed the menu's loadout/aircraft from the player's current
@@ -211,7 +221,7 @@ namespace TCAMultiplayer.Game
                     // Show(true): the native menu's OnEnable re-adds its own LOADOUT
                     // listener, so wiring earlier would leave both attached (native
                     // rearm dialog opening on top of the mod selector).
-                    WireLoadoutButton(menu, onChangeLoadout);
+                    TCAMultiplayer.UI.MapMenuUI.WireLoadoutButton(menu, onChangeLoadout);
                     menu.ShowMissionCompleteText(false);
                     menu.ShowMissionFailedText(false);
                     // The dogfight map-respawn menu hides the objectives panel;
@@ -356,66 +366,9 @@ namespace TCAMultiplayer.Game
             catch { }
         }
 
-        // Repoint the briefing LOADOUT button at the mod's selector when one is
-        // provided (custom loadouts on); otherwise leave the native rearm dialog.
-        private void WireLoadoutButton(object menu, Action onChangeLoadout)
-        {
-            if (menu == null || onChangeLoadout == null)
-                return;
-            try
-            {
-                var field = menu.GetType().GetField("LoadoutButton",
-                    BindingFlags.Instance | BindingFlags.NonPublic);
-                if (field?.GetValue(menu) is UnityEngine.UI.Button button)
-                {
-                    button.onClick.RemoveAllListeners();
-                    button.onClick.AddListener(() => onChangeLoadout());
-                }
-            }
-            catch (Exception ex)
-            {
-                Log.Warning(Tag, $"Failed to wire briefing LOADOUT button: {ex.Message}");
-            }
-        }
-
-        // Toggle the native in-world strategic-target labels/icons (base names,
-        // supply, building/vehicle text). Shown on the briefing map, hidden in
-        // the cockpit during the sortie — matching native arena. hackShowAll=true
-        // forces every StrategicTarget2Visual + vehicle icon on/off.
-        private static void ShowArenaIcons(bool show)
-        {
-            try
-            {
-                var flightGame = FlightGame.Instance;
-                if (flightGame == null)
-                    return;
-                var method = typeof(FlightGame).GetMethod("SetArenaIconsVisible",
-                    BindingFlags.Instance | BindingFlags.NonPublic);
-                method?.Invoke(flightGame, new object[] { show, true });
-            }
-            catch { }
-        }
-
         /// <summary>Switch to the strategic map camera (e.g. when a sortie ends,
         /// before showing results and the briefing menu).</summary>
-        public void SwitchToMapView() => SwitchToMapCamera();
-
-        private static void SwitchToMapCamera()
-        {
-            try
-            {
-                var cameras = FlightGame.Instance?.Cameras;
-                if (cameras == null)
-                    return;
-                var method = cameras.GetType().GetMethod("SwitchToMapCamera");
-                if (method == null)
-                    return;
-                var pars = method.GetParameters();
-                object arg = pars.Length == 1 ? Activator.CreateInstance(pars[0].ParameterType) : null;
-                method.Invoke(cameras, pars.Length == 1 ? new[] { arg } : null);
-            }
-            catch { }
-        }
+        public void SwitchToMapView() => TCAMultiplayer.UI.MapMenuUI.SwitchToMapCamera();
 
         public void Update(float deltaTime)
         {
@@ -438,7 +391,7 @@ namespace TCAMultiplayer.Game
 
                     float now = Time.time;
                     if (now - _lastSnapshotTime >= SnapshotInterval)
-                        BroadcastSnapshot(force: false);
+                        BroadcastSnapshot();
                 }
                 catch (Exception ex)
                 {
@@ -548,9 +501,10 @@ namespace TCAMultiplayer.Game
                 return;
 
             _missionCompleteBroadcasted = true;
+            var failReason = ResolveMissionFailedReason();
             try
             {
-                _runtime.CompletedReason = ResolveMissionFailedReason();
+                _runtime.CompletedReason = failReason;
                 HarmonyLib.Traverse.Create(_runtime).Property("IsMissionComplete").SetValue(true);
                 SetArenaGameProperty("IsArenaMissionComplete", true);
                 StrategicTarget2.StopArenaLogic();
@@ -564,8 +518,8 @@ namespace TCAMultiplayer.Game
             // BroadcastMissionComplete raises OnMissionCompleted(false) internally —
             // do NOT invoke it again here or subscribers (results screen / lobby
             // return) fire twice.
-            BroadcastMissionComplete(successOverride: false, reasonOverride: ResolveMissionFailedReason());
-            BroadcastSnapshot(force: true);
+            BroadcastMissionComplete(successOverride: false, reasonOverride: failReason);
+            BroadcastSnapshot();
             Log.Info(Tag, "Campaign PvE mission failed: all friendly players are dead");
         }
 
@@ -675,7 +629,9 @@ namespace TCAMultiplayer.Game
                 arenaGame.MenuUI?.ShowMissionCompleteText(false);
                 arenaGame.MenuUI?.ShowMissionFailedText(false);
                 arenaGame.AttritionDisplay?.Initialize(runtime);
-                arenaGame.AttritionDisplay?.Shutdown();
+                // Don't call Shutdown() — clients need the Runtime reference for
+                // SyncWithCurrentState() to work. The native event handler is fine;
+                // it updates the UI when host-authoritative attrition packets arrive.
                 arenaGame.MenuUI?.Show(false);
             }
             catch (Exception ex)
@@ -934,11 +890,12 @@ namespace TCAMultiplayer.Game
                     RecommendedLoadout = descriptor.RecommendedLoadout,
                     RecommendedAmmoBelt = descriptor.RecommendedAmmoBelt,
                     StartTimeHours = descriptor.StartTimeHours,
-                    TimePasses = descriptor.TimePasses
+                    TimePasses = descriptor.TimePasses,
+                    CurrentTimeSeconds = GetCurrentTimeSeconds()
                 }));
         }
 
-        private void BroadcastSnapshot(bool force)
+        private void BroadcastSnapshot()
         {
             if (!_session.IsHost || _runtime == null)
                 return;
@@ -997,6 +954,7 @@ namespace TCAMultiplayer.Game
                 PilotsAvailable = _runtime.PilotsAvailable,
                 IsMissionComplete = _runtime.IsMissionComplete,
                 CompletionReason = (byte)_runtime.CompletedReason,
+                CurrentTimeSeconds = GetCurrentTimeSeconds(),
                 Objectives = objectives.ToArray(),
                 StrategicTargets = targets.ToArray()
             };
@@ -1045,6 +1003,16 @@ namespace TCAMultiplayer.Game
                     CurrentTickets = attrition.CurrentTickets,
                     MaxTickets = attrition.MaxTickets
                 }));
+
+            // The native display's own event handler skips the update while its
+            // gameObject is inactive (map screens toggle it), leaving the host's
+            // bars stale; pull the runtime values in unconditionally like the
+            // client packet path does.
+            try
+            {
+                ArenaGame.Instance?.AttritionDisplay?.SyncWithCurrentState();
+            }
+            catch { }
         }
 
         private void HandleStrategicTargetCapturing(StrategicTargetCapturingEvent evt)
@@ -1116,6 +1084,12 @@ namespace TCAMultiplayer.Game
             OnMissionCompleted?.Invoke(success);
         }
 
+        private static bool IsNewerSequence(uint incoming, uint last)
+        {
+            uint delta = unchecked(incoming - last);
+            return delta != 0u && delta < 0x80000000u;
+        }
+
         private static bool IsSuccessReason(ArenaMissionCompleteReason reason)
         {
             return reason == ArenaMissionCompleteReason.PrimaryObjectivesComplete
@@ -1149,6 +1123,9 @@ namespace TCAMultiplayer.Game
         // diagnostic for divergent campaign data rather than a hard failure.
         private void ValidateMissionAgainstSelection(CampaignMissionStartPacket packet)
         {
+            // Store host's current time for initial time-of-day sync
+            _hostCurrentTimeSeconds = packet.CurrentTimeSeconds;
+
             var selection = _session.CampaignMission;
             if (!string.Equals(selection.CampaignName, packet.CampaignName, StringComparison.Ordinal)
                 || !string.Equals(selection.CampaignMissionName, packet.CampaignMissionName, StringComparison.Ordinal)
@@ -1337,6 +1314,14 @@ namespace TCAMultiplayer.Game
             if (_runtime == null)
                 return;
 
+            if (_hasAppliedSnapshot && !IsNewerSequence(packet.Sequence, _lastAppliedSnapshotSequence))
+            {
+                Log.Debug(Tag, $"Ignoring stale campaign snapshot seq={packet.Sequence} (last={_lastAppliedSnapshotSequence})");
+                return;
+            }
+            _lastAppliedSnapshotSequence = packet.Sequence;
+            _hasAppliedSnapshot = true;
+
             _runtime.TicketsBlue = packet.TicketsBlue;
             _runtime.TicketsRed = packet.TicketsRed;
             _runtime.PilotsAvailable = packet.PilotsAvailable;
@@ -1347,6 +1332,34 @@ namespace TCAMultiplayer.Game
             if (packet.StrategicTargets != null)
                 foreach (var target in packet.StrategicTargets)
                     ApplyStrategicTargetState(target);
+
+            // Sync time-of-day when TimePasses is enabled to prevent drift from
+            // staggered mission loads. Rate-limited to avoid jitter from packet timing.
+            // On first sync, enable timescale so time advances from the synced value.
+            if (_missionTimePasses)
+            {
+                bool shouldSync = UnityEngine.Time.time - _lastTimeSyncTime >= TimeSyncInterval;
+                bool isFirstSync = _lastTimeSyncTime == 0f;
+
+                if (shouldSync || isFirstSync)
+                {
+                    _lastTimeSyncTime = UnityEngine.Time.time;
+                    try
+                    {
+                        var env = Falcon.World.Environment.Instance;
+                        if (env != null && packet.CurrentTimeSeconds > 0f)
+                        {
+                            env.SetTimeOfDaySeconds(packet.CurrentTimeSeconds);
+                            // Enable timescale after first sync so time advances from
+                            // the correct value (avoids jarring jump at mission start).
+                            if (env.Timescale == 0f)
+                                env.Timescale = 48f;
+                            Log.Debug(Tag, $"Time synced to {packet.CurrentTimeSeconds:F1}s (first={isFirstSync})");
+                        }
+                    }
+                    catch { }
+                }
+            }
 
             try
             {
@@ -1364,6 +1377,16 @@ namespace TCAMultiplayer.Game
                 _runtime.TicketsBlue = packet.CurrentTickets;
             else if ((Coalition)packet.Coalition == Coalition.Red)
                 _runtime.TicketsRed = packet.CurrentTickets;
+
+            // The native ticket bars only repaint from OnArenaAttrition, which
+            // never fires on clients (attrition is host-authoritative) — pull
+            // the new values into the UI now instead of waiting for the next
+            // 5s snapshot's SyncWithCurrentState().
+            try
+            {
+                ArenaGame.Instance?.AttritionDisplay?.SyncWithCurrentState();
+            }
+            catch { }
         }
 
         private void ApplyStrategicTarget(CampaignStrategicTargetEventPacket packet)
@@ -1540,7 +1563,25 @@ namespace TCAMultiplayer.Game
             _runtime = null;
             _missionParams = null;
             _missionCompleteBroadcasted = false;
+            _lastAppliedSnapshotSequence = 0;
+            _hasAppliedSnapshot = false;
             _entityStateManager?.Reset();
+        }
+
+        private static float GetCurrentTimeSeconds()
+        {
+            try
+            {
+                var env = Falcon.World.Environment.Instance;
+                if (env == null) return 0f;
+                var field = typeof(Falcon.World.Environment).GetField("TimeOfDaySeconds",
+                    System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+                return field != null ? (float)field.GetValue(env) : 0f;
+            }
+            catch
+            {
+                return 0f;
+            }
         }
 
         public void Dispose()

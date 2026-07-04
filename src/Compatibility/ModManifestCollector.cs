@@ -56,7 +56,14 @@ namespace TCAMultiplayer.Compatibility
         public event Action OnCompatibilityAccepted;
         public event Action<ModMismatchInfo> OnCompatibilityMismatch;
         public event Action<string> OnSyncStatus;
+        /// <summary>Typed transfer progress: (chunks received, chunk count).</summary>
+        public event Action<int, int> OnSyncProgress;
         public event Action OnCompatibilityStateChanged;
+
+        // Drop a stalled incoming transfer after this long without a chunk so an
+        // abandoned sync can't park up to 128 MB of partial chunks forever.
+        private const float IncomingTransferTimeoutSeconds = 30f;
+        private float _lastIncomingPurgeTime;
 
         public ModManifestCollector(
             GameSession session,
@@ -76,10 +83,16 @@ namespace TCAMultiplayer.Compatibility
             Log.Info(Tag, "Initialized");
         }
 
+        // Unity-free clock for transfer staleness (the class stays testable
+        // without UnityEngine.Time).
+        private float _clockSeconds;
+
         public void Update(float deltaTime)
         {
             if (_disposed)
                 return;
+
+            _clockSeconds += deltaTime;
 
             // Client: nudge the host until a verdict arrives (self-heals a verdict
             // dropped during a link blip, which otherwise strands us in the lobby).
@@ -95,6 +108,7 @@ namespace TCAMultiplayer.Compatibility
                         SendManifest();
                     }
                 }
+                PurgeStalledIncomingTransfers();
                 return;
             }
 
@@ -534,8 +548,28 @@ namespace TCAMultiplayer.Compatibility
                 return;
             }
 
+            // Both ends use the same fixed chunk size, so the chunk count and
+            // every chunk's length are fully determined by TotalBytes — reject
+            // anything inconsistent instead of allocating for it.
+            int expectedChunks = (packet.TotalBytes + SyncChunkSize - 1) / SyncChunkSize;
+            int expectedLength = packet.ChunkIndex == packet.ChunkCount - 1
+                ? packet.TotalBytes - (packet.ChunkCount - 1) * SyncChunkSize
+                : SyncChunkSize;
+            if (packet.ChunkCount != expectedChunks || packet.ChunkData.Length != expectedLength)
+            {
+                Log.Warning(Tag, $"Rejected inconsistent ModSyncChunk {packet.ChunkIndex}/{packet.ChunkCount} ({packet.ChunkData.Length} bytes)");
+                return;
+            }
+
             if (!_incomingTransfers.TryGetValue(packet.TransferId, out var transfer))
             {
+                // The host sends one transfer at a time; a new id supersedes any
+                // partial older transfer (e.g. from a re-requested sync).
+                if (_incomingTransfers.Count > 0)
+                {
+                    Log.Info(Tag, $"Dropping {_incomingTransfers.Count} superseded mod sync transfer(s)");
+                    _incomingTransfers.Clear();
+                }
                 transfer = new IncomingTransfer(packet.TransferId, packet.ChunkCount, packet.TotalBytes);
                 _incomingTransfers[packet.TransferId] = transfer;
             }
@@ -543,8 +577,9 @@ namespace TCAMultiplayer.Compatibility
             if (!transfer.TryAdd(packet.ChunkIndex, packet.ChunkData))
                 return;
 
+            transfer.LastActivitySeconds = _clockSeconds;
             if (transfer.ShouldReportProgress())
-                OnSyncStatus?.Invoke($"Receiving mod sync {transfer.ReceivedCount}/{transfer.ChunkCount}...");
+                OnSyncProgress?.Invoke(transfer.ReceivedCount, transfer.ChunkCount);
             if (!transfer.IsComplete)
                 return;
 
@@ -586,6 +621,29 @@ namespace TCAMultiplayer.Compatibility
             _outgoingTransfers.Remove(peerId);
         }
 
+        private void PurgeStalledIncomingTransfers()
+        {
+            if (_incomingTransfers.Count == 0)
+                return;
+            if (_clockSeconds - _lastIncomingPurgeTime < 5f)
+                return;
+            _lastIncomingPurgeTime = _clockSeconds;
+
+            List<uint> stale = null;
+            foreach (var kvp in _incomingTransfers)
+            {
+                if (_clockSeconds - kvp.Value.LastActivitySeconds > IncomingTransferTimeoutSeconds)
+                    (stale ?? (stale = new List<uint>())).Add(kvp.Key);
+            }
+            if (stale == null)
+                return;
+
+            foreach (uint transferId in stale)
+                _incomingTransfers.Remove(transferId);
+            Log.Warning(Tag, $"Dropped {stale.Count} stalled mod sync transfer(s)");
+            OnSyncStatus?.Invoke("Mod sync stalled — transfer dropped. Sync again to retry.");
+        }
+
         private static SyncReloadResult ReloadGameDataAfterSync()
         {
             try
@@ -615,6 +673,7 @@ namespace TCAMultiplayer.Compatibility
             OnCompatibilityAccepted = null;
             OnCompatibilityMismatch = null;
             OnSyncStatus = null;
+            OnSyncProgress = null;
             OnCompatibilityStateChanged = null;
             Log.Info(Tag, "Disposed");
         }
@@ -657,6 +716,8 @@ namespace TCAMultiplayer.Compatibility
             public int TotalBytes { get; }
             public int ReceivedCount => _receivedCount;
             public bool IsComplete => _receivedCount == ChunkCount;
+            /// <summary>Collector clock time of the last accepted chunk (staleness purge).</summary>
+            public float LastActivitySeconds;
 
             public bool ShouldReportProgress()
             {

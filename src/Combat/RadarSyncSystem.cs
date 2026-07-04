@@ -28,6 +28,11 @@ namespace TCAMultiplayer.Combat
 
         private readonly Dictionary<ulong, Radar> _remoteRadars = new Dictionary<ulong, Radar>();
         private readonly Dictionary<ulong, RadarLockPacket> _pendingLocks = new Dictionary<ulong, RadarLockPacket>();
+        // Pending locks retry while the peer has no aircraft (dead / on the
+        // briefing map). Retrying every FRAME hammered SetupRemoteRadar and
+        // wrote a warning line per frame — a measurable FPS hit on clients.
+        private float _nextPendingLockRetryTime;
+        private readonly Dictionary<ulong, float> _lastNoAircraftWarnTime = new Dictionary<ulong, float>();
         private readonly Dictionary<ulong, Target> _forcedLocalThreatTargets = new Dictionary<ulong, Target>();
 
         private Target _lastLockedTarget;
@@ -226,6 +231,8 @@ namespace TCAMultiplayer.Combat
         private void ApplyPendingLocks()
         {
             if (_pendingLocks.Count == 0) return;
+            if (Time.time < _nextPendingLockRetryTime) return;
+            _nextPendingLockRetryTime = Time.time + 0.5f;
 
             var lockerIds = new List<ulong>(_pendingLocks.Keys);
             foreach (var lockerId in lockerIds)
@@ -278,7 +285,13 @@ namespace TCAMultiplayer.Combat
             var remoteAircraft = _remoteManager.GetAircraft(peerId);
             if (remoteAircraft == null)
             {
-                Log.Warning(Tag, $"No aircraft for peer {peerId}, cannot create radar");
+                // Routine while the peer is dead/unspawned — warn sparsely, not per attempt.
+                if (!_lastNoAircraftWarnTime.TryGetValue(peerId, out float lastWarn)
+                    || Time.time - lastWarn > 10f)
+                {
+                    _lastNoAircraftWarnTime[peerId] = Time.time;
+                    Log.Warning(Tag, $"No aircraft for peer {peerId}, cannot create radar (retrying quietly)");
+                }
                 return null;
             }
 

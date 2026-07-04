@@ -49,6 +49,12 @@ namespace TCAMultiplayer
             DontDestroyOnLoad(runnerGo);
             _runner = runnerGo.AddComponent<PluginRunner>();
 
+            // Deep profiler: safe to arm only in-game (instrumented code also
+            // runs under headless tests, where Time.* would throw).
+            PerfProbe.Enabled = ModConfig.DeepProfiler?.Value ?? true;
+            if (PerfProbe.Enabled)
+                runnerGo.AddComponent<PerfProbeBehaviour>();
+
             Log.Info(Tag, "TCAMP initialized");
         }
 
@@ -250,6 +256,8 @@ namespace TCAMultiplayer
         private float _perfAccumFrameMs;
         private float _perfLastReport;
         private const float PerfReportInterval = 2f;
+        private int _prevGc0, _prevGc1, _prevGc2;
+        private long _prevHeapBytes;
 
         private long Accum(string name, long since)
         {
@@ -266,6 +274,10 @@ namespace TCAMultiplayer
             _perfAccumFrameMs += frameMs;
             if (frameMs > _perfMaxFrameMs) _perfMaxFrameMs = frameMs;
             _perfFrames++;
+
+            // The frame that just finished blew the budget — attribute it.
+            if (frameMs >= 150f)
+                PerfProbe.LogHitch(frameMs);
 
             float dt = Time.deltaTime;
 
@@ -347,9 +359,24 @@ namespace TCAMultiplayer
             double findMs = (System.Diagnostics.Stopwatch.GetTimestamp() - c0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
             int remotePeers = _remoteManager?.PeerCount ?? -1;
             long heapBytes = GC.GetTotalMemory(false);
+            int gc0 = GC.CollectionCount(0);
+            int gc1 = GC.CollectionCount(1);
+            int gc2 = GC.CollectionCount(2);
+            // Deltas per window are what matter: dGC2 > 0 every window means
+            // full collections are stalling frames; heap delta approximates
+            // the allocation rate between collections.
             Log.Info("PERF", $"objects: {counts} remotePeers={remotePeers} | scan={findMs:0.0}ms | "
-                + $"GC0={GC.CollectionCount(0)} GC1={GC.CollectionCount(1)} GC2={GC.CollectionCount(2)} "
-                + $"heap={heapBytes / (1024 * 1024)}MB");
+                + $"GC0={gc0}(+{gc0 - _prevGc0}) GC1={gc1}(+{gc1 - _prevGc1}) GC2={gc2}(+{gc2 - _prevGc2}) "
+                + $"heap={heapBytes / (1024 * 1024)}MB ({(heapBytes - _prevHeapBytes) / (1024 * 1024):+0;-0;0}MB)");
+            _prevGc0 = gc0; _prevGc1 = gc1; _prevGc2 = gc2;
+            _prevHeapBytes = heapBytes;
+
+            if (PerfProbe.Enabled)
+            {
+                Log.Info("PERF", PerfProbe.FormatWindowReport(frames, interval)
+                    + " | " + Patches.BulletPerfPatch.CountActiveBullets());
+                PerfProbe.ResetWindow();
+            }
 
             // Clients report their own perf to the host so the host log shows every
             // peer's FPS in one place — lets you diagnose a friend's stutter from
@@ -749,6 +776,7 @@ namespace TCAMultiplayer
                 _lobby.SetGameMode(Core.MultiplayerGameMode.CampaignPvE);
                 if (!string.IsNullOrWhiteSpace(_liveTest.CampaignMission))
                 {
+                    bool matched = false;
                     foreach (var mission in _lobby.GetCampaignMissions())
                     {
                         if (string.Equals(mission.ArenaMissionName, _liveTest.CampaignMission, StringComparison.OrdinalIgnoreCase)
@@ -756,9 +784,14 @@ namespace TCAMultiplayer
                             || string.Equals(mission.CampaignMissionName, _liveTest.CampaignMission, StringComparison.OrdinalIgnoreCase))
                         {
                             _lobby.SetCampaignMission(mission.Selection);
+                            matched = true;
                             break;
                         }
                     }
+                    if (matched)
+                        Log.Info(Tag, $"[LIVE-TEST] Campaign mission selected: {_liveTest.CampaignMission}");
+                    else
+                        Log.Warning(Tag, $"[LIVE-TEST] Campaign mission '{_liveTest.CampaignMission}' not found in catalog; using default");
                 }
             }
 
@@ -1024,6 +1057,10 @@ namespace TCAMultiplayer
             _lobby.OnAllPlayersLoaded += OnAllPlayersLoaded;
             _lobby.OnGameStarting += OnGameStarting;
             _lobby.OnLobbyStateChanged += OnLobbyStateChanged;
+            // A host lobby restored into Campaign PvE from config needs a real
+            // mission selection to match what the mission dropdown displays.
+            if (session.IsHost)
+                _lobby.EnsureCampaignDefaultsForRestoredLobby();
 
             _eventBridge.Subscribe();
             _aircraftSpawner.IsFriendlyPeer = peerId => session.ArePlayersOnSameTeam(session.LocalPeerId, peerId);
@@ -1069,6 +1106,8 @@ namespace TCAMultiplayer
             _damageSync = new DamageSyncSystem(session, _connection, router, _remoteManager, _campaignEntities, _originService,
                 () => _spawnManager?.LocalAircraft);
             _explosionSync = new ExplosionSyncSystem(session, _connection, router, _eventBridge, _originService, _remoteManager);
+            _explosionSync.IsCampaignEntityDamageable =
+                d => _campaignEntities?.IsCampaignEntityDamageable(d) ?? false;
             _collisionSync = new CollisionSyncManager(session, _connection, router, _remoteManager, _originService,
                 () => _spawnManager?.LocalAircraft);
             _bombSync = new BombSyncSystem(session, _connection, router, _remoteManager, _originService, _campaignEntities);
@@ -1094,6 +1133,7 @@ namespace TCAMultiplayer
             _respawnManager.OnDeathDetected += HandleLocalDeathScreen;
             _respawnManager.OnSpectateOnlyDeath += HandleSpectateScreen;
             _respawnManager.OnRespawnReady += HandleRespawnReadyScreen;
+            _respawnManager.OnRespawnDenied += HandleRespawnDenied;
             // Hide the K/D chips + kill feed while a map screen owns the view
             // (dogfight map respawn menu or the campaign briefing map).
             UI.ScoreboardHUD.SuppressHud = () =>
@@ -1111,6 +1151,10 @@ namespace TCAMultiplayer
                 || (!session.IsHost && (_campaignEntities?.IsCampaignEntityTarget(t) ?? false));
             DamagePatch.AllowRemoteCloneNativeDamage =
                 (d, source) => _remoteManager?.ShouldAllowRemoteDeathSequenceDamage(d, source) ?? false;
+            // Client-side simulated AI rounds vanish quietly at end of life
+            // instead of self-destructing in synchronized max-range airbursts.
+            BulletTimeoutPatch.IsClientSimulatedAiSource = t =>
+                !session.IsHost && (_campaignEntities?.IsCampaignEntityTarget(t) ?? false);
             SortieEndPatch.IsMultiplayerSession = () => session.StateMachine.CurrentState != GameState.Disconnected;
             SortieEndPatch.IsHost = () => session.IsHost;
             SortieEndPatch.OnRequestReturnToLobby = _ => _lobby?.ReturnToLobby();
@@ -1164,6 +1208,7 @@ namespace TCAMultiplayer
             ArenaMissionRuntimePatch.SuppressNativePilotLoss = () =>
                 session.GameMode == Core.MultiplayerGameMode.CampaignPvE
                 && (_campaignPvE?.IsActive ?? false);
+            ArenaMissionRuntimePatch.IsAttritionAuthority = () => session.IsHost;
 
             // Campaign re-sortie gate: respawn allowed while the shared pilot pool lasts.
             _respawnManager.CampaignRespawnAllowed = () => _campaignPvE?.CanRespawn ?? false;
@@ -1384,9 +1429,30 @@ namespace TCAMultiplayer
 
                 float hours = _campaignPvE.MissionStartTimeHours;
                 bool timePasses = _campaignPvE.MissionTimePasses;
+
+                // Clients: use the host's current time from CampaignMissionStartPacket
+                // if available, so the briefing screen shows the same time as the host
+                // instead of the mission's designed start time (which the host has already
+                // advanced from). Prevents a jarring jump when the first snapshot arrives.
+                if (!_activeSession.IsHost && timePasses)
+                {
+                    float hostCurrentTime = _campaignPvE.GetType()
+                        .GetField("_hostCurrentTimeSeconds", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)
+                        ?.GetValue(_campaignPvE) as float? ?? 0f;
+
+                    if (hostCurrentTime > 0f)
+                    {
+                        env.SetTimeOfDaySeconds(hostCurrentTime);
+                        env.Timescale = 0f;  // Don't advance until briefing closes
+                        Log.Info(Tag, $"Campaign time-of-day applied from host: {hostCurrentTime:F1}s (timePasses={timePasses}, timescale=0)");
+                        return;
+                    }
+                }
+
+                // Host or client without host time: use mission start time
                 env.SetTimeOfDayHours(hours);
-                env.Timescale = timePasses ? 48f : 0f;
-                Log.Info(Tag, $"Campaign time-of-day applied: {hours:0.0}h (timePasses={timePasses})");
+                env.Timescale = (_activeSession?.IsHost == true && timePasses) ? 48f : 0f;
+                Log.Info(Tag, $"Campaign time-of-day applied: {hours:0.0}h (timePasses={timePasses}, timescale={env.Timescale})");
             }
             catch (System.Exception ex)
             {
@@ -1724,6 +1790,41 @@ namespace TCAMultiplayer
                 return;
             }
             _respawnScreen?.ShowSpectateOnly();
+        }
+
+        // Host rejected our respawn request (pilot pool raced to zero, stale
+        // request, etc.). Surface the reason and put a usable screen back up —
+        // the requester had already dismissed its death screen.
+        private void HandleRespawnDenied(string reason)
+        {
+            // A denial for a stale/duplicate request can trail an approved
+            // respawn; if we're already flying (or back in the lobby), drop it.
+            if (_activeSession?.StateMachine.CurrentState != GameState.Respawning)
+                return;
+
+            Log.Warning(Tag, $"Respawn denied by host: {reason}");
+            try
+            {
+                Falcon.Game2.UI.FlightMessages2.AddMessage(
+                    "Respawn denied: " + reason,
+                    Falcon.Game2.UI.FlightMessageType.Mission,
+                    Falcon.Game2.UI.FlightMessageSound.None,
+                    10f);
+            }
+            catch { }
+
+            if (_activeSession?.GameMode == Core.MultiplayerGameMode.CampaignPvE
+                && _campaignPvE != null
+                && _campaignPvE.IsActive)
+            {
+                // Back to the briefing map; the sortie button reflects the
+                // (synced) pilot pool and respawn policy.
+                HandleCampaignReSortie();
+                return;
+            }
+
+            HandleLocalDeathScreen();
+            HandleRespawnReadyScreen();
         }
 
         // Exit confirmed from the dogfight map menu — same action as the pause
@@ -2516,6 +2617,7 @@ namespace TCAMultiplayer
                 _respawnManager.OnDeathDetected -= HandleLocalDeathScreen;
                 _respawnManager.OnSpectateOnlyDeath -= HandleSpectateScreen;
                 _respawnManager.OnRespawnReady -= HandleRespawnReadyScreen;
+                _respawnManager.OnRespawnDenied -= HandleRespawnDenied;
             }
 
             UI.ScoreboardHUD.SuppressHud = null;
@@ -2552,6 +2654,7 @@ namespace TCAMultiplayer
             // Clear Harmony delegates
             DamagePatch.IsRemoteClone = null;
             DamagePatch.IsRemoteSourceTarget = null;
+            BulletTimeoutPatch.IsClientSimulatedAiSource = null;
             DamagePatch.AllowRemoteCloneNativeDamage = null;
             DamagePatch.NetworkDamageDepth = 0;
             SortieEndPatch.IsMultiplayerSession = null;
@@ -2561,6 +2664,7 @@ namespace TCAMultiplayer
             SortieEndPatch.CanEndSortie = null;
             SortieEndPatch.OnEndSortie = null;
             ArenaMissionRuntimePatch.SuppressNativePilotLoss = null;
+            ArenaMissionRuntimePatch.IsAttritionAuthority = null;
             GamePausePatch.IsMultiplayerSession = null;
             UnregisterPauseMenuInput();
             EnvironmentPatch.IsMultiplayerSession = null;

@@ -41,6 +41,16 @@ namespace TCAMultiplayer.Combat
         private int _remoteWorldDestroyDepth;
         private bool _disposed;
 
+        /// <summary>
+        /// Wired by the session layer: true when a Damageable belongs to a
+        /// campaign entity tracked by CampaignEntityStateManager. Those sync
+        /// death by exact entity ID (reliable destruction flags); they must
+        /// stay out of the fuzzy nearest-match BuildingDestroy path — when the
+        /// flag lands first, the fuzzy search skips the (already dead) intended
+        /// vehicle and kills the nearest other alive one instead.
+        /// </summary>
+        public Func<Damageable, bool> IsCampaignEntityDamageable;
+
         public ExplosionSyncSystem(
             GameSession session,
             ConnectionManager connection,
@@ -71,14 +81,41 @@ namespace TCAMultiplayer.Combat
 
         /// <summary>
         /// Called when an explosion occurs locally via GameEventBridge.
-        /// Only broadcasts if caused by the local player and not a duplicate.
+        /// Broadcasts the local player's explosions (reliable) and, on the host
+        /// only, meaningful AI explosions (unreliable, rate-capped). Never
+        /// duplicates, never small-arms fire.
         /// </summary>
         private void HandleLocalExplosion(ExplosionEventParams p)
         {
             if (_disposed || !_connection.HasSession) return;
+            // Bullet-origin explosions (impacts, flak airbursts, timeout
+            // self-destructs) never replicate: every peer simulates every
+            // gun's rounds locally, so the receiver already renders its own
+            // copy. The size heuristic below stays as a fallback for bullet
+            // explosions raised outside the patched scope.
+            if (Patches.BulletExplosionScopePatch.Active) return;
             if (p.Damage.SourceTarget == null) return;
             if (IsRemoteTarget(p.Damage.SourceTarget)) return;
             if (IsBulletExplosion(p)) return;
+
+            // Who caused it decides how (and whether) it replicates:
+            //  - the LOCAL PLAYER's explosions: reliable broadcast, from any peer
+            //    (each peer is the authority for its own weapons).
+            //  - AI explosions: HOST only (clients mirror the battle, they are
+            //    not an authority — echoing their simulated fire back caused
+            //    storms), sent UNRELIABLE and rate-capped. Gunfire/flak never
+            //    replicates: clients simulate it via the host-gated turret
+            //    flags, and reliably syncing every shell of a ground battle
+            //    clogged the channel and froze clients in VFX bursts.
+            var sourceAircraft = p.Damage.SourceTarget.GetComponentInParent<UniAircraft>();
+            bool playerCaused = sourceAircraft != null
+                && ReferenceEquals(sourceAircraft, UniAircraft.Player);
+            if (!playerCaused)
+            {
+                if (!_session.IsHost) return;
+                if (IsSmallArmsExplosion(p)) return;
+                if (!TryConsumeAiExplosionBudget()) return;
+            }
 
             var localPos = p.Explosion.Position;
             if (IsDuplicate(localPos)) return;
@@ -103,11 +140,45 @@ namespace TCAMultiplayer.Combat
 
             var payload = PacketSerializer.SerializeExplosionSync(packet);
             var data = PacketSerializer.Serialize(PacketType.ExplosionSync, payload);
-            _connection.BroadcastReliable(data);
-            Log.Debug(Tag, $"Broadcast explosion at ({absX:F1}, {absY:F1}, {absZ:F1}) r={p.Explosion.Radius:F1}");
+            if (playerCaused)
+                _connection.BroadcastReliable(data);
+            else
+                _connection.BroadcastUnreliable(data); // cosmetic — losing one is fine
+            Log.Debug(Tag, $"Broadcast explosion at ({absX:F1}, {absY:F1}, {absZ:F1}) r={p.Explosion.Radius:F1} player={playerCaused}");
 
-            if (impactSurface == 1)
+            // Craters are persistent world state; replicate the player's and
+            // large AI blasts (bombs), not every AI shell scuff.
+            if (impactSurface == 1 && (playerCaused || p.Explosion.Radius >= 25f))
                 SendCraterPacket(absX, absY, absZ, p.Explosion.Radius);
+        }
+
+        // AI gunfire/autocannon/flak — clients render these through their own
+        // (host-gated) turret simulation; replicating each round is pure spam.
+        // Meaningful AI booms (bombs, heavy shells, missile impacts the clients
+        // don't simulate) pass through.
+        private static bool IsSmallArmsExplosion(ExplosionEventParams p)
+        {
+            return p.Explosion.Radius < 15f && p.Damage.Damage < 200;
+        }
+
+        // Token bucket bounding host->clients AI explosion replication. A huge
+        // battle degrades to "some of the booms" instead of a frozen client.
+        private const float AiExplosionBudgetCapacity = 20f;
+        private const float AiExplosionBudgetRefillPerSecond = 10f;
+        private float _aiExplosionTokens = AiExplosionBudgetCapacity;
+        private float _lastAiExplosionRefillTime;
+
+        private bool TryConsumeAiExplosionBudget()
+        {
+            float now = Time.time;
+            _aiExplosionTokens = Mathf.Min(
+                AiExplosionBudgetCapacity,
+                _aiExplosionTokens + (now - _lastAiExplosionRefillTime) * AiExplosionBudgetRefillPerSecond);
+            _lastAiExplosionRefillTime = now;
+            if (_aiExplosionTokens < 1f)
+                return false;
+            _aiExplosionTokens -= 1f;
+            return true;
         }
 
         private void SendCraterPacket(double absX, double absY, double absZ, float blastRadius)
@@ -132,6 +203,10 @@ namespace TCAMultiplayer.Combat
             if (evt.Destroyed == null) return;
             if (_remoteManager.IsRemoteCloneDamageable(evt.Destroyed)) return;
             if (evt.Destroyed.GetComponentInParent<UniAircraft>() != null) return;
+            // Campaign-tracked entities sync death via reliable entity-ID
+            // flags; broadcasting them here too would race the flag on the
+            // receiver and fuzzy-match a different vehicle.
+            if (IsCampaignEntityDamageable?.Invoke(evt.Destroyed) == true) return;
 
             var sourceTarget = evt.DamageSource.SourceTarget;
             if (sourceTarget == null) return;
@@ -301,13 +376,18 @@ namespace TCAMultiplayer.Combat
         /// <summary>Spawns a pooled or loaded VFX. autoDestroyTime=0 means permanent.</summary>
         private void SpawnEffect(string effectName, Vector3 position, Quaternion rotation, float autoDestroyTime)
         {
+            PerfProbe.CountVfxSpawn();
             try
             {
-                if (Bullet2Manager.Instance != null)
+                // "Effects/..." are Resources paths, never native pooled-effect
+                // names — asking the native manager just burns a per-event
+                // Debug.LogWarning (measured 1400+/session on clients under
+                // AA fire, ~10ms per explosion with the instantiate).
+                bool isResourcePath = effectName.StartsWith("Effects/", StringComparison.OrdinalIgnoreCase);
+                if (!isResourcePath && Bullet2Manager.Instance != null)
                 {
                     Bullet2Manager.Instance.SpawnEffect(effectName, position, rotation);
-                    if (!effectName.StartsWith("Effects/", StringComparison.OrdinalIgnoreCase))
-                        return;
+                    return;
                 }
                 if (TrySpawnResourceEffect(effectName, position, rotation, autoDestroyTime))
                     return;
@@ -320,19 +400,68 @@ namespace TCAMultiplayer.Combat
             }
         }
 
+        // Resource lookups cost ~9ms each (measured via HITCH attribution);
+        // cache them per effect name. Null results are cached too so unknown
+        // names don't retry the load on every explosion.
+        private static readonly Dictionary<string, ParticleSystem> _psPrefabCache =
+            new Dictionary<string, ParticleSystem>(StringComparer.Ordinal);
+        private static readonly Dictionary<string, GameObject> _goPrefabCache =
+            new Dictionary<string, GameObject>(StringComparer.Ordinal);
+
+        // Instantiate+Destroy per explosion measured ~10ms each and hitched
+        // clients during ExplosionSync bursts; reuse a small ring of instances
+        // per effect name, native Bullet2Manager-style. Slots go null on scene
+        // unload (instances are scene objects) and are re-created on demand.
+        private const int VfxRingSize = 8;
+
+        private sealed class VfxRing
+        {
+            public readonly ParticleSystem[] Slots = new ParticleSystem[VfxRingSize];
+            public int Next;
+        }
+
+        private static readonly Dictionary<string, VfxRing> _psRings =
+            new Dictionary<string, VfxRing>(StringComparer.Ordinal);
+
         private static bool TrySpawnResourceEffect(string effectName, Vector3 position, Quaternion rotation, float autoDestroyTime)
         {
-            var psPrefab = GameData.GetResource<ParticleSystem>(effectName);
+            if (!_psPrefabCache.TryGetValue(effectName, out var psPrefab))
+            {
+                psPrefab = GameData.GetResource<ParticleSystem>(effectName);
+                _psPrefabCache[effectName] = psPrefab;
+            }
             if (psPrefab != null)
             {
-                var ps = UnityEngine.Object.Instantiate(psPrefab, position, rotation);
+                if (!_psRings.TryGetValue(effectName, out var ring))
+                {
+                    ring = new VfxRing();
+                    _psRings[effectName] = ring;
+                }
+
+                var ps = ring.Slots[ring.Next];
+                if (ps == null)
+                {
+                    ps = UnityEngine.Object.Instantiate(psPrefab, position, rotation);
+                    ring.Slots[ring.Next] = ps;
+                }
+                else
+                {
+                    ps.transform.SetPositionAndRotation(position, rotation);
+                    // Native-style restart: deactivate/reactivate resets the
+                    // system even if the slot is still mid-playback.
+                    ps.gameObject.SetActive(false);
+                    ps.gameObject.SetActive(true);
+                }
                 ps.Play();
-                if (autoDestroyTime > 0f)
-                    UnityEngine.Object.Destroy(ps.gameObject, autoDestroyTime);
+                ring.Next = (ring.Next + 1) % VfxRingSize;
                 return true;
             }
 
-            var prefab = GameData.GetResource(effectName);
+            if (!_goPrefabCache.TryGetValue(effectName, out var prefab))
+            {
+                prefab = GameData.GetResource(effectName);
+                _goPrefabCache[effectName] = prefab;
+            }
             if (prefab != null)
             {
                 var go = UnityEngine.Object.Instantiate(prefab, position, rotation);
@@ -488,11 +617,12 @@ namespace TCAMultiplayer.Combat
                 b => b != null && !b.IsDestroyed, b => b.transform.position, b => b.name);
         }
 
-        private static JVehicle2 FindBestVehicle(BuildingDestroyPacket packet, Vector3 expectedPosition)
+        private JVehicle2 FindBestVehicle(BuildingDestroyPacket packet, Vector3 expectedPosition)
         {
             var vehicles = UnityEngine.Object.FindObjectsByType<JVehicle2>(FindObjectsSortMode.None);
             return FindNearest(vehicles, expectedPosition, packet.ObjectName,
-                v => v != null && v.Target != null && !v.Target.IsDestroyed,
+                v => v != null && v.Target != null && !v.Target.IsDestroyed
+                     && !(v.Damage != null && IsCampaignEntityDamageable?.Invoke(v.Damage) == true),
                 v => v.transform.position,
                 v => v.name);
         }
@@ -509,6 +639,7 @@ namespace TCAMultiplayer.Combat
                 if (damageable == null || damageable.IsDestroyed) continue;
                 if (_remoteManager.IsRemoteCloneDamageable(damageable)) continue;
                 if (damageable.GetComponentInParent<UniAircraft>() != null) continue;
+                if (IsCampaignEntityDamageable?.Invoke(damageable) == true) continue;
                 if (!TargetTypeMatches(packet.TargetType, damageable.Target)) continue;
 
                 float score = ScoreCandidate(damageable.transform.position, expectedPosition, damageable.name, packet.ObjectName);

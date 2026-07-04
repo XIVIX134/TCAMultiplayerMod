@@ -58,6 +58,12 @@ namespace TCAMultiplayer.Core
         public int MaxPlayersTotal { get; set; } = 8;
         public int TeamCount { get; set; } = 2;
         public CampaignMissionSelection CampaignMission { get; set; } = CampaignMissionSelection.Empty;
+        /// <summary>
+        /// Host's Campaign PvE respawn policy, synced to clients via lobby
+        /// state. Clients must NOT read their own HostCampaignRespawn config —
+        /// that's the policy they'd apply when hosting, not this session's.
+        /// </summary>
+        public bool CampaignRespawnEnabled { get; set; } = true;
         public string CampaignDisplayName { get; set; } = "";
         public string CampaignMissionDisplayName { get; set; } = "";
         public string CampaignArenaDisplayName { get; set; } = "";

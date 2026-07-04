@@ -93,6 +93,7 @@ namespace TCAMultiplayer.Protocol
         CampaignEntityState = 91,         // Host-owned AI/entity state
         CampaignEndSortie = 92,           // A player voluntarily ended their sortie (despawn clone, no death/pilot cost)
         PerfReport = 93,                  // Client -> host: compact FPS/perf report (diagnostics)
+        RespawnDenied = 94,               // Host -> client: respawn request rejected (reason)
 
         // ── Utility ──────────────────────────────────────────────────
         Ping = 100,

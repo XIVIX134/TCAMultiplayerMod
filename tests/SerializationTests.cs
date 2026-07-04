@@ -1960,6 +1960,75 @@ namespace TCAMultiplayer.Tests
             Assert.AreEqual(original.Timestamp, result.Timestamp, 0.001f);
             Assert.IsTrue(result.IsAlive);
             Assert.IsTrue(result.Destroyed);
+            Assert.IsNull(result.Turrets);
+        }
+
+        [Test]
+        public void CampaignEntityState_TurretAim_Roundtrip()
+        {
+            var original = new CampaignEntityStatePacket
+            {
+                EntityId = 7,
+                EntityType = CampaignEntityStatePacket.EntityTypeVehicle,
+                DataName = "ShilkaM1",
+                RotW = 1f,
+                IsAlive = true,
+                Turrets = new[]
+                {
+                    new TurretAimState
+                    {
+                        Flags = TurretAimState.FlagEngaged | TurretAimState.FlagFiring | TurretAimState.FlagAirTarget,
+                        AimOffsetX = 150.5f,
+                        AimOffsetY = 820f,
+                        AimOffsetZ = -44.25f,
+                        AimVelX = -120f,
+                        AimVelY = 3.5f,
+                        AimVelZ = 88f
+                    },
+                    // Idle turret: one flag byte, no aim payload.
+                    new TurretAimState()
+                }
+            };
+
+            var result = PacketSerializer.DeserializeCampaignEntityState(
+                PacketSerializer.SerializeCampaignEntityState(original));
+
+            Assert.IsNotNull(result.Turrets);
+            Assert.AreEqual(2, result.Turrets.Length);
+            Assert.IsTrue(result.Turrets[0].IsEngaged);
+            Assert.IsTrue(result.Turrets[0].IsFiring);
+            Assert.IsTrue(result.Turrets[0].IsAirTarget);
+            Assert.AreEqual(150.5f, result.Turrets[0].AimOffsetX, 0.001f);
+            Assert.AreEqual(820f, result.Turrets[0].AimOffsetY, 0.001f);
+            Assert.AreEqual(-44.25f, result.Turrets[0].AimOffsetZ, 0.001f);
+            Assert.AreEqual(-120f, result.Turrets[0].AimVelX, 0.001f);
+            Assert.AreEqual(88f, result.Turrets[0].AimVelZ, 0.001f);
+            Assert.IsFalse(result.Turrets[1].IsEngaged);
+            Assert.IsFalse(result.Turrets[1].IsFiring);
+        }
+
+        [Test]
+        public void CampaignEntityState_WithoutTurretBlock_Tolerated()
+        {
+            // Packets from builds prior to the turret-aim block simply end
+            // after Destroyed — the deserializer must not throw or truncate.
+            var original = new CampaignEntityStatePacket
+            {
+                EntityId = 9,
+                EntityType = CampaignEntityStatePacket.EntityTypeVehicle,
+                DataName = "T72A",
+                RotW = 1f,
+                IsAlive = true
+            };
+            var full = PacketSerializer.SerializeCampaignEntityState(original);
+            var legacy = new byte[full.Length - 1]; // strip the turret count byte
+            Array.Copy(full, legacy, legacy.Length);
+
+            var result = PacketSerializer.DeserializeCampaignEntityState(legacy);
+
+            Assert.AreEqual(9u, result.EntityId);
+            Assert.IsTrue(result.IsAlive);
+            Assert.IsNull(result.Turrets);
         }
 
         [Test]

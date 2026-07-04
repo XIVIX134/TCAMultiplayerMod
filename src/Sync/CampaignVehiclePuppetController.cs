@@ -1,9 +1,12 @@
 using System;
 using UnityEngine;
 using Falcon.Targeting;
+using Falcon.Utilities;
 using Falcon.Vehicles;
+using Falcon.Weapons;
 using TCAMultiplayer.Core;
 using TCAMultiplayer.Game;
+using TCAMultiplayer.Protocol;
 
 namespace TCAMultiplayer.Sync
 {
@@ -23,11 +26,25 @@ namespace TCAMultiplayer.Sync
         private Vector3 _lastVelocity;
         private float _lastErrorTime;
 
+        // Latest host-authoritative per-turret aim/fire state (latest-wins;
+        // the native traverse/elevation speed limits below smooth it out).
+        private TurretAimState[] _turretStates;
+        // Shadows of Turret2's private Azimuth/Elevation — we are the only
+        // driver of the puppet's rotators, so these stay authoritative.
+        private float[] _shadowAzimuth;
+        private float[] _shadowElevation;
+        private float[] _errorSeeds;
+
         public void Initialize(InterpolationBuffer buffer, FloatingOriginService originService)
         {
             _buffer = buffer ?? throw new ArgumentNullException(nameof(buffer));
+            // Re-initializing (e.g. re-binding an entity to the same vehicle)
+            // must not double-subscribe the origin-shift handler.
+            if (_originService != null)
+                _originService.OriginShifted -= HandleOriginShift;
             _originService = originService ?? throw new ArgumentNullException(nameof(originService));
             _originService.OriginShifted += HandleOriginShift;
+            enabled = true;
 
             _vehicle = GetComponent<JVehicle2>() ?? GetComponentInChildren<JVehicle2>(true);
             _rb = GetComponent<Rigidbody>() ?? GetComponentInChildren<Rigidbody>(true);
@@ -42,6 +59,12 @@ namespace TCAMultiplayer.Sync
             }
         }
 
+        /// <summary>Latest per-turret aim from the host's vehicle state packet.</summary>
+        public void SetTurretStates(TurretAimState[] states)
+        {
+            _turretStates = states;
+        }
+
         public void StopForDestruction()
         {
             enabled = false;
@@ -53,6 +76,19 @@ namespace TCAMultiplayer.Sync
         }
 
         private void FixedUpdate()
+        {
+            long probeStart = PerfProbe.Begin();
+            try
+            {
+                FixedUpdateCore();
+            }
+            finally
+            {
+                PerfProbe.EndPuppetVehicle(probeStart);
+            }
+        }
+
+        private void FixedUpdateCore()
         {
             if (_buffer == null || _originService == null || _vehicle == null)
                 return;
@@ -74,7 +110,14 @@ namespace TCAMultiplayer.Sync
             }
 
             UpdateNativeReadModels(position, sample);
-            TickTurrets();
+
+            // Host-authoritative fire: never run Turret2.Update here — its
+            // autonomous loop (own target acquisition, random aim delays,
+            // Perlin error seeds) made every client fight its own private
+            // ground war. Instead mirror the host's synced per-turret aim and
+            // firing state through the native gun so tracers, muzzle flash,
+            // sounds and ballistics all match the host's battle.
+            DriveTurrets();
         }
 
         private void UpdateNativeReadModels(Vector3 position, InterpolationSample sample)
@@ -105,24 +148,163 @@ namespace TCAMultiplayer.Sync
             }
         }
 
-        private void TickTurrets()
+        private void DriveTurrets()
         {
-            try
+            var turrets = _vehicle.Turrets;
+            if (turrets == null || turrets.Count == 0)
+                return;
+
+            if (_shadowAzimuth == null || _shadowAzimuth.Length < turrets.Count)
             {
-                if (_vehicle.Turrets == null)
-                    return;
-                float dt = Time.fixedDeltaTime > 0f ? Time.fixedDeltaTime : Time.deltaTime;
-                foreach (var turret in _vehicle.Turrets)
-                    turret?.Update(dt);
+                _shadowAzimuth = new float[turrets.Count];
+                _shadowElevation = new float[turrets.Count];
+                _errorSeeds = new float[turrets.Count];
+                for (int i = 0; i < turrets.Count; i++)
+                    _errorSeeds[i] = UnityEngine.Random.Range(0f, 1000f);
             }
-            catch (Exception ex)
+
+            float dt = Time.fixedDeltaTime > 0f ? Time.fixedDeltaTime : Time.deltaTime;
+            for (int i = 0; i < turrets.Count; i++)
             {
-                if (Time.time - _lastErrorTime > 30f)
+                var turret = turrets[i];
+                if (turret == null || turret.Parent == null
+                    || turret.RotatorAzimuth == null || turret.RotatorElevation == null)
+                    continue;
+
+                var aim = (_turretStates != null && i < _turretStates.Length)
+                    ? _turretStates[i]
+                    : default(TurretAimState);
+                try
                 {
-                    _lastErrorTime = Time.time;
-                    Log.Warning(Tag, $"Vehicle puppet turret update failed: {ex.Message}");
+                    DriveTurret(turret, aim, i, dt);
+                }
+                catch (Exception ex)
+                {
+                    if (Time.time - _lastErrorTime > 30f)
+                    {
+                        _lastErrorTime = Time.time;
+                        Log.Warning(Tag, $"Vehicle puppet turret drive failed: {ex.Message}");
+                    }
                 }
             }
+        }
+
+        // Mirrors the aiming/firing half of native Turret2.Update, minus target
+        // acquisition and the random on-target delays — engagement and firing
+        // decisions come from the host.
+        private void DriveTurret(Turret2 turret, TurretAimState aim, int index, float dt)
+        {
+            var gun = turret.Gun;
+            var motion = turret.Data.Motion;
+
+            if (!aim.IsEngaged)
+            {
+                // Native idle branch: slew back to rest, wind the gun down.
+                _shadowAzimuth[index] = Mathf.MoveTowardsAngle(_shadowAzimuth[index], 0f, motion.TraverseSpeed * dt);
+                _shadowElevation[index] = Mathf.MoveTowardsAngle(_shadowElevation[index], 0f, motion.ElevationSpeed * dt);
+                turret.RotatorAzimuth.localRotation = Quaternion.AngleAxis(_shadowAzimuth[index], Vector3.up);
+                turret.RotatorElevation.localRotation = Quaternion.AngleAxis(-_shadowElevation[index], Vector3.right);
+                if (gun != null)
+                {
+                    gun.IsFiring = false;
+                    gun.Update(Time.timeAsDouble, dt);
+                }
+                return;
+            }
+
+            Vector3 aimTarget = transform.position
+                + new Vector3(aim.AimOffsetX, aim.AimOffsetY, aim.AimOffsetZ);
+            Vector3 aimVelocity = new Vector3(aim.AimVelX, aim.AimVelY, aim.AimVelZ);
+
+            // Native air-target wobble, with a local seed: the error magnitude
+            // matches the host's so AAA sprays around the target instead of
+            // converging with impossible accuracy.
+            if (aim.IsAirTarget && !turret.Data.Error.HasNoError())
+            {
+                Vector3 noise = Perlin.NoiseVec3(_errorSeeds[index], Time.time * turret.Data.Error.OffsetSpeed);
+                float error = Maths.Remap(
+                    value: Vector3.Distance(aimTarget, turret.Parent.position) - turret.Data.Error.EffectiveRange,
+                    fromLow: turret.Data.Error.EffectiveRange,
+                    fromHigh: turret.Data.Error.FalloffRange,
+                    toLow: 0f,
+                    toHigh: turret.Data.Error.FalloffError);
+                aimTarget += noise * error;
+            }
+
+            Vector3 aimPoint = gun != null
+                ? CalculateBallisticAimPoint(gun, aimTarget, aimVelocity)
+                : aimTarget;
+            if (aim.IsAirTarget)
+            {
+                float terrainHeight = TerrainTools.GetTerrainHeightAtPosition(aimPoint);
+                aimPoint.y = Mathf.Max(terrainHeight + turret.Data.Error.MinHeight, aimPoint.y);
+            }
+
+            // Native traverse/elevation drive (Turret2.Update aiming block).
+            Vector3 up = turret.Parent.up;
+            Vector3 flat = Vector3.ProjectOnPlane(aimPoint - turret.RotatorElevation.position, up);
+            if (motion.IsTraverseLimited)
+            {
+                float azimuth = Vector3.SignedAngle(turret.Parent.forward, flat, up);
+                azimuth = Mathf.Clamp(azimuth, 0f - motion.LeftLimit, motion.RightLimit);
+                _shadowAzimuth[index] = Mathf.MoveTowards(_shadowAzimuth[index], azimuth, motion.TraverseSpeed * dt);
+                turret.RotatorAzimuth.localRotation = Quaternion.AngleAxis(_shadowAzimuth[index], Vector3.up);
+            }
+            else
+            {
+                turret.RotatorAzimuth.rotation = Quaternion.RotateTowards(
+                    Quaternion.LookRotation(turret.RotatorAzimuth.forward, up),
+                    Quaternion.LookRotation(flat, up),
+                    motion.TraverseSpeed * dt);
+                _shadowAzimuth[index] = Vector3.SignedAngle(turret.Parent.forward, flat, up);
+            }
+
+            Vector3 localDir = turret.RotatorAzimuth.InverseTransformDirection(aimPoint - turret.RotatorElevation.position);
+            float elevation = Vector3.Angle(Vector3.ProjectOnPlane(localDir, Vector3.up), localDir)
+                * Mathf.Sign(localDir.y);
+            elevation = Mathf.Clamp(elevation, 0f - motion.Depression, motion.Elevation);
+            _shadowElevation[index] = Mathf.MoveTowards(_shadowElevation[index], elevation, motion.ElevationSpeed * dt);
+            turret.RotatorElevation.localRotation = Quaternion.AngleAxis(0f - _shadowElevation[index], Vector3.right);
+
+            if (gun == null)
+                return;
+
+            // Puppet guns are cosmetic — keep them fed so they never run dry
+            // ahead of the host's real ones.
+            if (gun.UseAmmo && gun.Ammo <= 0)
+                gun.Reload();
+
+            gun.UseAimAssist = true;
+            gun.AimAssistAngle = 2.5f;
+            Vector3 burstPosition = aimTarget;
+            if (turret.Data.Firing.UseTimedFuze)
+            {
+                float timeToImpact = gun.GetTimeToImpactPosition(gun.GetFirePoint().position, aimTarget);
+                burstPosition += aimVelocity * timeToImpact;
+            }
+            gun.SetAimPosition(aimPoint, burstPosition);
+            gun.IsFiring = aim.IsFiring;
+            gun.Update(Time.timeAsDouble, dt);
+        }
+
+        // Native Turret2.CalculateBallisticAimPoint (private) replicated with
+        // the same public GunCalculator math; Update always requests low angle.
+        private static Vector3 CalculateBallisticAimPoint(Gun2 gun, Vector3 aimTarget, Vector3 aimVelocity)
+        {
+            Vector3 firePos = gun.GetFirePoint().position;
+            Vector3 lead = GunCalculator.ComputeGunLead(
+                aimTarget, aimVelocity, firePos, Vector3.zero, gun.GunData.Gun.MuzzleVelocity);
+            float bulletGravity = gun.AmmoBelt.PeekNextBullet().Gravity;
+            if (bulletGravity > 0f)
+            {
+                var (solutions, lowAngle, _) = GunCalculator.GetBallisticAngle(
+                    firePos, gun.GunData.Gun.MuzzleVelocity, lead,
+                    Mathf.Abs(bulletGravity * Physics.gravity.y));
+                if (solutions == 0)
+                    return lead;
+                return firePos + lowAngle;
+            }
+            return lead;
         }
 
         private void HandleOriginShift(Vector3 shiftAmount)

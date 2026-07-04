@@ -30,6 +30,17 @@ namespace TCAMultiplayer.Patches
         /// <summary>Set by the session layer: true while running MP Campaign PvE.</summary>
         public static Func<bool> SuppressNativePilotLoss;
 
+        /// <summary>
+        /// Set by the session layer: true when this peer owns ticket attrition
+        /// (the host). Clients must not compute attrition from their local
+        /// mirror of the battle — puppet deaths, replicated building kills and
+        /// locally-simulated AI fire would decrement tickets the host never
+        /// confirmed ("attrition going down on the client but not the host").
+        /// Client tickets come only from host CampaignAttritionEvent packets
+        /// and runtime snapshots.
+        /// </summary>
+        public static Func<bool> IsAttritionAuthority;
+
         private static readonly MethodInfo ApplyTicketDamage =
             AccessTools.Method(typeof(ArenaMissionRuntime), "ApplyTicketDamageFromDestruction");
 
@@ -45,10 +56,15 @@ namespace TCAMultiplayer.Patches
             if (__instance.MissionData == null)
                 return false;
 
-            // Co-op: the mod owns the pilot pool. Run only the ticket-attrition
-            // half of the native handler; skip the pilot decrement + native fail.
-            try { ApplyTicketDamage?.Invoke(__instance, new object[] { destroyedEvent }); }
-            catch (Exception ex) { Log.Warning("CAMPAIGN-PVE", $"native ticket damage failed: {ex.Message}"); }
+            // Co-op: the mod owns the pilot pool. On the host, run only the
+            // ticket-attrition half of the native handler; skip the pilot
+            // decrement + native fail. Clients skip both halves — their
+            // tickets are set from host packets.
+            if (IsAttritionAuthority?.Invoke() == true)
+            {
+                try { ApplyTicketDamage?.Invoke(__instance, new object[] { destroyedEvent }); }
+                catch (Exception ex) { Log.Warning("CAMPAIGN-PVE", $"native ticket damage failed: {ex.Message}"); }
+            }
             return false; // skip the original (no native pilot decrement / fail)
         }
     }

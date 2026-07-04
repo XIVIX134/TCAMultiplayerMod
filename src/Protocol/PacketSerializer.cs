@@ -984,13 +984,14 @@ namespace TCAMultiplayer.Protocol
                 w.Write(packet.RecommendedAmmoBelt ?? "");
                 w.Write(packet.StartTimeHours);
                 w.Write(packet.TimePasses);
+                w.Write(packet.CurrentTimeSeconds);
                 return ms.ToArray();
             }
         }
 
         public static CampaignMissionStartPacket DeserializeCampaignMissionStart(byte[] data)
         {
-            return SafeRead(data, 14, nameof(CampaignMissionStartPacket), r => new CampaignMissionStartPacket
+            return SafeRead(data, 15, nameof(CampaignMissionStartPacket), r => new CampaignMissionStartPacket
             {
                 CampaignName = r.ReadString(),
                 CampaignMissionName = r.ReadString(),
@@ -1002,7 +1003,8 @@ namespace TCAMultiplayer.Protocol
                 RecommendedLoadout = r.ReadString(),
                 RecommendedAmmoBelt = r.ReadString(),
                 StartTimeHours = r.ReadSingle(),
-                TimePasses = r.ReadBoolean()
+                TimePasses = r.ReadBoolean(),
+                CurrentTimeSeconds = r.ReadSingle()
             });
         }
 
@@ -1017,6 +1019,7 @@ namespace TCAMultiplayer.Protocol
                 w.Write(packet.PilotsAvailable);
                 w.Write(packet.IsMissionComplete);
                 w.Write(packet.CompletionReason);
+                w.Write(packet.CurrentTimeSeconds);
 
                 var objectives = packet.Objectives ?? Array.Empty<CampaignObjectiveState>();
                 int objectiveCount = Math.Min(objectives.Length, MaxCampaignObjectiveCount);
@@ -1058,7 +1061,8 @@ namespace TCAMultiplayer.Protocol
                     TicketsRed = r.ReadInt32(),
                     PilotsAvailable = r.ReadInt32(),
                     IsMissionComplete = r.ReadBoolean(),
-                    CompletionReason = r.ReadByte()
+                    CompletionReason = r.ReadByte(),
+                    CurrentTimeSeconds = r.ReadSingle()
                 };
 
                 int objectiveCount = r.ReadInt32();
@@ -1249,6 +1253,23 @@ namespace TCAMultiplayer.Protocol
                 w.Write(packet.Timestamp);
                 w.Write(packet.IsAlive);
                 w.Write(packet.Destroyed);
+
+                int turretCount = packet.Turrets?.Length ?? 0;
+                if (turretCount > byte.MaxValue) turretCount = byte.MaxValue;
+                w.Write((byte)turretCount);
+                for (int i = 0; i < turretCount; i++)
+                {
+                    var turret = packet.Turrets[i];
+                    w.Write(turret.Flags);
+                    if (!turret.IsEngaged)
+                        continue;
+                    w.Write(turret.AimOffsetX);
+                    w.Write(turret.AimOffsetY);
+                    w.Write(turret.AimOffsetZ);
+                    w.Write(turret.AimVelX);
+                    w.Write(turret.AimVelY);
+                    w.Write(turret.AimVelZ);
+                }
                 return ms.ToArray();
             }
         }
@@ -1279,8 +1300,37 @@ namespace TCAMultiplayer.Protocol
                 Flags = r.ReadByte(),
                 Timestamp = r.ReadSingle(),
                 IsAlive = r.ReadBoolean(),
-                Destroyed = r.ReadBoolean()
+                Destroyed = r.ReadBoolean(),
+                Turrets = ReadTurretAimStates(r)
             });
+        }
+
+        private static TurretAimState[] ReadTurretAimStates(BinaryReader r)
+        {
+            // Trailing block added in 0.4.0; tolerate older packets without it.
+            if (r.BaseStream.Position >= r.BaseStream.Length)
+                return null;
+
+            int count = r.ReadByte();
+            if (count == 0)
+                return null;
+
+            var turrets = new TurretAimState[count];
+            for (int i = 0; i < count; i++)
+            {
+                var turret = new TurretAimState { Flags = r.ReadByte() };
+                if (turret.IsEngaged)
+                {
+                    turret.AimOffsetX = r.ReadSingle();
+                    turret.AimOffsetY = r.ReadSingle();
+                    turret.AimOffsetZ = r.ReadSingle();
+                    turret.AimVelX = r.ReadSingle();
+                    turret.AimVelY = r.ReadSingle();
+                    turret.AimVelZ = r.ReadSingle();
+                }
+                turrets[i] = turret;
+            }
+            return turrets;
         }
 
         // ═══════════════════════════════════════════════════════════
@@ -1353,6 +1403,7 @@ namespace TCAMultiplayer.Protocol
                 w.Write(packet.CampaignMissionDisplayName ?? "");
                 w.Write(packet.ArenaMissionDisplayName ?? "");
                 w.Write(packet.CampaignAllowCustomLoadouts);
+                w.Write(packet.CampaignRespawnEnabled);
 
                 return ms.ToArray();
             }
@@ -1465,6 +1516,8 @@ namespace TCAMultiplayer.Protocol
                     packet.ArenaMissionDisplayName = r.ReadString();
                 if (r.BaseStream.Position < r.BaseStream.Length)
                     packet.CampaignAllowCustomLoadouts = r.ReadBoolean();
+                if (r.BaseStream.Position < r.BaseStream.Length)
+                    packet.CampaignRespawnEnabled = r.ReadBoolean();
 
                 return packet;
             });
@@ -1731,6 +1784,27 @@ namespace TCAMultiplayer.Protocol
             return SafeRead(data, 8, nameof(LobbyRespawnRequestPacket), r => new LobbyRespawnRequestPacket
             {
                 PeerId = r.ReadUInt64()
+            });
+        }
+
+        public static byte[] SerializeRespawnDenied(RespawnDeniedPacket packet)
+        {
+            using (var ms = new MemoryStream())
+            using (var w = new BinaryWriter(ms))
+            {
+                w.Write(packet.PeerId);
+                w.Write(packet.Reason ?? "");
+                return ms.ToArray();
+            }
+        }
+
+        public static RespawnDeniedPacket DeserializeRespawnDenied(byte[] data)
+        {
+            // PeerId(8) + str(1+) = 9
+            return SafeRead(data, 9, nameof(RespawnDeniedPacket), r => new RespawnDeniedPacket
+            {
+                PeerId = r.ReadUInt64(),
+                Reason = r.ReadString()
             });
         }
 

@@ -43,6 +43,7 @@ namespace TCAMultiplayer.Core
         public static ConfigEntry<bool> HostAircraftCollisions { get; private set; }
         public static ConfigEntry<bool> HostCampaignCustomLoadouts { get; private set; }
         public static ConfigEntry<bool> HostCampaignRespawn { get; private set; }
+        public static ConfigEntry<bool> DeepProfiler { get; private set; }
         public static ConfigEntry<int> HostMaxPlayersTotal { get; private set; }
         public static ConfigEntry<int> HostGameMode { get; private set; }
         public static ConfigEntry<int> HostTeamCount { get; private set; }
@@ -123,6 +124,7 @@ namespace TCAMultiplayer.Core
             HostTeamCount           = config.Bind("Host", "TeamCount", 2, "Number of teams for Team Dogfight. Valid range: 2-4.");
             HostSteamLobbyType      = config.Bind("Host", "SteamLobbyType", "Public", "Steam lobby visibility: Public or FriendsOnly");
             HostCheckMods            = config.Bind("Host", "CheckMods", true, "Verify clients have matching mods before they can ready up.");
+            DeepProfiler             = config.Bind("Diagnostics", "DeepProfiler", true, "Deep [PERF] profiler: per-packet-type handler timing, FixedUpdate/puppet/bullet-sim load, sim-vs-render frame segments, and HITCH attribution lines for frames over 150 ms.");
 
             // Logging verbosity
             VerboseAll            = config.Bind("Logging", "VerboseAll", true, "Enable verbose logs across the mod.");

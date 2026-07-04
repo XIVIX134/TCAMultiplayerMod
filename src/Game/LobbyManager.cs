@@ -535,6 +535,7 @@ namespace TCAMultiplayer.Game
             _session.SpawnType = FromWire(pkt.SpawnType);
             _session.AircraftCollisionsEnabled = pkt.AircraftCollisionsEnabled;
             _session.CampaignAllowCustomLoadouts = pkt.CampaignAllowCustomLoadouts;
+            _session.CampaignRespawnEnabled = pkt.CampaignRespawnEnabled;
             _session.TimeOfDay = FromWire(pkt.TimeOfDay);
             _session.GameMode = FromWire(pkt.GameMode);
             _session.MaxPlayersTotal = GameSession.ClampMaxPlayersTotal(pkt.MaxPlayersTotal);
@@ -1189,6 +1190,28 @@ namespace TCAMultiplayer.Game
                 new LobbySpawnSettingsPacket { SpawnType = ToWire(_session.SpawnType), MapName = _session.MapName }));
         }
 
+        /// <summary>
+        /// Host-side, after restoring lobby settings from config: a lobby that
+        /// comes up in Campaign PvE must have a real mission selected. The
+        /// mission dropdown displays the first mission by default, so an empty
+        /// session selection both lied to the host and blocked START GAME.
+        /// </summary>
+        public void EnsureCampaignDefaultsForRestoredLobby()
+        {
+            if (!_session.IsHost || _session.GameMode != Core.MultiplayerGameMode.CampaignPvE)
+                return;
+            try
+            {
+                var descriptor = EnsureCampaignMissionSelected();
+                if (descriptor != null)
+                    Log.Info(Tag, $"Campaign lobby restored; mission defaulted to {descriptor.CampaignDisplayName}/{descriptor.MissionDisplayName}");
+            }
+            catch (Exception ex)
+            {
+                Log.Warning(Tag, $"Could not default the campaign mission: {ex.Message}");
+            }
+        }
+
         private CampaignMissionDescriptor EnsureCampaignMissionSelected()
         {
             var previous = _session.CampaignMission;
@@ -1477,6 +1500,9 @@ namespace TCAMultiplayer.Game
                     IsModSyncing = p.IsModSyncing,
                     HasModCompatibilityState = true
                 };
+            // The host's respawn policy lives in its config; mirror it into the
+            // session so local logic and the broadcast read the same value.
+            _session.CampaignRespawnEnabled = ModConfig.HostCampaignRespawn?.Value ?? true;
             var state = _session.StateMachine.CurrentState;
             var pkt = new LobbyStatePacket
             {
@@ -1486,6 +1512,7 @@ namespace TCAMultiplayer.Game
                 GameLoading = state == GameState.Loading,
                 AircraftCollisionsEnabled = _session.AircraftCollisionsEnabled,
                 CampaignAllowCustomLoadouts = _session.CampaignAllowCustomLoadouts,
+                CampaignRespawnEnabled = _session.CampaignRespawnEnabled,
                 TimeOfDay = ToWire(_session.TimeOfDay),
                 GameMode = ToWire(_session.GameMode),
                 MaxPlayersTotal = _session.MaxPlayersTotal,
@@ -1584,6 +1611,7 @@ namespace TCAMultiplayer.Game
             hash = hash * 31 + _session.TeamCount;
             hash = hash * 31 + (_session.AircraftCollisionsEnabled ? 1 : 0);
             hash = hash * 31 + (_session.CampaignAllowCustomLoadouts ? 1 : 0);
+            hash = hash * 31 + (_session.CampaignRespawnEnabled ? 1 : 0);
             hash = hash * 31 + (_session.CampaignMission.CampaignName?.GetHashCode() ?? 0);
             hash = hash * 31 + (_session.CampaignMission.CampaignMissionName?.GetHashCode() ?? 0);
             hash = hash * 31 + (_session.CampaignMission.ArenaMissionName?.GetHashCode() ?? 0);

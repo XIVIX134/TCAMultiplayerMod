@@ -4,7 +4,6 @@ using System.IO;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
-using System.Text.RegularExpressions;
 using BepInEx;
 using Falcon;
 using TCAMultiplayer.Core;
@@ -18,7 +17,7 @@ namespace TCAMultiplayer.Compatibility
     public sealed class ModFileManifest
     {
         private const string Tag = "MOD-FILES";
-        private const int FormatVersion = 2;
+        private const int FormatVersion = 3;
         private const int MinSupportedFormatVersion = 1;
         private const string PackageMagic = "TCAMP_MOD_SYNC";
         private const string ModLoadOrderFileName = "ModLoadOrder.json";
@@ -71,6 +70,14 @@ namespace TCAMultiplayer.Compatibility
         public List<ModFileEntry> Files { get; } = new List<ModFileEntry>();
         public string RootLabel { get; private set; } = "Mods";
 
+        /// <summary>
+        /// Top-level mod folder → whether that mod is enabled (format v3).
+        /// Identical files on disk are still a real mismatch if the game skips
+        /// loading them, so verification compares enabled state for shared mods.
+        /// </summary>
+        public Dictionary<string, bool> EnabledModsByFolder { get; } =
+            new Dictionary<string, bool>(StringComparer.Ordinal);
+
         public string ManifestHash => ComputeManifestHash(Serialize());
 
         public static string ModsRoot => GetModsRoot();
@@ -108,6 +115,7 @@ namespace TCAMultiplayer.Compatibility
 
             AddExternalModSources(manifest, seenPaths, rootFull, suppressedExternalDestinations);
             AddModLoadOrder(manifest, seenPaths);
+            CollectEnabledModStates(manifest, rootFull, suppressedExternalDestinations);
 
             manifest.Files.Sort((a, b) => string.CompareOrdinal(a.Path, b.Path));
             Log.Info(Tag, $"Collected {manifest.Files.Count} mod files from {root ?? "(unknown)"}");
@@ -177,6 +185,75 @@ namespace TCAMultiplayer.Compatibility
             }
         }
 
+        // Record whether each top-level mod folder is enabled so verification
+        // can catch a client that has the host's files on disk but the mod
+        // switched off in ModLoadOrder.json — same bytes, different loaded data.
+        private static void CollectEnabledModStates(
+            ModFileManifest manifest,
+            string modsRootFull,
+            ISet<string> suppressedExternalDestinations)
+        {
+            var folders = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var file in manifest.Files)
+            {
+                string topFolder = GetTopLevelManifestFolder(file.Path);
+                if (!string.IsNullOrWhiteSpace(topFolder))
+                    folders.Add(topFolder);
+            }
+            if (folders.Count == 0)
+                return;
+
+            TryReadModLoadOrder(ModLoadOrderPath, out var loadOrder);
+
+            // External (Workshop) sources are pre-filtered to enabled mods.
+            var externalFolders = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var source in ResolveExternalModSourcesSafely(modsRootFull))
+            {
+                if (source == null || string.IsNullOrWhiteSpace(source.DestinationFolder))
+                    continue;
+                string destination = NormalizeManifestPath(source.DestinationFolder);
+                if (suppressedExternalDestinations != null
+                    && suppressedExternalDestinations.Contains(destination))
+                {
+                    continue;
+                }
+                externalFolders.Add(destination);
+            }
+
+            foreach (string folder in folders)
+            {
+                if (externalFolders.Contains(folder))
+                {
+                    manifest.EnabledModsByFolder[folder] = true;
+                    continue;
+                }
+                if (string.IsNullOrWhiteSpace(modsRootFull))
+                    continue;
+
+                string name;
+                try
+                {
+                    string modDefinitionPath = ResolveModsSafePath(modsRootFull, folder + "/Mod.json");
+                    if (!File.Exists(modDefinitionPath)
+                        || !TryReadJsonStringProperty(File.ReadAllText(modDefinitionPath), "Name", out name)
+                        || string.IsNullOrWhiteSpace(name))
+                    {
+                        continue;
+                    }
+                }
+                catch
+                {
+                    continue;
+                }
+
+                var entry = loadOrder.Mods
+                    .FirstOrDefault(mod => mod != null && string.Equals(mod.Name, name, StringComparison.Ordinal));
+                // The game treats a mod missing from ModLoadOrder.json as
+                // enabled (it appends an enabled entry on the next load).
+                manifest.EnabledModsByFolder[folder] = entry == null || entry.IsEnabled;
+            }
+        }
+
         public byte[] Serialize()
         {
             using (var ms = new MemoryStream())
@@ -191,6 +268,14 @@ namespace TCAMultiplayer.Compatibility
                     w.Write(file.Sha256 ?? "");
                     w.Write(file.Size);
                     w.Write(file.SyncAllowed);
+                }
+
+                // v3: per-mod enabled states, sorted for a stable manifest hash.
+                w.Write(EnabledModsByFolder.Count);
+                foreach (var kvp in EnabledModsByFolder.OrderBy(k => k.Key, StringComparer.Ordinal))
+                {
+                    w.Write(kvp.Key);
+                    w.Write(kvp.Value);
                 }
                 return ms.ToArray();
             }
@@ -230,6 +315,21 @@ namespace TCAMultiplayer.Compatibility
                         Size = size,
                         SyncAllowed = syncAllowed && IsAllowedSyncPath(path, size)
                     });
+                }
+
+                if (version >= 3)
+                {
+                    int modCount = r.ReadInt32();
+                    if (modCount < 0 || modCount > MaxManifestEntries)
+                        throw new InvalidDataException($"Invalid mod manifest enabled-state count {modCount}");
+                    for (int i = 0; i < modCount; i++)
+                    {
+                        string folder = NormalizeManifestPath(r.ReadString());
+                        bool enabled = r.ReadBoolean();
+                        if (!IsSafePathSegment(folder))
+                            throw new InvalidDataException($"Unsafe mod folder '{folder}'");
+                        manifest.EnabledModsByFolder[folder] = enabled;
+                    }
                 }
             }
 
@@ -280,6 +380,18 @@ namespace TCAMultiplayer.Compatibility
                     continue;
                 if (!hostByPath.ContainsKey(localFile.Path))
                     diff.Extra.Add(localFile);
+            }
+
+            // A shared mod the host runs enabled must be enabled locally too —
+            // the files matching on disk means nothing if the game skips
+            // loading them. Folders unknown to either side are left alone
+            // (missing files are already flagged above).
+            foreach (var kvp in host.EnabledModsByFolder)
+            {
+                if (!kvp.Value)
+                    continue;
+                if (EnabledModsByFolder.TryGetValue(kvp.Key, out bool localEnabled) && !localEnabled)
+                    diff.DisabledSharedMods.Add(kvp.Key);
             }
 
             return diff;
@@ -434,31 +546,54 @@ namespace TCAMultiplayer.Compatibility
                     backupPath = BackupModsFolder(rootFull);
                     Log.Info(Tag, $"Backed up Mods folder before sync: {backupPath}");
 
-                    foreach (var file in writes)
+                    // Everything past the backup mutates the Mods folder. On any
+                    // failure, put the previous state back instead of leaving the
+                    // client half-synced with only a manual backup to dig out.
+                    var writtenRelatives = new List<string>();
+                    var deletedRelatives = new List<string>();
+                    bool loadOrderTouched = false;
+                    try
                     {
-                        string target = ResolveApplyPath(rootFull, file.RelativePath);
-                        Directory.CreateDirectory(Path.GetDirectoryName(target));
-                        File.WriteAllBytes(target, file.Bytes);
-                        filesWritten++;
-                    }
-
-                    foreach (var relative in deletions)
-                    {
-                        string target = ResolveModsSafePath(rootFull, relative);
-                        if (File.Exists(target))
+                        foreach (var file in writes)
                         {
-                            File.Delete(target);
-                            filesDeleted++;
+                            string target = ResolveApplyPath(rootFull, file.RelativePath);
+                            Directory.CreateDirectory(Path.GetDirectoryName(target));
+                            File.WriteAllBytes(target, file.Bytes);
+                            writtenRelatives.Add(file.RelativePath);
+                            if (IsModLoadOrderPath(file.RelativePath))
+                                loadOrderTouched = true;
+                            filesWritten++;
                         }
-                    }
 
-                    var disabledExternalMods = DisableExternalModsForDeletedPaths(deletions, rootFull);
-                    EnableSyncedModsInLoadOrder(writes, rootFull);
-                    var hostManifest = Deserialize(hostManifestData);
-                    var localManifest = Collect(disabledExternalMods.DestinationFolders);
-                    var remaining = localManifest.CompareTo(hostManifest);
-                    if (!remaining.IsCompatible)
-                        return SyncApplyResult.Failed("Local mods still differ after sync");
+                        foreach (var relative in deletions)
+                        {
+                            string target = ResolveModsSafePath(rootFull, relative);
+                            if (File.Exists(target))
+                            {
+                                File.Delete(target);
+                                deletedRelatives.Add(relative);
+                                filesDeleted++;
+                            }
+                        }
+
+                        var hostManifest = Deserialize(hostManifestData);
+                        var disabledExternalMods = DisableExternalModsForDeletedPaths(deletions, rootFull);
+                        loadOrderTouched |= disabledExternalMods.EntriesChanged > 0;
+                        loadOrderTouched |= EnableHostEnabledModsInLoadOrder(hostManifest, writes, rootFull);
+                        var localManifest = Collect(disabledExternalMods.DestinationFolders);
+                        var remaining = localManifest.CompareTo(hostManifest);
+                        if (!remaining.IsCompatible)
+                            throw new InvalidOperationException(
+                                $"Local mods still differ after sync ({remaining.ToSummary()})");
+                    }
+                    catch (Exception applyEx)
+                    {
+                        bool restored = TryRestoreFromBackup(
+                            rootFull, backupPath, writtenRelatives, deletedRelatives, loadOrderTouched);
+                        return SyncApplyResult.Failed(restored
+                            ? $"{applyEx.Message} — restored previous Mods folder from backup"
+                            : $"{applyEx.Message} — automatic restore failed; backup kept at {backupPath}");
+                    }
                 }
 
                 return new SyncApplyResult
@@ -617,14 +752,96 @@ namespace TCAMultiplayer.Compatibility
         }
 
         /// <summary>
-        /// A synced mod that isn't in the client's ModLoadOrder.json never loads —
-        /// the files arrive but the game ignores them, so the client still runs
-        /// without the host's mod content. After applying host files, make sure
-        /// every mod folder we just wrote has an enabled load-order entry (the
-        /// host runs these mods enabled; that's why their files are in the match
-        /// manifest).
+        /// Best-effort undo of a failed sync apply: written files are restored
+        /// from (or removed if absent from) the pre-sync backup, deleted files
+        /// are copied back, and ModLoadOrder.json is restored when it was
+        /// touched. Returns false when the restore itself failed — the backup
+        /// folder is left in place either way.
         /// </summary>
-        private static void EnableSyncedModsInLoadOrder(
+        private static bool TryRestoreFromBackup(
+            string rootFull,
+            string backupPath,
+            List<string> writtenRelatives,
+            List<string> deletedRelatives,
+            bool loadOrderTouched)
+        {
+            try
+            {
+                foreach (string relative in writtenRelatives)
+                {
+                    if (IsModLoadOrderPath(relative))
+                        continue; // handled below with the other load-order edits
+
+                    string target = ResolveModsSafePath(rootFull, relative);
+                    string source = Path.Combine(backupPath, relative.Replace('/', Path.DirectorySeparatorChar));
+                    if (File.Exists(source))
+                    {
+                        Directory.CreateDirectory(Path.GetDirectoryName(target));
+                        OverwriteFile(source, target);
+                    }
+                    else if (File.Exists(target))
+                    {
+                        File.SetAttributes(target, FileAttributes.Normal);
+                        File.Delete(target);
+                    }
+                }
+
+                foreach (string relative in deletedRelatives)
+                {
+                    string target = ResolveModsSafePath(rootFull, relative);
+                    string source = Path.Combine(backupPath, relative.Replace('/', Path.DirectorySeparatorChar));
+                    if (File.Exists(source) && !File.Exists(target))
+                    {
+                        Directory.CreateDirectory(Path.GetDirectoryName(target));
+                        OverwriteFile(source, target);
+                    }
+                }
+
+                if (loadOrderTouched)
+                {
+                    string loadOrderPath = ModLoadOrderPath;
+                    string source = Path.Combine(backupPath, ModLoadOrderFileName);
+                    if (!string.IsNullOrWhiteSpace(loadOrderPath))
+                    {
+                        if (File.Exists(source))
+                            OverwriteFile(source, loadOrderPath);
+                        else if (File.Exists(loadOrderPath))
+                        {
+                            // No pre-sync load order existed; drop the one the
+                            // failed sync created.
+                            File.SetAttributes(loadOrderPath, FileAttributes.Normal);
+                            File.Delete(loadOrderPath);
+                        }
+                    }
+                }
+
+                Log.Info(Tag, "Restored Mods folder from pre-sync backup after failed apply");
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Log.Warning(Tag, $"Could not restore Mods folder from backup: {ex.Message}");
+                return false;
+            }
+        }
+
+        private static void OverwriteFile(string source, string target)
+        {
+            if (File.Exists(target))
+                File.SetAttributes(target, FileAttributes.Normal);
+            File.Copy(source, target, overwrite: true);
+        }
+
+        /// <summary>
+        /// A synced mod that isn't enabled in the client's ModLoadOrder.json
+        /// never loads — the files arrive but the game ignores them. After
+        /// applying host files, enable every shared mod the host runs enabled:
+        /// both folders we just wrote AND folders whose files already matched
+        /// but were locally switched off (the "same bytes, mod disabled" hole).
+        /// Returns true when ModLoadOrder.json was modified.
+        /// </summary>
+        private static bool EnableHostEnabledModsInLoadOrder(
+            ModFileManifest hostManifest,
             IEnumerable<SyncPackageFile> writes,
             string modsRootFull)
         {
@@ -637,14 +854,20 @@ namespace TCAMultiplayer.Compatibility
                     if (!string.IsNullOrWhiteSpace(topFolder))
                         topFolders.Add(topFolder);
                 }
+                if (hostManifest != null)
+                {
+                    foreach (var kvp in hostManifest.EnabledModsByFolder)
+                        if (kvp.Value)
+                            topFolders.Add(kvp.Key);
+                }
                 if (topFolders.Count == 0)
-                    return;
+                    return false;
 
                 string loadOrderPath = ModLoadOrderPath;
                 if (string.IsNullOrWhiteSpace(loadOrderPath))
-                    return;
+                    return false;
                 if (!TryReadModLoadOrder(loadOrderPath, out var loadOrder))
-                    return;
+                    return false;
 
                 bool changed = false;
                 int enabledCount = 0;
@@ -683,17 +906,19 @@ namespace TCAMultiplayer.Compatibility
                 }
 
                 if (!changed)
-                    return;
+                    return false;
 
                 string loadOrderDirectory = Path.GetDirectoryName(loadOrderPath);
                 if (!string.IsNullOrWhiteSpace(loadOrderDirectory))
                     Directory.CreateDirectory(loadOrderDirectory);
                 File.WriteAllText(loadOrderPath, SerializeModLoadOrder(loadOrder));
                 Log.Info(Tag, $"Enabled {enabledCount} synced mod(s) in {ModLoadOrderFileName}");
+                return true;
             }
             catch (Exception ex)
             {
                 Log.Warning(Tag, $"Could not update {ModLoadOrderFileName} for synced mods: {ex.Message}");
+                return false;
             }
         }
 
@@ -926,13 +1151,57 @@ namespace TCAMultiplayer.Compatibility
                 : path + Path.DirectorySeparatorChar;
         }
 
+        // Manifest collection runs on the main thread and can be triggered
+        // repeatedly (per client manifest, per sync request, verdict retries).
+        // Cache per-file hashes by size + mtime so repeat Collect() calls only
+        // stat files instead of rehashing the whole Mods folder every time.
+        private sealed class FileHashCacheEntry
+        {
+            public long Size;
+            public long WriteTimeTicks;
+            public string Sha256;
+        }
+
+        private static readonly object HashCacheLock = new object();
+        private static readonly Dictionary<string, FileHashCacheEntry> FileHashCache =
+            new Dictionary<string, FileHashCacheEntry>(StringComparer.OrdinalIgnoreCase);
+
         private static string ComputeFileHash(string path)
         {
+            var info = new FileInfo(path);
+            string key = info.FullName;
+            long size = info.Length;
+            long writeTicks = info.LastWriteTimeUtc.Ticks;
+
+            lock (HashCacheLock)
+            {
+                if (FileHashCache.TryGetValue(key, out var cached)
+                    && cached.Size == size
+                    && cached.WriteTimeTicks == writeTicks)
+                {
+                    return cached.Sha256;
+                }
+            }
+
+            string hash;
             using (var sha = SHA256.Create())
             using (var stream = File.OpenRead(path))
             {
-                return ToHex(sha.ComputeHash(stream));
+                hash = ToHex(sha.ComputeHash(stream));
             }
+
+            lock (HashCacheLock)
+            {
+                if (FileHashCache.Count > 16384)
+                    FileHashCache.Clear();
+                FileHashCache[key] = new FileHashCacheEntry
+                {
+                    Size = size,
+                    WriteTimeTicks = writeTicks,
+                    Sha256 = hash
+                };
+            }
+            return hash;
         }
 
         private static string ComputeModLoadOrderHash(string path)
@@ -980,211 +1249,49 @@ namespace TCAMultiplayer.Compatibility
         private static bool TryParseModLoadOrder(string json, out ModLoadOrderData loadOrder)
         {
             loadOrder = new ModLoadOrderData();
-            if (loadOrder.Mods == null)
-                loadOrder.Mods = new List<ModLoadOrderData.ModEntry>();
-
             if (string.IsNullOrWhiteSpace(json))
                 return true;
-            if (!TryGetJsonArrayBody(json, "Mods", out string modsBody))
-                return false;
 
-            foreach (Match match in Regex.Matches(modsBody, @"\{[^{}]*\}"))
+            try
             {
-                string entryJson = match.Value;
-                TryReadJsonStringProperty(entryJson, "Name", out string name);
-                bool isEnabled = true;
-                TryReadJsonBoolProperty(entryJson, "IsEnabled", out isEnabled);
-
-                loadOrder.Mods.Add(new ModLoadOrderData.ModEntry
-                {
-                    Name = name ?? "",
-                    IsEnabled = isEnabled
-                });
+                var parsed = Newtonsoft.Json.JsonConvert.DeserializeObject<ModLoadOrderData>(json);
+                if (parsed == null)
+                    return true;
+                if (parsed.Mods == null)
+                    parsed.Mods = new List<ModLoadOrderData.ModEntry>();
+                loadOrder = parsed;
+                return true;
             }
-
-            return true;
+            catch
+            {
+                loadOrder = new ModLoadOrderData();
+                return false;
+            }
         }
 
         private static string SerializeModLoadOrder(ModLoadOrderData loadOrder)
         {
-            var sb = new StringBuilder();
-            sb.AppendLine("{");
-            sb.AppendLine("  \"Mods\": [");
-            var mods = loadOrder?.Mods ?? new List<ModLoadOrderData.ModEntry>();
-            for (int i = 0; i < mods.Count; i++)
-            {
-                var mod = mods[i] ?? new ModLoadOrderData.ModEntry();
-                sb.AppendLine("    {");
-                sb.Append("      \"Name\": ");
-                AppendJsonString(sb, mod.Name ?? "");
-                sb.AppendLine(",");
-                sb.Append("      \"IsEnabled\": ");
-                sb.AppendLine(mod.IsEnabled ? "true" : "false");
-                sb.Append("    }");
-                if (i < mods.Count - 1)
-                    sb.Append(",");
-                sb.AppendLine();
-            }
-            sb.AppendLine("  ]");
-            sb.AppendLine("}");
-            return sb.ToString();
-        }
-
-        private static bool TryGetJsonArrayBody(string json, string propertyName, out string body)
-        {
-            body = null;
-            var match = Regex.Match(json ?? "", "\"" + Regex.Escape(propertyName) + "\"\\s*:");
-            if (!match.Success)
-                return false;
-
-            int start = json.IndexOf('[', match.Index + match.Length);
-            if (start < 0)
-                return false;
-
-            bool inString = false;
-            bool escaped = false;
-            int depth = 0;
-            for (int i = start; i < json.Length; i++)
-            {
-                char c = json[i];
-                if (inString)
-                {
-                    if (escaped)
-                    {
-                        escaped = false;
-                    }
-                    else if (c == '\\')
-                    {
-                        escaped = true;
-                    }
-                    else if (c == '"')
-                    {
-                        inString = false;
-                    }
-                    continue;
-                }
-
-                if (c == '"')
-                {
-                    inString = true;
-                    continue;
-                }
-                if (c == '[')
-                {
-                    depth++;
-                    continue;
-                }
-                if (c == ']')
-                {
-                    depth--;
-                    if (depth == 0)
-                    {
-                        body = json.Substring(start + 1, i - start - 1);
-                        return true;
-                    }
-                }
-            }
-
-            return false;
+            return Newtonsoft.Json.JsonConvert.SerializeObject(
+                loadOrder ?? new ModLoadOrderData(),
+                Newtonsoft.Json.Formatting.Indented);
         }
 
         private static bool TryReadJsonStringProperty(string json, string propertyName, out string value)
         {
             value = null;
-            var match = Regex.Match(
-                json ?? "",
-                "\"" + Regex.Escape(propertyName) + "\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"");
-            if (!match.Success)
-                return false;
-
-            value = UnescapeJsonString(match.Groups[1].Value);
-            return true;
-        }
-
-        private static bool TryReadJsonBoolProperty(string json, string propertyName, out bool value)
-        {
-            value = false;
-            var match = Regex.Match(
-                json ?? "",
-                "\"" + Regex.Escape(propertyName) + "\"\\s*:\\s*(true|false)",
-                RegexOptions.IgnoreCase);
-            if (!match.Success)
-                return false;
-
-            value = string.Equals(match.Groups[1].Value, "true", StringComparison.OrdinalIgnoreCase);
-            return true;
-        }
-
-        private static void AppendJsonString(StringBuilder sb, string value)
-        {
-            sb.Append('"');
-            foreach (char c in value ?? "")
+            try
             {
-                switch (c)
-                {
-                    case '\\': sb.Append("\\\\"); break;
-                    case '"': sb.Append("\\\""); break;
-                    case '\b': sb.Append("\\b"); break;
-                    case '\f': sb.Append("\\f"); break;
-                    case '\n': sb.Append("\\n"); break;
-                    case '\r': sb.Append("\\r"); break;
-                    case '\t': sb.Append("\\t"); break;
-                    default:
-                        if (c < ' ')
-                            sb.Append("\\u").Append(((int)c).ToString("x4"));
-                        else
-                            sb.Append(c);
-                        break;
-                }
+                var parsed = Newtonsoft.Json.Linq.JObject.Parse(json ?? "");
+                var token = parsed[propertyName];
+                if (token == null || token.Type != Newtonsoft.Json.Linq.JTokenType.String)
+                    return false;
+                value = (string)token;
+                return true;
             }
-            sb.Append('"');
-        }
-
-        private static string UnescapeJsonString(string value)
-        {
-            if (string.IsNullOrEmpty(value) || value.IndexOf('\\') < 0)
-                return value ?? "";
-
-            var sb = new StringBuilder(value.Length);
-            for (int i = 0; i < value.Length; i++)
+            catch
             {
-                char c = value[i];
-                if (c != '\\' || i + 1 >= value.Length)
-                {
-                    sb.Append(c);
-                    continue;
-                }
-
-                char escaped = value[++i];
-                switch (escaped)
-                {
-                    case '"': sb.Append('"'); break;
-                    case '\\': sb.Append('\\'); break;
-                    case '/': sb.Append('/'); break;
-                    case 'b': sb.Append('\b'); break;
-                    case 'f': sb.Append('\f'); break;
-                    case 'n': sb.Append('\n'); break;
-                    case 'r': sb.Append('\r'); break;
-                    case 't': sb.Append('\t'); break;
-                    case 'u':
-                        if (i + 4 < value.Length
-                            && int.TryParse(
-                                value.Substring(i + 1, 4),
-                                System.Globalization.NumberStyles.HexNumber,
-                                System.Globalization.CultureInfo.InvariantCulture,
-                                out int codePoint))
-                        {
-                            sb.Append((char)codePoint);
-                            i += 4;
-                        }
-                        break;
-                    default:
-                        sb.Append(escaped);
-                        break;
-                }
+                return false;
             }
-
-            return sb.ToString();
         }
 
         private static string ComputeManifestHash(byte[] data)
@@ -1218,13 +1325,18 @@ namespace TCAMultiplayer.Compatibility
             public List<ModFileEntry> Changed { get; } = new List<ModFileEntry>();
             public List<ModFileEntry> Extra { get; } = new List<ModFileEntry>();
             public List<string> Unsyncable { get; } = new List<string>();
+            /// <summary>Shared mods the host runs enabled but this side has disabled.</summary>
+            public List<string> DisabledSharedMods { get; } = new List<string>();
             // Extra files (mods the CLIENT has that the host lacks) don't affect
-            // the host-driven session, and a host->client sync can only add/replace
-            // files, never delete the client's — so requiring zero Extra meant a
-            // client with even one extra file could NEVER verify no matter how many
-            // times it synced (download 25 MB, apply, recheck, still "N extra",
-            // loop forever). Only shared files must match.
-            public bool IsCompatible => Missing.Count == 0 && Changed.Count == 0;
+            // the host-driven session, so they never block verification —
+            // requiring zero Extra meant a client with even one extra file could
+            // NEVER verify. Note that a user-initiated SYNC still mirrors the
+            // host: it deletes extra sync-safe files and disables extra Workshop
+            // mods (after a Mods-folder backup and an explicit UI warning).
+            // Shared mods must also be ENABLED the same way, or the same bytes
+            // load different game data.
+            public bool IsCompatible =>
+                Missing.Count == 0 && Changed.Count == 0 && DisabledSharedMods.Count == 0;
             public IEnumerable<ModFileEntry> RequiredHostFiles => Missing.Concat(Changed);
 
             public string ToSummary()
@@ -1235,6 +1347,7 @@ namespace TCAMultiplayer.Compatibility
                 var parts = new List<string>();
                 if (Missing.Count > 0) parts.Add($"{Missing.Count} missing");
                 if (Changed.Count > 0) parts.Add($"{Changed.Count} changed");
+                if (DisabledSharedMods.Count > 0) parts.Add($"{DisabledSharedMods.Count} disabled");
                 if (Extra.Count > 0) parts.Add($"{Extra.Count} extra");
                 if (Unsyncable.Count > 0) parts.Add($"{Unsyncable.Count} blocked");
                 return string.Join(", ", parts.ToArray());
@@ -1275,19 +1388,21 @@ namespace TCAMultiplayer.Compatibility
             public string ModName;
         }
 
-        // Plain DTO mirroring the on-disk ModLoadOrder.json shape. We parse and
-        // serialize that file ourselves (regex + StringBuilder) and never hand
-        // the object to the game, so we deliberately avoid the game's
-        // Assembly-CSharp ModLoadOrder type — that keeps this logic loadable and
-        // testable outside a running game.
+        // Plain DTO mirroring the on-disk ModLoadOrder.json shape, (de)serialized
+        // with Newtonsoft.Json (the same library the game itself ships and uses
+        // in DataLoader). We keep our own type instead of the game's
+        // Assembly-CSharp ModLoadOrder so this logic stays loadable and testable
+        // outside a running game.
         private sealed class ModLoadOrderData
         {
             public List<ModEntry> Mods = new List<ModEntry>();
 
             public sealed class ModEntry
             {
-                public string Name;
-                public bool IsEnabled;
+                public string Name = "";
+                // The game treats a mod missing an IsEnabled property as enabled,
+                // so absent JSON fields must leave this true.
+                public bool IsEnabled = true;
             }
         }
 

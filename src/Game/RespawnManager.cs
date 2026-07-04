@@ -46,6 +46,13 @@ namespace TCAMultiplayer.Game
         public event Action<ulong, string> OnPeerRespawned;
 
         /// <summary>
+        /// Raised when the host rejects the local player's respawn request.
+        /// Without this the requester would wait forever on an approval that
+        /// never comes. Arg: human-readable reason.
+        /// </summary>
+        public event Action<string> OnRespawnDenied;
+
+        /// <summary>
         /// Campaign PvE respawn gate. Returns true while the shared mission pilot
         /// pool allows another re-sortie. Wired by the session layer to the
         /// CampaignPvEManager; null/false means single-life/spectate-only.
@@ -67,6 +74,7 @@ namespace TCAMultiplayer.Game
 
             _router.Register(PacketType.RequestRespawn, HandleRespawnRequestRaw);
             _router.Register(PacketType.Respawned, HandleRespawnedRaw);
+            _router.Register(PacketType.RespawnDenied, HandleRespawnDeniedRaw);
             Log.Info(Tag, "Initialized");
         }
 
@@ -230,18 +238,18 @@ namespace TCAMultiplayer.Game
             var player = _session.GetPlayer(peerId);
             if (player == null)
             {
-                Log.Warning(Tag, $"Respawn request from unknown peer {peerId}");
+                DenyRespawn(peerId, "Unknown player");
                 return;
             }
             if (_session.GameMode == Core.MultiplayerGameMode.CampaignPvE
                 && (CampaignRespawnAllowed?.Invoke() != true))
             {
-                Log.Warning(Tag, $"Rejected Campaign PvE respawn request from peer {peerId}: no pilots remain");
+                DenyRespawn(peerId, "No pilots remain to re-sortie");
                 return;
             }
             if (player.IsAlive || !player.IsAwaitingRespawn)
             {
-                Log.Warning(Tag, $"Respawn request from live/non-dead peer {peerId}, ignoring");
+                DenyRespawn(peerId, "Respawn not available right now");
                 return;
             }
 
@@ -329,6 +337,46 @@ namespace TCAMultiplayer.Game
             OnPeerRespawned?.Invoke(peerId, aircraftType);
         }
 
+        // ── Denied respawn (host rejection → requester) ─────────────
+
+        private void DenyRespawn(ulong peerId, string reason)
+        {
+            Log.Warning(Tag, $"Rejected respawn request from peer {peerId}: {reason}");
+
+            if (peerId == _session.LocalPeerId)
+            {
+                // Host rejecting its own request — no network round-trip.
+                OnRespawnDenied?.Invoke(reason);
+                return;
+            }
+
+            var packet = new RespawnDeniedPacket { PeerId = peerId, Reason = reason };
+            var payload = PacketSerializer.SerializeRespawnDenied(packet);
+            _connection.SendReliable(peerId, PacketSerializer.Serialize(PacketType.RespawnDenied, payload));
+        }
+
+        private void HandleRespawnDeniedRaw(ulong fromPeerId, byte[] data)
+        {
+            if (_disposed || _session.IsHost)
+                return;
+            if (fromPeerId != 1)
+            {
+                Log.Warning(Tag, $"Rejected RespawnDenied from non-host peer {fromPeerId}");
+                return;
+            }
+
+            var (_, payload) = PacketSerializer.Deserialize(data);
+            if (payload == null)
+                return;
+
+            var packet = PacketSerializer.DeserializeRespawnDenied(payload);
+            if (packet.PeerId != _session.LocalPeerId)
+                return;
+
+            Log.Warning(Tag, $"Host denied respawn: {packet.Reason}");
+            OnRespawnDenied?.Invoke(packet.Reason ?? "Respawn denied by host");
+        }
+
         // ── Local respawn ───────────────────────────────────────────
 
         // Returns true only if the local peer actually entered Spawning; the caller
@@ -387,6 +435,7 @@ namespace TCAMultiplayer.Game
 
             _router.Unregister(PacketType.RequestRespawn, HandleRespawnRequestRaw);
             _router.Unregister(PacketType.Respawned, HandleRespawnedRaw);
+            _router.Unregister(PacketType.RespawnDenied, HandleRespawnDeniedRaw);
 
             _awaitingRespawn = false;
 
@@ -395,6 +444,7 @@ namespace TCAMultiplayer.Game
             OnSpectateOnlyDeath = null;
             OnCampaignReSortie = null;
             OnPeerRespawned = null;
+            OnRespawnDenied = null;
 
             Log.Info(Tag, "Disposed");
         }

@@ -35,6 +35,7 @@ New-Item -ItemType Directory -Path $destinationRoot -Force | Out-Null
 
 $references = @(
     @{ Name = "Assembly-CSharp.dll"; SourceDir = $managedDir },
+    @{ Name = "Newtonsoft.Json.dll"; SourceDir = $managedDir },
     @{ Name = "UnityEngine.dll"; SourceDir = $managedDir },
     @{ Name = "UnityEngine.CoreModule.dll"; SourceDir = $managedDir },
     @{ Name = "UnityEngine.PhysicsModule.dll"; SourceDir = $managedDir },

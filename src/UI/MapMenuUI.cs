@@ -43,15 +43,9 @@ namespace TCAMultiplayer.UI
         {
             try
             {
-                var cameras = FlightGame.Instance?.Cameras;
-                if (cameras == null)
-                    return;
-                var method = cameras.GetType().GetMethod("SwitchToMapCamera");
-                if (method == null)
-                    return;
-                var pars = method.GetParameters();
-                object arg = pars.Length == 1 ? Activator.CreateInstance(pars[0].ParameterType) : null;
-                method.Invoke(cameras, pars.Length == 1 ? new[] { arg } : null);
+                // Direct call — the parameter is a Rewired input event the
+                // method ignores, and Rewired_Core is already referenced.
+                FlightGame.Instance?.Cameras?.SwitchToMapCamera(default(Rewired.InputActionEventData));
             }
             catch { }
         }
@@ -65,8 +59,8 @@ namespace TCAMultiplayer.UI
                 var cameras = FlightGame.Instance?.Cameras;
                 if (cameras == null)
                     return;
-                cameras.GetType().GetMethod("SetMapCameraPosition")?.Invoke(cameras, new object[] { position });
-                cameras.GetType().GetMethod("SetMapCameraHeight")?.Invoke(cameras, new object[] { height });
+                cameras.SetMapCameraPosition(position);
+                cameras.SetMapCameraHeight(height);
             }
             catch (Exception ex)
             {

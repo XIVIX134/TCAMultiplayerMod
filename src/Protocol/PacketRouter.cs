@@ -11,6 +11,11 @@ namespace TCAMultiplayer.Protocol
     {
         private readonly Dictionary<PacketType, List<Action<ulong, byte[]>>> _handlers
             = new Dictionary<PacketType, List<Action<ulong, byte[]>>>();
+        // Route used to snapshot the handler list with ToArray() on EVERY
+        // packet — at 1000+ packets/s that alone was steady GC garbage. The
+        // snapshot is now cached and only rebuilt when registration changes.
+        private readonly Dictionary<PacketType, Action<ulong, byte[]>[]> _snapshots
+            = new Dictionary<PacketType, Action<ulong, byte[]>[]>();
 
         /// <summary>
         /// Register a handler for a specific packet type.
@@ -25,7 +30,10 @@ namespace TCAMultiplayer.Protocol
                 _handlers[type] = handlers;
             }
             if (!handlers.Contains(handler))
+            {
                 handlers.Add(handler);
+                _snapshots[type] = handlers.ToArray();
+            }
         }
 
         /// <summary>
@@ -34,6 +42,7 @@ namespace TCAMultiplayer.Protocol
         public void Unregister(PacketType type)
         {
             _handlers.Remove(type);
+            _snapshots.Remove(type);
         }
 
         /// <summary>
@@ -45,7 +54,14 @@ namespace TCAMultiplayer.Protocol
             if (!_handlers.TryGetValue(type, out var handlers)) return;
             handlers.Remove(handler);
             if (handlers.Count == 0)
+            {
                 _handlers.Remove(type);
+                _snapshots.Remove(type);
+            }
+            else
+            {
+                _snapshots[type] = handlers.ToArray();
+            }
         }
 
         /// <summary>
@@ -63,9 +79,9 @@ namespace TCAMultiplayer.Protocol
 
             var packetType = (PacketType)data[0];
 
-            if (_handlers.TryGetValue(packetType, out var handlers) && handlers.Count > 0)
+            if (_snapshots.TryGetValue(packetType, out var snapshot) && snapshot.Length > 0)
             {
-                var snapshot = handlers.ToArray();
+                long probeStart = Core.PerfProbe.Begin();
                 foreach (var handler in snapshot)
                 {
                     try
@@ -77,6 +93,7 @@ namespace TCAMultiplayer.Protocol
                         Core.Log.Error($"[PacketRouter] Handler for {packetType} threw: {ex.Message}\n{ex.StackTrace}");
                     }
                 }
+                Core.PerfProbe.EndPacket((byte)packetType, probeStart);
             }
             else
             {

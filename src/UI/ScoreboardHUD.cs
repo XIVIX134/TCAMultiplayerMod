@@ -110,6 +110,8 @@ namespace TCAMultiplayer.UI
             _scoreboardPlayerContainer = null;
             _killFeedEntries.Clear();
             _scoreboardRows.Clear();
+            _lastCompactKills = -1;
+            _lastCompactDeaths = -1;
             _uiBuilt = false;
         }
 
@@ -339,6 +341,9 @@ namespace TCAMultiplayer.UI
 
         // ── UI Update ────────────────────────────────────────────────
 
+        private int _lastCompactKills = -1;
+        private int _lastCompactDeaths = -1;
+
         private void UpdateCompactScore()
         {
             if (_killsText == null || _deathsText == null) return;
@@ -346,6 +351,12 @@ namespace TCAMultiplayer.UI
             var local = _session.GetLocalPlayer();
             int kills = local?.Kills ?? 0;
             int deaths = local?.Deaths ?? 0;
+            // Rebuilding the strings every frame was pure GC churn; the values
+            // change a few times per match. (Colors refresh on HUD re-attach.)
+            if (kills == _lastCompactKills && deaths == _lastCompactDeaths)
+                return;
+            _lastCompactKills = kills;
+            _lastCompactDeaths = deaths;
             ConfigureCompactText(_killsText, GetKillTextColor());
             ConfigureCompactText(_deathsText, GetDeathTextColor());
             SetCompactScoreText(kills, deaths);

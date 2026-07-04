@@ -191,6 +191,19 @@ namespace TCAMultiplayer.Sync
 
         private void FixedUpdate()
         {
+            long probeStart = PerfProbe.Begin();
+            try
+            {
+                FixedUpdateCore();
+            }
+            finally
+            {
+                PerfProbe.EndPuppetAircraft(probeStart);
+            }
+        }
+
+        private void FixedUpdateCore()
+        {
             // The pose MUST be driven on the physics timeline. TCA renders its whole
             // world on that timeline: every camera moves in FixedUpdate (FalconChaseCam,
             // FalconCockpitCamera, ...) and native aircraft are force-driven rigidbodies

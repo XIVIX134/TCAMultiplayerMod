@@ -708,7 +708,7 @@ namespace TCAMultiplayer.Transport
             string serverName = ModConfig.HostServerName?.Value ?? "TCA Server";
             string hostSteamId = SteamClient.SteamId.Value.ToString();
             string hostName = SteamClient.Name ?? "Host";
-            string version = "1.0";
+            string version = TCAMultiplayer.Core.PluginMetadata.Version;
 
             _currentLobby.Value.SetData("game", "TCAMP");
             _currentLobby.Value.SetData("name", serverName);

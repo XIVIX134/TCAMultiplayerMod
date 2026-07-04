@@ -16,6 +16,7 @@ namespace TCAMultiplayer.Protocol
         public bool GameLoading;
         public bool AircraftCollisionsEnabled = true;
         public bool CampaignAllowCustomLoadouts;
+        public bool CampaignRespawnEnabled = true;
         public TimeOfDay TimeOfDay = TimeOfDay.Morning;
         public MultiplayerGameMode GameMode = MultiplayerGameMode.FreeForAllDogfight;
         public int MaxPlayersTotal = 8;
@@ -121,6 +122,16 @@ namespace TCAMultiplayer.Protocol
     }
 
     /// <summary>
+    /// Host rejected a respawn request; without this the requester waits
+    /// forever on an approval that never comes.
+    /// </summary>
+    public struct RespawnDeniedPacket
+    {
+        public ulong PeerId;
+        public string Reason;
+    }
+
+    /// <summary>
     /// Spawn settings packet (host only).
     /// </summary>
     public struct LobbySpawnSettingsPacket
@@ -173,6 +184,12 @@ namespace TCAMultiplayer.Protocol
         public string RecommendedAmmoBelt;
         public float StartTimeHours;
         public bool TimePasses;
+        /// <summary>
+        /// Host's current time-of-day in seconds when sending this packet. Clients
+        /// use this to match the host's time from the start, avoiding a jarring
+        /// transition when the first snapshot arrives.
+        /// </summary>
+        public float CurrentTimeSeconds;
     }
 
     public struct CampaignRuntimeSnapshotPacket
@@ -183,6 +200,11 @@ namespace TCAMultiplayer.Protocol
         public int PilotsAvailable;
         public bool IsMissionComplete;
         public byte CompletionReason;
+        /// <summary>
+        /// Host's current time-of-day in seconds (0-86400). Clients sync to this
+        /// when TimePasses=true to avoid drift from staggered mission loads.
+        /// </summary>
+        public float CurrentTimeSeconds;
         public CampaignObjectiveState[] Objectives;
         public CampaignStrategicTargetState[] StrategicTargets;
     }
@@ -246,6 +268,31 @@ namespace TCAMultiplayer.Protocol
         public int PilotsAvailable;
     }
 
+    /// <summary>
+    /// Per-turret aim/fire state carried by vehicle CampaignEntityStatePackets.
+    /// Aim is the host turret's raw target position (offset from the vehicle in
+    /// world axes) plus target velocity, so clients can rerun the native
+    /// ballistic solution instead of acquiring their own targets.
+    /// </summary>
+    public struct TurretAimState
+    {
+        public const byte FlagEngaged = 0x01;
+        public const byte FlagFiring = 0x02;
+        public const byte FlagAirTarget = 0x04;
+
+        public byte Flags;
+        public float AimOffsetX;
+        public float AimOffsetY;
+        public float AimOffsetZ;
+        public float AimVelX;
+        public float AimVelY;
+        public float AimVelZ;
+
+        public bool IsEngaged => (Flags & FlagEngaged) != 0;
+        public bool IsFiring => (Flags & FlagFiring) != 0;
+        public bool IsAirTarget => (Flags & FlagAirTarget) != 0;
+    }
+
     public struct CampaignEntityStatePacket
     {
         public const byte EntityTypeAircraft = 1;
@@ -278,6 +325,9 @@ namespace TCAMultiplayer.Protocol
         // When IsAlive is false: true = killed (play destruction), false = merely
         // despawned/culled (remove quietly, no explosion).
         public bool Destroyed;
+        // Vehicle entities only: per-turret aim/fire state (null or empty when
+        // the vehicle has no turrets).
+        public TurretAimState[] Turrets;
     }
 
     /// <summary>

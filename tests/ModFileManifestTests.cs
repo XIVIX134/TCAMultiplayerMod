@@ -189,6 +189,80 @@ namespace TCAMultiplayer.Tests
         }
 
         [Test]
+        public void CompareTo_SharedModDisabledOnClient_IsIncompatible()
+        {
+            // Identical files on disk are NOT enough: if the client has the
+            // shared mod disabled in ModLoadOrder.json, the game loads different
+            // data than the host while "Mods match" — that must fail verification.
+            _tempRoot = Path.Combine(Path.GetTempPath(), "TCAMP_ModSync_" + Guid.NewGuid().ToString("N"));
+            string hostRoot = Path.Combine(_tempRoot, "Host");
+            string clientRoot = Path.Combine(_tempRoot, "Client");
+            foreach (string root in new[] { hostRoot, clientRoot })
+            {
+                Directory.CreateDirectory(Path.Combine(root, "Mods", "1111111111", "Data"));
+                File.WriteAllText(Path.Combine(root, "Mods", "1111111111", "Mod.json"),
+                    "{ \"Name\": \"Shared Mod\", \"Description\": \"Shared\", \"Id\": 1111111111, \"Assets\": [] }");
+                File.WriteAllText(Path.Combine(root, "Mods", "1111111111", "Data", "Units.json"), "{}");
+            }
+
+            File.WriteAllText(Path.Combine(hostRoot, "ModLoadOrder.json"),
+                "{\"Mods\":[{\"Name\":\"Shared Mod\",\"IsEnabled\":true}]}");
+            File.WriteAllText(Path.Combine(clientRoot, "ModLoadOrder.json"),
+                "{\"Mods\":[{\"Name\":\"Shared Mod\",\"IsEnabled\":false}]}");
+
+            ModFileManifest.ExternalModSourceResolver = _ => Enumerable.Empty<ModFileManifest.ExternalModSource>();
+            ModFileManifest.GameRootResolver = () => hostRoot;
+            var hostManifest = ModFileManifest.Collect();
+
+            ModFileManifest.GameRootResolver = () => clientRoot;
+            var clientManifest = ModFileManifest.Collect();
+
+            var diff = clientManifest.CompareTo(hostManifest);
+
+            Assert.IsFalse(diff.IsCompatible, diff.ToSummary());
+            Assert.AreEqual(1, diff.DisabledSharedMods.Count);
+            StringAssert.Contains("disabled", diff.ToSummary());
+        }
+
+        [Test]
+        public void ApplySyncPackage_EnablesDisabledSharedMod()
+        {
+            _tempRoot = Path.Combine(Path.GetTempPath(), "TCAMP_ModSync_" + Guid.NewGuid().ToString("N"));
+            string hostRoot = Path.Combine(_tempRoot, "Host");
+            string clientRoot = Path.Combine(_tempRoot, "Client");
+            foreach (string root in new[] { hostRoot, clientRoot })
+            {
+                Directory.CreateDirectory(Path.Combine(root, "Mods", "1111111111", "Data"));
+                File.WriteAllText(Path.Combine(root, "Mods", "1111111111", "Mod.json"),
+                    "{ \"Name\": \"Shared Mod\", \"Description\": \"Shared\", \"Id\": 1111111111, \"Assets\": [] }");
+                File.WriteAllText(Path.Combine(root, "Mods", "1111111111", "Data", "Units.json"), "{}");
+            }
+
+            File.WriteAllText(Path.Combine(hostRoot, "ModLoadOrder.json"),
+                "{\"Mods\":[{\"Name\":\"Shared Mod\",\"IsEnabled\":true}]}");
+            File.WriteAllText(Path.Combine(clientRoot, "ModLoadOrder.json"),
+                "{\"Mods\":[{\"Name\":\"Shared Mod\",\"IsEnabled\":false}]}");
+
+            ModFileManifest.ExternalModSourceResolver = _ => Enumerable.Empty<ModFileManifest.ExternalModSource>();
+            ModFileManifest.GameRootResolver = () => hostRoot;
+            var hostManifest = ModFileManifest.Collect();
+
+            ModFileManifest.GameRootResolver = () => clientRoot;
+            var clientManifest = ModFileManifest.Collect();
+
+            ModFileManifest.GameRootResolver = () => hostRoot;
+            byte[] package = hostManifest.BuildSyncPackage(clientManifest);
+
+            ModFileManifest.GameRootResolver = () => clientRoot;
+            var result = ModFileManifest.ApplySyncPackage(package, hostManifest.ManifestHash);
+
+            Assert.IsTrue(result.Success, result.Message);
+            string loadOrder = File.ReadAllText(Path.Combine(clientRoot, "ModLoadOrder.json"));
+            StringAssert.Contains("Shared Mod", loadOrder);
+            StringAssert.DoesNotContain("false", loadOrder);
+        }
+
+        [Test]
         public void ApplySyncPackage_DisablesExtraExternalWorkshopMod()
         {
             _tempRoot = Path.Combine(Path.GetTempPath(), "TCAMP_ModSync_" + Guid.NewGuid().ToString("N"));

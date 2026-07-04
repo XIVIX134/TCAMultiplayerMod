@@ -113,6 +113,7 @@ namespace TCAMultiplayer.UI
                 _modManifest.OnCompatibilityMismatch -= OnModCompatibilityMismatch;
                 _modManifest.OnCompatibilityAccepted -= OnModCompatibilityAccepted;
                 _modManifest.OnSyncStatus -= OnModSyncStatus;
+                _modManifest.OnSyncProgress -= OnModSyncProgress;
             }
 
             _modManifest = modManifest;
@@ -121,6 +122,7 @@ namespace TCAMultiplayer.UI
                 _modManifest.OnCompatibilityMismatch += OnModCompatibilityMismatch;
                 _modManifest.OnCompatibilityAccepted += OnModCompatibilityAccepted;
                 _modManifest.OnSyncStatus += OnModSyncStatus;
+                _modManifest.OnSyncProgress += OnModSyncProgress;
             }
         }
 
@@ -192,8 +194,6 @@ namespace TCAMultiplayer.UI
             {
                 if (_currentScreen == Screen.MainMenu || _currentScreen == Screen.Lobby)
                     CloseMenu();
-                else if (_currentScreen == Screen.SteamLobbyBrowser)
-                    SetScreen(Screen.MainMenu);
                 else
                     SetScreen(Screen.MainMenu);
             }
@@ -238,21 +238,26 @@ namespace TCAMultiplayer.UI
         private void OnModSyncStatus(string message)
         {
             _statusMessage = message ?? "";
-            if (UpdateModSyncProgress(message))
-            {
-                if (_visible && Time.unscaledTime - _lastModSyncUiRefreshTime >= 0.2f)
-                {
-                    _lastModSyncUiRefreshTime = Time.unscaledTime;
-                    RefreshUI();
-                }
-                return;
-            }
-
             if (!string.IsNullOrWhiteSpace(message))
                 _modSyncInProgress = true;
 
             if (_visible)
                 RefreshUI();
+        }
+
+        // Typed transfer progress from the collector (replaces parsing the
+        // human-readable status text, which broke whenever the wording changed).
+        private void OnModSyncProgress(int received, int total)
+        {
+            _modSyncInProgress = true;
+            _modSyncReceived = Mathf.Max(0, received);
+            _modSyncTotal = Mathf.Max(0, total);
+
+            if (_visible && Time.unscaledTime - _lastModSyncUiRefreshTime >= 0.2f)
+            {
+                _lastModSyncUiRefreshTime = Time.unscaledTime;
+                RefreshUI();
+            }
         }
 
         private void OnNativeDialogActiveChanged(bool active)
@@ -652,14 +657,9 @@ namespace TCAMultiplayer.UI
             if (refresh != null)
             {
                 refresh.interactable = !_refreshingLobbies;
-                refresh.onClick.AddListener(async () =>
-                {
-                    await RefreshLobbyList();
-                    // Defer to next frame — avoids NRE from destroying UI tree
-                    // while async callback is still on the stack.
-                    if (_visible && _currentScreen == Screen.SteamLobbyBrowser)
-                        Invoke(nameof(RefreshUI), 0f);
-                });
+                // RefreshLobbyList redraws the browser itself when the query
+                // completes (deferred a frame), so the click just kicks it off.
+                refresh.onClick.AddListener(() => { _ = RefreshLobbyList(); });
             }
 
             // ── Bottom row: BACK button (fixed 48px at bottom) ───────
@@ -884,6 +884,12 @@ namespace TCAMultiplayer.UI
             {
                 _refreshingLobbies = false;
             }
+
+            // Redraw the browser with the results. Defer to next frame — avoids
+            // NRE from destroying the UI tree while the async continuation is
+            // still on the stack.
+            if (_visible && _currentScreen == Screen.SteamLobbyBrowser)
+                Invoke(nameof(RefreshUI), 0f);
         }
 
         /// <summary>
@@ -911,7 +917,7 @@ namespace TCAMultiplayer.UI
 
                 // Check version compatibility
                 string remoteVersion = lobby.GetData("version") ?? "";
-                string localVersion = "1.0"; // Must match the version set in SteamP2PTransport.SetLobbyMetadata
+                string localVersion = PluginMetadata.Version; // SteamP2PTransport.SetLobbyMetadata writes the same value
                 if (!string.IsNullOrEmpty(remoteVersion) && remoteVersion != localVersion)
                 {
                     Log.Warning(Tag, $"Lobby version mismatch: host has '{remoteVersion}', " +
@@ -1773,37 +1779,6 @@ namespace TCAMultiplayer.UI
             text.GetComponent<LayoutElement>().preferredHeight = 24f;
         }
 
-        private bool UpdateModSyncProgress(string message)
-        {
-            if (string.IsNullOrWhiteSpace(message))
-                return false;
-
-            const string prefix = "Receiving mod sync ";
-            int start = message.IndexOf(prefix, StringComparison.OrdinalIgnoreCase);
-            if (start < 0)
-                return false;
-
-            start += prefix.Length;
-            int slash = message.IndexOf('/', start);
-            if (slash < 0)
-                return false;
-
-            int end = message.IndexOf('.', slash);
-            if (end < 0)
-                end = message.Length;
-
-            if (!int.TryParse(message.Substring(start, slash - start), out int received)
-                || !int.TryParse(message.Substring(slash + 1, end - slash - 1), out int total))
-            {
-                return false;
-            }
-
-            _modSyncInProgress = true;
-            _modSyncReceived = Mathf.Max(0, received);
-            _modSyncTotal = Mathf.Max(0, total);
-            return true;
-        }
-
         private void ResetModSyncState()
         {
             _modSyncInProgress = false;
@@ -2170,6 +2145,8 @@ namespace TCAMultiplayer.UI
         private static bool AllRequiredPlayersReady(GameSession session)
         {
             if (session == null) return false;
+            if (session.GameMode == MultiplayerGameMode.CampaignPvE
+                && !session.CampaignMission.IsValid) return false;
             foreach (var player in session.Players.Values)
             {
                 if (player.IsHost) continue;
@@ -2177,8 +2154,6 @@ namespace TCAMultiplayer.UI
                 if (!player.IsReady) return false;
                 if (ShowTeamSelection(session)
                     && player.Team == MultiplayerTeam.None) return false;
-                if (session.GameMode == MultiplayerGameMode.CampaignPvE
-                    && !session.CampaignMission.IsValid) return false;
             }
             return true;
         }

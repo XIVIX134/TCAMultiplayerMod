@@ -38,6 +38,7 @@
     <RequiredReference Include="..\libs\Rewired_Core.dll" />
     <RequiredReference Include="..\libs\UnityEngine.UIModule.dll" />
     <RequiredReference Include="..\libs\Facepunch.Steamworks.Win64.dll" />
+    <RequiredReference Include="..\libs\Newtonsoft.Json.dll" />
   </ItemGroup>
 
   <Target Name="ValidateReferenceAssemblies" BeforeTargets="ResolveReferences">
@@ -145,6 +146,10 @@
   <ItemGroup>
     <Reference Include="Facepunch.Steamworks.Win64">
       <HintPath>..\libs\Facepunch.Steamworks.Win64.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Newtonsoft.Json">
+      <HintPath>..\libs\Newtonsoft.Json.dll</HintPath>
       <Private>false</Private>
     </Reference>
   </ItemGroup>
