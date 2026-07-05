@@ -338,13 +338,17 @@ namespace TCAMultiplayer.Game
             }
 
             ClearActiveDeathIfPlayerRespawned(packet.VictimId);
+            ClearStaleActiveDeathForNewerLife(packet.VictimId, packet.DeathSequence);
 
             if (_activeDeaths.TryGetValue(packet.VictimId, out var activeDeath))
             {
-                RecordDeathSequence(packet.VictimId, packet.DeathSequence);
-
                 if (activeDeath.HasKillCredit)
                 {
+                    // Don't record a newer sequence we're swallowing: if that
+                    // life becomes visible later, a retransmit must still be
+                    // accepted rather than rejected as a duplicate.
+                    if (!IsNewerLife(packet.DeathSequence, activeDeath.DeathSequence))
+                        RecordDeathSequence(packet.VictimId, packet.DeathSequence);
                     Log.Debug(Tag, $"Duplicate KillConfirm for already-credited victim {packet.VictimId} seq={packet.DeathSequence}, ignoring");
                     return;
                 }
@@ -357,6 +361,7 @@ namespace TCAMultiplayer.Game
                     countDeath: false,
                     replaceUncreditedDeath: true);
 
+                RecordDeathSequence(packet.VictimId, packet.DeathSequence);
                 _activeDeaths[packet.VictimId] = new ActiveDeath(packet.DeathSequence, hasKillCredit: true);
                 OnKillConfirmed?.Invoke(packet);
                 OnScoresChanged?.Invoke();
@@ -377,7 +382,10 @@ namespace TCAMultiplayer.Game
                 countDeath: true,
                 replaceUncreditedDeath: false);
             RecordDeathSequence(packet.VictimId, packet.DeathSequence);
-            _activeDeaths[packet.VictimId] = new ActiveDeath(packet.DeathSequence, hasKillCredit: true);
+            if (_session.GetPlayer(packet.VictimId) != null)
+                _activeDeaths[packet.VictimId] = new ActiveDeath(packet.DeathSequence, hasKillCredit: true);
+            else
+                Log.Debug(Tag, $"KillConfirm for unknown victim {packet.VictimId} seq={packet.DeathSequence}; not seeding active death");
             OnKillConfirmed?.Invoke(packet);
             OnScoresChanged?.Invoke();
         }
@@ -396,10 +404,14 @@ namespace TCAMultiplayer.Game
             }
 
             ClearActiveDeathIfPlayerRespawned(packet.VictimId);
+            ClearStaleActiveDeathForNewerLife(packet.VictimId, packet.DeathSequence);
 
             if (_activeDeaths.TryGetValue(packet.VictimId, out var activeDeath))
             {
-                RecordDeathSequence(packet.VictimId, packet.DeathSequence);
+                // Don't record a newer sequence we're swallowing: if that life
+                // becomes visible later, a retransmit must still be accepted.
+                if (!IsNewerLife(packet.DeathSequence, activeDeath.DeathSequence))
+                    RecordDeathSequence(packet.VictimId, packet.DeathSequence);
                 Log.Debug(Tag, $"Duplicate AircraftDestroyed for active victim {packet.VictimId} seq={packet.DeathSequence}, ignoring");
                 return;
             }
@@ -412,7 +424,10 @@ namespace TCAMultiplayer.Game
 
             RecordDeathInternal(packet.VictimId, logFeed: true, reason: packet.Reason, deathSequence: packet.DeathSequence);
             RecordDeathSequence(packet.VictimId, packet.DeathSequence);
-            _activeDeaths[packet.VictimId] = new ActiveDeath(packet.DeathSequence, hasKillCredit: false);
+            if (_session.GetPlayer(packet.VictimId) != null)
+                _activeDeaths[packet.VictimId] = new ActiveDeath(packet.DeathSequence, hasKillCredit: false);
+            else
+                Log.Debug(Tag, $"AircraftDestroyed for unknown victim {packet.VictimId} seq={packet.DeathSequence}; not seeding active death");
             OnDeathConfirmed?.Invoke(packet);
             OnScoresChanged?.Invoke();
         }
@@ -445,6 +460,7 @@ namespace TCAMultiplayer.Game
                 return false;
 
             ClearActiveDeathIfPlayerRespawned(packet.VictimId);
+            ClearStaleActiveDeathForNewerLife(packet.VictimId, packet.LifeId);
             if (_activeDeaths.TryGetValue(packet.VictimId, out var activeDeath))
             {
                 if (activeDeath.DeathSequence != 0 && activeDeath.DeathSequence != packet.LifeId)
@@ -562,6 +578,17 @@ namespace TCAMultiplayer.Game
                 Log.Warning(Tag, $"DeathReport stale/future life for victim {report.VictimId}: current={victim.LifeId} incoming={report.LifeId}");
                 return false;
             }
+
+            // Match the other inbound death paths: once the victim is alive
+            // again, any lingering ledger entry belongs to a previous life and
+            // must not veto reports for the new one.
+            ClearActiveDeathIfPlayerRespawned(report.VictimId);
+
+            // The victim's new life may have started outside the respawn path
+            // (e.g. EnsurePeerLifeStarted from inbound state), leaving the
+            // ledger holding the previous death. Drop the stale entry and keep
+            // validating the newer report.
+            ClearStaleActiveDeathForNewerLife(report.VictimId, report.LifeId);
 
             if (_activeDeaths.TryGetValue(report.VictimId, out var activeDeath)
                 && activeDeath.DeathSequence != 0
@@ -685,6 +712,48 @@ namespace TCAMultiplayer.Game
             var victim = _session.GetPlayer(victimId);
             if (victim != null && victim.IsAlive)
                 _activeDeaths.Remove(victimId);
+        }
+
+        /// <summary>
+        /// Drops a stale active-death ledger entry when the incoming life id is
+        /// provably newer than the recorded death and the session has already
+        /// seen that newer life begin (e.g. via EnsurePeerLifeStarted from
+        /// inbound state before the respawn became visible). True duplicates
+        /// (incoming life older or equal) are left intact, and sequences beyond
+        /// the victim's known life keep being treated as duplicates of the
+        /// active death. Returns true when a stale entry was cleared.
+        /// </summary>
+        private bool ClearStaleActiveDeathForNewerLife(ulong victimId, uint incomingLifeId)
+        {
+            if (incomingLifeId == 0)
+                return false;
+
+            if (!_activeDeaths.TryGetValue(victimId, out var activeDeath))
+                return false;
+
+            if (activeDeath.DeathSequence == 0 || !IsNewerLife(incomingLifeId, activeDeath.DeathSequence))
+                return false;
+
+            var victim = _session.GetPlayer(victimId);
+            if (victim == null)
+                return false;
+
+            // Only trust the newer life once the session has actually seen it
+            // begin; otherwise a reordered/early sequence while the victim is
+            // still dead must keep deferring to the active death.
+            if (victim.LifeId != 0 && IsNewerLife(incomingLifeId, victim.LifeId))
+                return false;
+
+            Log.Debug(Tag, $"Clearing stale active death for victim {victimId}: activeLife={activeDeath.DeathSequence} incomingLife={incomingLifeId}");
+            _activeDeaths.Remove(victimId);
+            return true;
+        }
+
+        /// <summary>Wrap-aware life-id comparison: true when <paramref name="incoming"/> is newer than <paramref name="existing"/>.</summary>
+        private static bool IsNewerLife(uint incoming, uint existing)
+        {
+            uint delta = unchecked(incoming - existing);
+            return delta != 0u && delta < 0x80000000u;
         }
 
         private bool IsDuplicateDeath(ulong victimId, uint deathSequence)

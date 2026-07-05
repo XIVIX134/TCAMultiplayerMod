@@ -87,10 +87,13 @@ namespace TCAMultiplayer.Tests
         [Test]
         public void AircraftState_Roundtrip()
         {
+            // Compact wire format quantizes rotation/velocity/controls, so the
+            // round trip is tolerance-based. Sequence < 20 keeps the aircraft
+            // type on the wire (ShouldSendAircraftType).
             var original = new AircraftStatePacket
             {
                 PlayerId = 42,
-                SequenceNumber = 12345,
+                SequenceNumber = 5,
                 AircraftType = "F-16C",
                 PosX = 1000.5, PosY = 2000.5, PosZ = 3000.5,
                 RotX = 0.1f, RotY = 0.2f, RotZ = 0.3f, RotW = 0.9f,
@@ -101,8 +104,8 @@ namespace TCAMultiplayer.Tests
                 Roll = 0.3f,
                 Yaw = 0.1f,
                 NozzleAngle = 45.5f,
-                SpeedKIAS = 350.0f,
-                BrakeState = 0.0f,
+                SpeedKIAS = 350.0f, // not on the wire — reconstructed from velocity
+                BrakeState = 0.25f,
                 Flags = 0b00000101, // Afterburner + FlapsDown
                 Timestamp = 1.5f
             };
@@ -116,23 +119,34 @@ namespace TCAMultiplayer.Tests
             Assert.AreEqual(original.PosX, result.PosX, 0.001);
             Assert.AreEqual(original.PosY, result.PosY, 0.001);
             Assert.AreEqual(original.PosZ, result.PosZ, 0.001);
-            Assert.AreEqual(original.RotX, result.RotX, 0.0001f);
-            Assert.AreEqual(original.RotY, result.RotY, 0.0001f);
-            Assert.AreEqual(original.RotZ, result.RotZ, 0.0001f);
-            Assert.AreEqual(original.RotW, result.RotW, 0.0001f);
-            Assert.AreEqual(original.VelX, result.VelX, 0.001f);
-            Assert.AreEqual(original.VelY, result.VelY, 0.001f);
-            Assert.AreEqual(original.VelZ, result.VelZ, 0.001f);
-            Assert.AreEqual(original.AngVelX, result.AngVelX, 0.0001f);
-            Assert.AreEqual(original.AngVelY, result.AngVelY, 0.0001f);
-            Assert.AreEqual(original.AngVelZ, result.AngVelZ, 0.0001f);
-            Assert.AreEqual(original.Throttle, result.Throttle, 0.001f);
-            Assert.AreEqual(original.Pitch, result.Pitch, 0.001f);
-            Assert.AreEqual(original.Roll, result.Roll, 0.001f);
-            Assert.AreEqual(original.Yaw, result.Yaw, 0.001f);
-            Assert.AreEqual(original.NozzleAngle, result.NozzleAngle, 0.001f);
-            Assert.AreEqual(original.SpeedKIAS, result.SpeedKIAS, 0.001f);
-            Assert.AreEqual(original.BrakeState, result.BrakeState, 0.001f);
+
+            // Rotation is normalized then quantized (smallest-three, 10 bits per
+            // component) — compare against the normalized input.
+            float norm = (float)System.Math.Sqrt(
+                0.1f * 0.1f + 0.2f * 0.2f + 0.3f * 0.3f + 0.9f * 0.9f);
+            Assert.AreEqual(0.1f / norm, result.RotX, 0.002f);
+            Assert.AreEqual(0.2f / norm, result.RotY, 0.002f);
+            Assert.AreEqual(0.3f / norm, result.RotZ, 0.002f);
+            Assert.AreEqual(0.9f / norm, result.RotW, 0.002f);
+
+            Assert.AreEqual(original.VelX, result.VelX, 1f / 32f);
+            Assert.AreEqual(original.VelY, result.VelY, 1f / 32f);
+            Assert.AreEqual(original.VelZ, result.VelZ, 1f / 32f);
+            Assert.AreEqual(original.AngVelX, result.AngVelX, 0.001f);
+            Assert.AreEqual(original.AngVelY, result.AngVelY, 0.001f);
+            Assert.AreEqual(original.AngVelZ, result.AngVelZ, 0.001f);
+            Assert.AreEqual(original.Throttle, result.Throttle, 1f / 255f);
+            Assert.AreEqual(original.Pitch, result.Pitch, 1f / 127f);
+            Assert.AreEqual(original.Roll, result.Roll, 1f / 127f);
+            Assert.AreEqual(original.Yaw, result.Yaw, 1f / 127f);
+            Assert.AreEqual(original.NozzleAngle, result.NozzleAngle, 0.51f); // 1° steps
+
+            // SpeedKIAS is reconstructed from velocity magnitude in knots.
+            float expectedKnots = (float)System.Math.Sqrt(100f * 100f + 200f * 200f)
+                * PacketSerializer.MetersPerSecondToKnots;
+            Assert.AreEqual(expectedKnots, result.SpeedKIAS, 0.5f);
+
+            Assert.AreEqual(original.BrakeState, result.BrakeState, 1f / 255f);
             Assert.AreEqual(original.Flags, result.Flags);
             Assert.AreEqual(original.Timestamp, result.Timestamp, 0.001f);
         }
@@ -187,11 +201,12 @@ namespace TCAMultiplayer.Tests
             byte[] data = PacketSerializer.SerializeAircraftState(packet);
             var result = PacketSerializer.DeserializeAircraftState(data);
 
-            Assert.AreEqual(packet.Pitch, result.Pitch);
-            Assert.AreEqual(packet.Roll, result.Roll);
-            Assert.AreEqual(packet.Yaw, result.Yaw);
-            Assert.AreEqual(packet.Throttle, result.Throttle);
-            Assert.AreEqual(packet.NozzleAngle, result.NozzleAngle);
+            // Controls are quantized on the wire (sbyte/byte fixed point).
+            Assert.AreEqual(packet.Pitch, result.Pitch, 1f / 127f);
+            Assert.AreEqual(packet.Roll, result.Roll, 1f / 127f);
+            Assert.AreEqual(packet.Yaw, result.Yaw, 1f / 127f);
+            Assert.AreEqual(packet.Throttle, result.Throttle, 1f / 255f);
+            Assert.AreEqual(packet.NozzleAngle, result.NozzleAngle, 0.51f);
             Assert.IsTrue(result.IsFiring);
             Assert.IsTrue(result.IsFlareFiring);
             Assert.IsTrue(result.IsChaffFiring);
@@ -229,7 +244,8 @@ namespace TCAMultiplayer.Tests
 
             Assert.AreEqual(0UL, result.PlayerId);
             Assert.AreEqual(0u, result.SequenceNumber);
-            Assert.AreEqual("", result.AircraftType);
+            // Empty aircraft type is never put on the wire → null after deserialize.
+            Assert.IsNull(result.AircraftType);
             Assert.AreEqual(0.0, result.PosX, 0.001);
             Assert.AreEqual(0.0, result.PosY, 0.001);
             Assert.AreEqual(0.0, result.PosZ, 0.001);
@@ -238,7 +254,7 @@ namespace TCAMultiplayer.Tests
         }
 
         [Test]
-        public void AircraftState_MaxValues_Roundtrip()
+        public void AircraftState_MaxValues_ClampInsteadOfCorrupting()
         {
             var original = new AircraftStatePacket
             {
@@ -265,14 +281,30 @@ namespace TCAMultiplayer.Tests
 
             Assert.AreEqual(ulong.MaxValue, result.PlayerId);
             Assert.AreEqual(uint.MaxValue, result.SequenceNumber);
-            Assert.AreEqual(double.MaxValue, result.PosX);
-            Assert.AreEqual(float.MaxValue, result.RotX);
+            Assert.AreEqual(double.MaxValue, result.PosX); // doubles stay full precision
+
+            // uint.MaxValue % 64 != 0 → type omitted on this packet.
+            Assert.IsNull(result.AircraftType);
+
+            // Rotation (MaxValue, MaxValue, MaxValue, MaxValue) normalizes to
+            // (0.5, 0.5, 0.5, 0.5) before quantization.
+            Assert.AreEqual(0.5f, result.RotX, 0.002f);
+            Assert.AreEqual(0.5f, result.RotY, 0.002f);
+            Assert.AreEqual(0.5f, result.RotZ, 0.002f);
+            Assert.AreEqual(0.5f, result.RotW, 0.002f);
+
+            // Velocity and throttle clamp to the wire range.
+            Assert.AreEqual(short.MaxValue / 32f, result.VelX);
+            Assert.AreEqual(short.MaxValue / 32f, result.VelY);
+            Assert.AreEqual(short.MaxValue / 32f, result.VelZ);
+            Assert.AreEqual(1f, result.Throttle);
+
             Assert.AreEqual(byte.MaxValue, result.Flags);
             Assert.AreEqual(float.MaxValue, result.Timestamp);
         }
 
         [Test]
-        public void AircraftState_NullAircraftType_SerializesAsEmpty()
+        public void AircraftState_NullAircraftType_DeserializesAsNull()
         {
             var original = new AircraftStatePacket
             {
@@ -284,16 +316,23 @@ namespace TCAMultiplayer.Tests
             byte[] data = PacketSerializer.SerializeAircraftState(original);
             var result = PacketSerializer.DeserializeAircraftState(data);
 
-            Assert.AreEqual("", result.AircraftType);
+            Assert.IsNull(result.AircraftType);
         }
 
         [Test]
         public void AircraftState_Truncated_ReturnsDefault()
         {
-            // minBytes = 13; giving 5 triggers length check
+            // minBytes = 64; giving 5 triggers length check
             var result = PacketSerializer.DeserializeAircraftState(new byte[5]);
             Assert.AreEqual(0UL, result.PlayerId);
             Assert.AreEqual(0u, result.SequenceNumber);
+        }
+
+        [Test]
+        public void AircraftState_OneByteBelowMinimum_ReturnsDefault()
+        {
+            var result = PacketSerializer.DeserializeAircraftState(new byte[63]);
+            Assert.AreEqual(0UL, result.PlayerId);
         }
 
         [Test]
@@ -306,52 +345,14 @@ namespace TCAMultiplayer.Tests
         [Test]
         public void AircraftState_MidStreamTruncation_ReturnsDefault()
         {
-            // Passes minBytes check (13) but stream runs out reading doubles
-            // 13 bytes: PlayerId(8) + SeqNum(4) + empty string(1) = 13 exactly
-            // Then ReadDouble for PosX fails → EndOfStreamException → default
-            var result = PacketSerializer.DeserializeAircraftState(new byte[13]);
+            // 64 bytes passes the minBytes floor, but the HasType wire flag is
+            // set (payload offset 12) with a string length that exceeds the
+            // remaining bytes → EndOfStreamException → default.
+            var data = new byte[64];
+            data[12] = 0x01; // WireFlags: HasAircraftType
+            data[13] = 0x7F; // string length 127 > remaining bytes
+            var result = PacketSerializer.DeserializeAircraftState(data);
             Assert.AreEqual(0UL, result.PlayerId);
-        }
-
-        [Test]
-        public void AircraftState_LegacyWithoutSpeedAndBrake_Roundtrip()
-        {
-            using (var ms = new System.IO.MemoryStream())
-            using (var w = new System.IO.BinaryWriter(ms))
-            {
-                w.Write(7UL);
-                w.Write(99u);
-                w.Write("AV8B");
-                w.Write(10.0);
-                w.Write(20.0);
-                w.Write(30.0);
-                w.Write(0f);
-                w.Write(0f);
-                w.Write(0f);
-                w.Write(1f);
-                w.Write(100f);
-                w.Write(0f);
-                w.Write(200f);
-                w.Write(0.1f);
-                w.Write(0.2f);
-                w.Write(0.3f);
-                w.Write(0.75f);
-                w.Write(-0.1f);
-                w.Write(0.2f);
-                w.Write(0.3f);
-                w.Write(45f);
-                w.Write((byte)0b0010_1011);
-                w.Write(123.5f);
-
-                var result = PacketSerializer.DeserializeAircraftState(ms.ToArray());
-
-                Assert.AreEqual(7UL, result.PlayerId);
-                Assert.AreEqual(99u, result.SequenceNumber);
-                Assert.AreEqual(0b0010_1011, result.Flags);
-                Assert.AreEqual(123.5f, result.Timestamp, 0.001f);
-                Assert.AreEqual(0f, result.SpeedKIAS);
-                Assert.AreEqual(0f, result.BrakeState);
-            }
         }
 
         // ═══════════════════════════════════════════════════════════

@@ -18,6 +18,7 @@ namespace TCAMultiplayer.Combat
     {
         private const string Tag = "MISSILE-SYNC";
         private const float PositionSyncInterval = 0.1f; // 10Hz
+        private const float TrackingSyncInterval = 0.2f; // 5Hz
         private const float NativeMissileTimeoutCushion = 5f;
         private const float HardCorrectionDistance = 50f;
         private readonly GameSession _session;
@@ -28,14 +29,21 @@ namespace TCAMultiplayer.Combat
         private readonly FloatingOriginService _originService;
         private readonly RemoteMunitionSpawner _spawner;
         private readonly HashSet<int> _sentMissileLaunches = new HashSet<int>();
+        private readonly HashSet<int> _remoteMissileInstanceIds = new HashSet<int>();
         private readonly Dictionary<MissileNetworkKey, Munition> _remoteMissiles = new Dictionary<MissileNetworkKey, Munition>();
         private readonly Dictionary<MissileNetworkKey, Munition> _localMissiles = new Dictionary<MissileNetworkKey, Munition>();
         private readonly Dictionary<MissileNetworkKey, float> _remoteMissileLastUpdate = new Dictionary<MissileNetworkKey, float>();
         private readonly Dictionary<MissileNetworkKey, ulong> _lastSentTargetIds = new Dictionary<MissileNetworkKey, ulong>();
         private readonly Dictionary<MissileNetworkKey, bool> _lastSentTrackingStates = new Dictionary<MissileNetworkKey, bool>();
         private readonly Dictionary<MissileNetworkKey, bool> _lastRemoteMotorStates = new Dictionary<MissileNetworkKey, bool>();
+        private readonly List<MissileNetworkKey> _positionKeysScratch = new List<MissileNetworkKey>();
+        private readonly List<MissileNetworkKey> _trackingKeysScratch = new List<MissileNetworkKey>();
+        private readonly List<MissileNetworkKey> _expiredKeysScratch = new List<MissileNetworkKey>();
+        private readonly List<MissileNetworkKey> _staleKeysScratch = new List<MissileNetworkKey>();
+        private readonly Dictionary<ulong, PeerTargetCacheEntry> _peerTargetCache = new Dictionary<ulong, PeerTargetCacheEntry>();
         private int _nextMissileId = 1;
         private float _lastPositionSyncTime;
+        private float _lastTrackingSyncTime;
         private bool _disposed;
         public MissileSyncSystem(
             GameSession session, ConnectionManager connection, PacketRouter router,
@@ -75,7 +83,7 @@ namespace TCAMultiplayer.Combat
                 if (missile == null || missile.HasExploded) continue;
                 int unityId = missile.GetInstanceID();
                 if (_sentMissileLaunches.Contains(unityId)) continue;
-                if (_remoteMissiles.ContainsValue(missile)) continue; // Already tracked as remote
+                if (_remoteMissileInstanceIds.Contains(unityId)) continue; // Already tracked as remote
                 if (!IsLocalMissile(missile)) continue;
                 if (!missile.HasSeeker) continue; // Leave unguided munitions to BombSyncSystem
                 int networkId = _nextMissileId++;
@@ -109,12 +117,35 @@ namespace TCAMultiplayer.Combat
             if (ownship == null) return false;
             foreach (var peerId in _remoteManager.GetAllPeerIds())
             {
-                var aircraft = _remoteManager.GetAircraft(peerId);
-                if (aircraft == null) continue;
-                var peerTarget = aircraft.GetComponentInChildren<Target>();
-                if (ReferenceEquals(peerTarget, ownship)) return false;
+                var peerTarget = GetPeerTargetCached(peerId);
+                if (peerTarget != null && ReferenceEquals(peerTarget, ownship)) return false;
             }
             return true;
+        }
+
+        /// <summary>
+        /// Cached per-peer Target lookup for IsLocalMissile. Refetches when the peer's
+        /// clone changed or the cached aircraft/target is Unity-fake-null (destroyed).
+        /// </summary>
+        private Target GetPeerTargetCached(ulong peerId)
+        {
+            var aircraft = _remoteManager.GetAircraft(peerId);
+            if (aircraft == null)
+            {
+                _peerTargetCache.Remove(peerId);
+                return null;
+            }
+            if (_peerTargetCache.TryGetValue(peerId, out var entry)
+                && entry.Aircraft == aircraft && entry.Target != null)
+            {
+                return entry.Target;
+            }
+            var target = aircraft.GetComponentInChildren<Target>();
+            if (target != null)
+                _peerTargetCache[peerId] = new PeerTargetCacheEntry { Aircraft = aircraft, Target = target };
+            else
+                _peerTargetCache.Remove(peerId);
+            return target;
         }
 
         private void BroadcastLaunch(Munition missile, int networkId)
@@ -142,7 +173,9 @@ namespace TCAMultiplayer.Combat
         {
             if (Time.time - _lastPositionSyncTime < PositionSyncInterval) return;
             _lastPositionSyncTime = Time.time;
-            var keysSnapshot = new List<MissileNetworkKey>(_localMissiles.Keys);
+            var keysSnapshot = _positionKeysScratch;
+            keysSnapshot.Clear();
+            keysSnapshot.AddRange(_localMissiles.Keys);
             foreach (var key in keysSnapshot)
             {
                 if (!_localMissiles.TryGetValue(key, out var missile)) continue;
@@ -165,15 +198,21 @@ namespace TCAMultiplayer.Combat
                     IsActive = true,
                     MotorActive = IsMissileMotorActive(missile)
                 };
-                var payload = PacketSerializer.SerializeMissilePositionSync(packet);
-                _connection.BroadcastUnreliable(
-                    PacketSerializer.Serialize(PacketType.MissilePositionSync, payload));
+                // Single-buffer frame path (Phase 1.2): serialize [PacketType][payload]
+                // once into a pooled writer; wire bytes identical to Serialize + Broadcast.
+                var writer = PacketSerializer.SerializeMissilePositionSyncFrame(packet);
+                _connection.BroadcastUnreliableFrame(writer.FrameBuffer, writer.DataOffset, writer.DataLength);
+                writer.Release();
             }
         }
 
         private void SendTrackingUpdates()
         {
-            var keysSnapshot = new List<MissileNetworkKey>(_localMissiles.Keys);
+            if (Time.time - _lastTrackingSyncTime < TrackingSyncInterval) return;
+            _lastTrackingSyncTime = Time.time;
+            var keysSnapshot = _trackingKeysScratch;
+            keysSnapshot.Clear();
+            keysSnapshot.AddRange(_localMissiles.Keys);
             foreach (var key in keysSnapshot)
             {
                 if (!_localMissiles.TryGetValue(key, out var missile)) continue;
@@ -292,6 +331,7 @@ namespace TCAMultiplayer.Combat
             }
 
             _remoteMissiles[key] = missile;
+            _remoteMissileInstanceIds.Add(missile.GetInstanceID());
             _remoteMissileLastUpdate[key] = Time.time;
             _lastRemoteMotorStates[key] = true;
             missile.OnDestroyed += () => OnRemoteMissileDestroyed(key);
@@ -356,7 +396,8 @@ namespace TCAMultiplayer.Combat
 
         private void CleanupExpiredMissiles()
         {
-            var expired = new List<MissileNetworkKey>();
+            var expired = _expiredKeysScratch;
+            expired.Clear();
             foreach (var kvp in _localMissiles)
                 if (kvp.Value == null || kvp.Value.HasExploded) expired.Add(kvp.Key);
             foreach (var key in expired) RemoveLocalMissile(key);
@@ -369,7 +410,8 @@ namespace TCAMultiplayer.Combat
         private void CleanupStaleMissiles()
         {
             float now = Time.time;
-            var staleKeys = new List<MissileNetworkKey>();
+            var staleKeys = _staleKeysScratch;
+            staleKeys.Clear();
             foreach (var kvp in _remoteMissileLastUpdate)
             {
                 if (!_remoteMissiles.TryGetValue(kvp.Key, out var missile) || missile == null)
@@ -424,6 +466,7 @@ namespace TCAMultiplayer.Combat
         /// <summary>Clean up all remote missiles for a disconnected peer.</summary>
         public void CleanupPeerMissiles(ulong peerId)
         {
+            _peerTargetCache.Remove(peerId);
             var toRemove = new List<MissileNetworkKey>();
             foreach (var key in _remoteMissiles.Keys)
                 if (key.ShooterId == peerId) toRemove.Add(key);
@@ -448,6 +491,10 @@ namespace TCAMultiplayer.Combat
 
         private void RemoveRemoteMissile(MissileNetworkKey key)
         {
+            // ReferenceEquals sidesteps Unity's overloaded null check so the instance
+            // id of an already-destroyed missile is still removed from the set.
+            if (_remoteMissiles.TryGetValue(key, out var missile) && !ReferenceEquals(missile, null))
+                _remoteMissileInstanceIds.Remove(missile.GetInstanceID());
             _remoteMissiles.Remove(key);
             _remoteMissileLastUpdate.Remove(key);
             _lastRemoteMotorStates.Remove(key);
@@ -764,6 +811,12 @@ namespace TCAMultiplayer.Combat
             }
         }
 
+        private struct PeerTargetCacheEntry
+        {
+            public UniAircraft Aircraft;
+            public Target Target;
+        }
+
         private struct MissileNetworkKey : IEquatable<MissileNetworkKey>
         {
             public readonly ulong ShooterId;
@@ -828,12 +881,14 @@ namespace TCAMultiplayer.Combat
                 }
             }
             _remoteMissiles.Clear();
+            _remoteMissileInstanceIds.Clear();
             _remoteMissileLastUpdate.Clear();
             _localMissiles.Clear();
             _lastSentTargetIds.Clear();
             _lastSentTrackingStates.Clear();
             _lastRemoteMotorStates.Clear();
             _sentMissileLaunches.Clear();
+            _peerTargetCache.Clear();
             Log.Info(Tag, "Disposed");
         }
     }

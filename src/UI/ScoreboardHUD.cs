@@ -29,6 +29,13 @@ namespace TCAMultiplayer.UI
         private TextMeshProUGUI _deathsText;
         private Transform _compactHudParent;
         private GameHUD _compactHud;
+        // Reflected once: GameHUD.Canvas lookup runs every frame via
+        // EnsureCompactNativeHud, so cache the FieldInfo and the resolved
+        // canvas root per GameHUD instance.
+        private static readonly FieldInfo NativeHudCanvasField =
+            typeof(GameHUD).GetField("Canvas", BindingFlags.NonPublic | BindingFlags.Instance);
+        private GameHUD _canvasRootHud;
+        private RectTransform _canvasRootCache;
         private GameObject _killFeedPanel;
         private readonly List<KillFeedUIEntry> _killFeedEntries = new List<KillFeedUIEntry>();
         private GameObject _scoreboardPanel;
@@ -36,6 +43,14 @@ namespace TCAMultiplayer.UI
         private readonly List<ScoreboardRowUI> _scoreboardRows = new List<ScoreboardRowUI>();
         private bool _showFullScoreboard;
         private bool _uiBuilt;
+        // Event/dirty-driven rebuild state (perf plan 0.6): kill-feed text is
+        // baked at entry creation and only changes when ScoreTracker fires
+        // OnKillFeedUpdated; scoreboard rows rebuild on OnScoresChanged plus a
+        // low-rate refresh to catch name updates / joins that fire no event.
+        private const float ScoreboardRefreshInterval = 0.5f;
+        private bool _killFeedDirty = true;
+        private bool _scoresDirty = true;
+        private float _nextScoreboardRefresh;
 
         /// <summary>Set by the plugin: hide the whole HUD (K/D chips, kill feed,
         /// scoreboard) while another screen owns the view — e.g. the map respawn
@@ -44,8 +59,27 @@ namespace TCAMultiplayer.UI
 
         public void Init(GameSession session, ScoreTracker scoreTracker)
         {
+            UnsubscribeTracker();
             _session = session;
             _scoreTracker = scoreTracker;
+            if (_scoreTracker != null)
+            {
+                _scoreTracker.OnKillFeedUpdated += HandleKillFeedUpdated;
+                _scoreTracker.OnScoresChanged += HandleScoresChanged;
+            }
+            _killFeedDirty = true;
+            _scoresDirty = true;
+        }
+
+        private void HandleKillFeedUpdated(KillFeedEntry entry) => _killFeedDirty = true;
+
+        private void HandleScoresChanged() => _scoresDirty = true;
+
+        private void UnsubscribeTracker()
+        {
+            if (_scoreTracker == null) return;
+            _scoreTracker.OnKillFeedUpdated -= HandleKillFeedUpdated;
+            _scoreTracker.OnScoresChanged -= HandleScoresChanged;
         }
 
         private void Update()
@@ -112,6 +146,8 @@ namespace TCAMultiplayer.UI
             _scoreboardRows.Clear();
             _lastCompactKills = -1;
             _lastCompactDeaths = -1;
+            _killFeedDirty = true;
+            _scoresDirty = true;
             _uiBuilt = false;
         }
 
@@ -426,12 +462,16 @@ namespace TCAMultiplayer.UI
                 canvas.sortingOrder = aboveRespawnScreen ? 1100 : 100;
         }
 
-        private static RectTransform GetNativeHudCanvasRoot(GameHUD hud)
+        private RectTransform GetNativeHudCanvasRoot(GameHUD hud)
         {
-            var field = typeof(GameHUD).GetField("Canvas",
-                BindingFlags.NonPublic | BindingFlags.Instance);
-            var canvas = field?.GetValue(hud) as Canvas;
-            return canvas != null ? canvas.transform as RectTransform : null;
+            if (hud == _canvasRootHud && _canvasRootCache != null)
+                return _canvasRootCache;
+
+            var canvas = NativeHudCanvasField?.GetValue(hud) as Canvas;
+            var root = canvas != null ? canvas.transform as RectTransform : null;
+            _canvasRootHud = root != null ? hud : null;
+            _canvasRootCache = root;
+            return root;
         }
 
         private static TextMeshProUGUI CreateNativeHudText(Transform parent)
@@ -568,15 +608,21 @@ namespace TCAMultiplayer.UI
                     uiEntry.Root.SetActive(alpha > 0.01f);
                     uiEntry.CanvasGroup.alpha = alpha;
                     uiEntry.Background.color = new Color(0f, 0f, 0f, 0.52f * alpha);
-                    uiEntry.Text.text = data.IsSystemMessage
-                        ? $"<color={Green}>{data.Message}</color>"
-                        : $"<color={Green}>{data.KillerName}</color> [{data.WeaponName}] <color={Green}>{data.VictimName}</color>";
+                    // Entry text is immutable once added to the feed; rebuild the
+                    // strings (and TMP meshes) only when the feed itself changed.
+                    if (_killFeedDirty)
+                    {
+                        uiEntry.Text.text = data.IsSystemMessage
+                            ? $"<color={Green}>{data.Message}</color>"
+                            : $"<color={Green}>{data.KillerName}</color> [{data.WeaponName}] <color={Green}>{data.VictimName}</color>";
+                    }
                 }
                 else
                 {
                     uiEntry.Root.SetActive(false);
                 }
             }
+            _killFeedDirty = false;
         }
 
         private void UpdateFullScoreboard()
@@ -586,7 +632,15 @@ namespace TCAMultiplayer.UI
                 if (_scoreboardPanel.activeSelf) _scoreboardPanel.SetActive(false);
                 return;
             }
-            if (!_scoreboardPanel.activeSelf) _scoreboardPanel.SetActive(true);
+            bool justShown = !_scoreboardPanel.activeSelf;
+            if (justShown) _scoreboardPanel.SetActive(true);
+            // Rebuilding rows every frame while Tab is held was the hot path.
+            // Rebuild on score events, when first shown, and on a slow timer
+            // (names and player joins can change without OnScoresChanged).
+            if (!justShown && !_scoresDirty && Time.unscaledTime < _nextScoreboardRefresh)
+                return;
+            _scoresDirty = false;
+            _nextScoreboardRefresh = Time.unscaledTime + ScoreboardRefreshInterval;
             var scores = _scoreTracker.GetSortedScoreboard();
             ulong localId = _session.LocalPeerId;
 
@@ -641,6 +695,7 @@ namespace TCAMultiplayer.UI
 
         private void OnDestroy()
         {
+            UnsubscribeTracker();
             if (_compactPanel != null) { Object.Destroy(_compactPanel); _compactPanel = null; }
             if (_canvasGo != null) { Object.Destroy(_canvasGo); _canvasGo = null; }
             _uiBuilt = false;

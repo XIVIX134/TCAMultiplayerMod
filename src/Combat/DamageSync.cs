@@ -73,8 +73,9 @@ namespace TCAMultiplayer.Combat
             var payload = PacketSerializer.SerializeDamage(packet);
             var data = PacketSerializer.Serialize(PacketType.DamageDealt, payload);
             _connection.BroadcastReliable(data);
-            Log.Debug(Tag, $"Sent damage: {packet.Damage} to victim {victimPeerId} " +
-                           $"category={FormatWeaponCategory(packet.WeaponCategory)} weapon={packet.WeaponName}");
+            if (Log.DebugEnabled)
+                Log.Debug(Tag, $"Sent damage: {packet.Damage} to victim {victimPeerId} " +
+                               $"category={FormatWeaponCategory(packet.WeaponCategory)} weapon={packet.WeaponName}");
         }
 
         // ── Inbound: receive damage from remote shooter ──────────────
@@ -110,12 +111,14 @@ namespace TCAMultiplayer.Combat
 
             if (_session.ShouldSuppressFriendlyPlayerDamage(packet.AttackerId, packet.VictimId))
             {
-                Log.Debug(Tag, $"Ignoring friendly damage attacker={packet.AttackerId} victim={packet.VictimId}");
+                if (Log.DebugEnabled)
+                    Log.Debug(Tag, $"Ignoring friendly damage attacker={packet.AttackerId} victim={packet.VictimId}");
                 return;
             }
             if (_session.StateMachine.CurrentState != GameState.InGame)
             {
-                Log.Debug(Tag, $"Ignoring damage outside InGame state ({_session.StateMachine.CurrentState}) weapon={packet.WeaponName}");
+                if (Log.DebugEnabled)
+                    Log.Debug(Tag, $"Ignoring damage outside InGame state ({_session.StateMachine.CurrentState}) weapon={packet.WeaponName}");
                 return;
             }
 
@@ -142,7 +145,8 @@ namespace TCAMultiplayer.Combat
             if (_damageDedup.TryAccept(id))
                 return true;
 
-            Log.Debug(Tag, $"Ignoring duplicate/stale damage event {id} weapon={packet.WeaponName}");
+            if (Log.DebugEnabled)
+                Log.Debug(Tag, $"Ignoring duplicate/stale damage event {id} weapon={packet.WeaponName}");
             return false;
         }
 
@@ -151,7 +155,8 @@ namespace TCAMultiplayer.Combat
             var localPlayer = _session.GetLocalPlayer();
             if (localPlayer != null && !localPlayer.IsAlive)
             {
-                Log.Debug(Tag, $"Ignoring damage while local player is dead weapon={packet.WeaponName}");
+                if (Log.DebugEnabled)
+                    Log.Debug(Tag, $"Ignoring damage while local player is dead weapon={packet.WeaponName}");
                 return;
             }
 
@@ -181,14 +186,16 @@ namespace TCAMultiplayer.Combat
             if (victim != null
                 && (victim.IsAwaitingRespawn || (victim.LifeId != 0 && !victim.IsAlive)))
             {
-                Log.Debug(Tag, $"Ignoring clone damage for dead/respawning peer {packet.VictimId} weapon={packet.WeaponName}");
+                if (Log.DebugEnabled)
+                    Log.Debug(Tag, $"Ignoring clone damage for dead/respawning peer {packet.VictimId} weapon={packet.WeaponName}");
                 return;
             }
 
             var aircraft = _remoteManager.GetAircraft(packet.VictimId);
             if (aircraft == null)
             {
-                Log.Debug(Tag, $"Ignoring damage for unspawned remote victim {packet.VictimId} weapon={packet.WeaponName}");
+                if (Log.DebugEnabled)
+                    Log.Debug(Tag, $"Ignoring damage for unspawned remote victim {packet.VictimId} weapon={packet.WeaponName}");
                 return;
             }
 
@@ -217,7 +224,8 @@ namespace TCAMultiplayer.Combat
             if (TryApplyDamageToCampaignVehicle(packet))
                 return;
 
-            Log.Debug(Tag, $"Ignoring damage for unspawned campaign entity {packet.VictimCampaignEntityId} weapon={packet.WeaponName}");
+            if (Log.DebugEnabled)
+                Log.Debug(Tag, $"Ignoring damage for unspawned campaign entity {packet.VictimCampaignEntityId} weapon={packet.WeaponName}");
         }
 
         private bool TryApplyDamageToCampaignAircraft(DamagePacket packet)
@@ -520,12 +528,14 @@ namespace TCAMultiplayer.Combat
                 && state != GameState.Respawning
                 && state != GameState.Spawning)
             {
-                Log.Debug(Tag, $"Ignoring clone damage outside flight states ({state}) weapon={source.Weapon}");
+                if (Log.DebugEnabled)
+                    Log.Debug(Tag, $"Ignoring clone damage outside flight states ({state}) weapon={source.Weapon}");
                 return;
             }
             if (IsEnvironmentWeapon(source.Weapon) && !IsRecentLocalWeaponDamage(source))
             {
-                Log.Debug(Tag, $"Ignoring environment clone damage weapon={source.Weapon}");
+                if (Log.DebugEnabled)
+                    Log.Debug(Tag, $"Ignoring environment clone damage weapon={source.Weapon}");
                 return;
             }
 
@@ -563,7 +573,8 @@ namespace TCAMultiplayer.Combat
             }
             if (victimPeerId != 0 && _session.ShouldSuppressFriendlyPlayerDamage(_session.LocalPeerId, victimPeerId))
             {
-                Log.Debug(Tag, $"Ignoring friendly clone damage victim={victimPeerId} weapon={source.Weapon}");
+                if (Log.DebugEnabled)
+                    Log.Debug(Tag, $"Ignoring friendly clone damage victim={victimPeerId} weapon={source.Weapon}");
                 return;
             }
             var victim = victimPeerId != 0 ? _session.GetPlayer(victimPeerId) : null;
@@ -571,7 +582,8 @@ namespace TCAMultiplayer.Combat
                 && victim != null
                 && (victim.IsAwaitingRespawn || (victim.LifeId != 0 && !victim.IsAlive)))
             {
-                Log.Debug(Tag, $"Ignoring clone damage for dead/respawning peer {victimPeerId} weapon={source.Weapon}");
+                if (Log.DebugEnabled)
+                    Log.Debug(Tag, $"Ignoring clone damage for dead/respawning peer {victimPeerId} weapon={source.Weapon}");
                 return;
             }
 
@@ -719,6 +731,18 @@ namespace TCAMultiplayer.Combat
             return string.IsNullOrEmpty(partName) ? "hull" : partName;
         }
 
+        // Memo for the pure name-based heuristic classification below
+        // (LooksLikeGun/Missile/Rocket/Bomb repeatedly scan the string with
+        // OrdinalIgnoreCase searches). Keyed by normalized weapon name with an
+        // OrdinalIgnoreCase comparer to match the heuristics' comparisons.
+        // The active-munition lookup and the isExplosion/IsCausedByWeapon
+        // fallback stay outside the cache because they depend on live state.
+        // Weapon names come from a small fixed set of weapon definitions, so
+        // the bound is only a safety valve against pathological inputs.
+        private static readonly Dictionary<string, byte> _heuristicCategoryCache =
+            new Dictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
+        private const int HeuristicCategoryCacheLimit = 256;
+
         private static byte ResolveWeaponCategory(DamageSource source, bool isExplosion)
         {
             string weaponName = NormalizeWeaponName(source.Weapon);
@@ -726,18 +750,39 @@ namespace TCAMultiplayer.Combat
             if (activeMunitionCategory != DamageWeaponCategory.Unknown)
                 return activeMunitionCategory;
 
-            if (LooksLikeGun(weaponName))
-                return DamageWeaponCategory.Gun;
-            if (LooksLikeMissile(weaponName))
-                return DamageWeaponCategory.Missile;
-            if (LooksLikeRocket(weaponName))
-                return DamageWeaponCategory.Rocket;
-            if (LooksLikeBomb(weaponName))
-                return DamageWeaponCategory.Bomb;
+            byte heuristicCategory = ClassifyWeaponNameHeuristic(weaponName);
+            if (heuristicCategory != DamageWeaponCategory.Unknown)
+                return heuristicCategory;
 
             return isExplosion && source.IsCausedByWeapon
                 ? DamageWeaponCategory.OtherMunition
                 : DamageWeaponCategory.Unknown;
+        }
+
+        private static byte ClassifyWeaponNameHeuristic(string weaponName)
+        {
+            if (string.IsNullOrEmpty(weaponName))
+                return DamageWeaponCategory.Unknown;
+
+            byte category;
+            if (_heuristicCategoryCache.TryGetValue(weaponName, out category))
+                return category;
+
+            if (LooksLikeGun(weaponName))
+                category = DamageWeaponCategory.Gun;
+            else if (LooksLikeMissile(weaponName))
+                category = DamageWeaponCategory.Missile;
+            else if (LooksLikeRocket(weaponName))
+                category = DamageWeaponCategory.Rocket;
+            else if (LooksLikeBomb(weaponName))
+                category = DamageWeaponCategory.Bomb;
+            else
+                category = DamageWeaponCategory.Unknown;
+
+            if (_heuristicCategoryCache.Count >= HeuristicCategoryCacheLimit)
+                _heuristicCategoryCache.Clear();
+            _heuristicCategoryCache[weaponName] = category;
+            return category;
         }
 
         private static byte ResolveActiveMunitionCategory(string weaponName)

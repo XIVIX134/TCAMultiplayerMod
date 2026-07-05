@@ -22,9 +22,12 @@ namespace TCAMultiplayer.Combat
         private readonly FloatingOriginService _originService;
         private readonly RemoteMunitionSpawner _spawner;
         private readonly HashSet<int> _sentBombDrops = new HashSet<int>();
+        private readonly HashSet<int> _remoteBombInstanceIds = new HashSet<int>();
         private readonly Dictionary<int, Munition> _localBombs = new Dictionary<int, Munition>();
         private readonly Dictionary<BombKey, Munition> _remoteBombs = new Dictionary<BombKey, Munition>();
         private readonly Dictionary<BombKey, ulong> _remoteShooters = new Dictionary<BombKey, ulong>();
+        private readonly List<int> _expiredLocalScratch = new List<int>();
+        private readonly List<BombKey> _expiredRemoteScratch = new List<BombKey>();
         private int _nextBombId = 1;
         private bool _disposed;
 
@@ -62,7 +65,7 @@ namespace TCAMultiplayer.Combat
                 if (munition.HasSeeker) continue; // Guided munitions handled by MissileSyncSystem
                 int unityId = munition.GetInstanceID();
                 if (_sentBombDrops.Contains(unityId)) continue;
-                if (_remoteBombs.ContainsValue(munition)) continue; // Already tracked as remote
+                if (_remoteBombInstanceIds.Contains(unityId)) continue; // Already tracked as remote
                 if (!IsLocalMunition(munition)) continue;
                 int networkId = _nextBombId++;
                 _sentBombDrops.Add(unityId);
@@ -192,6 +195,7 @@ namespace TCAMultiplayer.Combat
             if (key.HasNetworkId)
             {
                 _remoteBombs[key] = bomb;
+                _remoteBombInstanceIds.Add(bomb.GetInstanceID());
                 _remoteShooters[key] = packet.ShooterId;
                 var cKey = key;
                 bomb.OnDestroyed += () => OnRemoteBombDestroyed(cKey);
@@ -201,19 +205,28 @@ namespace TCAMultiplayer.Combat
 
         private void CleanupExpiredBombs()
         {
-            var expired = new List<int>();
+            var expired = _expiredLocalScratch;
+            expired.Clear();
             foreach (var kvp in _localBombs)
                 if (kvp.Value == null || kvp.Value.HasExploded) expired.Add(kvp.Key);
             foreach (int id in expired) _localBombs.Remove(id);
 
-            var remoteExpired = new List<BombKey>();
+            var remoteExpired = _expiredRemoteScratch;
+            remoteExpired.Clear();
             foreach (var kvp in _remoteBombs)
                 if (kvp.Value == null || kvp.Value.HasExploded) remoteExpired.Add(kvp.Key);
             foreach (var id in remoteExpired)
-            {
-                _remoteBombs.Remove(id);
-                _remoteShooters.Remove(id);
-            }
+                UntrackRemoteBomb(id);
+        }
+
+        private void UntrackRemoteBomb(BombKey key)
+        {
+            // ReferenceEquals sidesteps Unity's overloaded null check so the instance
+            // id of an already-destroyed bomb is still removed from the set.
+            if (_remoteBombs.TryGetValue(key, out var bomb) && !ReferenceEquals(bomb, null))
+                _remoteBombInstanceIds.Remove(bomb.GetInstanceID());
+            _remoteBombs.Remove(key);
+            _remoteShooters.Remove(key);
         }
 
         private void OnLocalBombDestroyed(Munition bomb, int unityId, int networkId)
@@ -225,8 +238,7 @@ namespace TCAMultiplayer.Combat
 
         private void OnRemoteBombDestroyed(BombKey key)
         {
-            _remoteBombs.Remove(key);
-            _remoteShooters.Remove(key);
+            UntrackRemoteBomb(key);
         }
 
         /// <summary>Clean up all remote bombs for a disconnected peer.</summary>
@@ -239,8 +251,7 @@ namespace TCAMultiplayer.Combat
             {
                 if (_remoteBombs.TryGetValue(id, out var bomb))
                 {
-                    _remoteBombs.Remove(id);
-                    _remoteShooters.Remove(id);
+                    UntrackRemoteBomb(id);
                     if (bomb != null && !bomb.HasExploded)
                     {
                         try { UnityEngine.Object.Destroy(bomb.gameObject); }
@@ -260,8 +271,7 @@ namespace TCAMultiplayer.Combat
             if (!_remoteBombs.TryGetValue(key, out var bomb))
                 return;
 
-            _remoteBombs.Remove(key);
-            _remoteShooters.Remove(key);
+            UntrackRemoteBomb(key);
 
             if (bomb == null || bomb.HasExploded)
                 return;
@@ -304,6 +314,7 @@ namespace TCAMultiplayer.Combat
                 }
             }
             _remoteBombs.Clear();
+            _remoteBombInstanceIds.Clear();
             _remoteShooters.Clear();
             _sentBombDrops.Clear();
             _localBombs.Clear();

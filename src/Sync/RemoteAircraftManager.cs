@@ -72,10 +72,19 @@ namespace TCAMultiplayer.Sync
                 {
                     PeerId = peerId,
                     Buffer = CreateInterpolationBuffer(),
-                    AircraftType = packet.AircraftType ?? "F-16C"
+                    AircraftType = ResolveInitialAircraftType(peerId, packet.AircraftType)
                 };
                 _peers[peerId] = peer;
                 Log.Info(Tag, $"New remote peer {peerId} with aircraft {peer.AircraftType}");
+            }
+            else if (!peer.IsSpawned && !string.IsNullOrEmpty(packet.AircraftType)
+                && peer.AircraftType != packet.AircraftType)
+            {
+                // The compact wire format omits the type on most packets; if the
+                // peer was created from a type-less packet with a fallback type,
+                // latch the authoritative type from a later packet before spawn.
+                Log.Info(Tag, $"Peer {peerId} aircraft type corrected {peer.AircraftType} -> {packet.AircraftType} before spawn");
+                peer.AircraftType = packet.AircraftType;
             }
 
             if (peer.IsWaitingForRespawn)
@@ -131,6 +140,23 @@ namespace TCAMultiplayer.Sync
                 Log.Info(Tag, $"First state packet from peer {peer.PeerId} — spawning remote aircraft ({peer.AircraftType})");
                 SpawnRemote(peer, packet);
             }
+        }
+
+        /// <summary>
+        /// Picks the aircraft type for a newly seen peer. State packets only
+        /// carry the type periodically (compact wire format), so fall back to
+        /// the lobby-synced selection before the hardcoded default.
+        /// </summary>
+        private string ResolveInitialAircraftType(ulong peerId, string packetAircraftType)
+        {
+            if (!string.IsNullOrEmpty(packetAircraftType))
+                return packetAircraftType;
+
+            var player = _session.GetPlayer(peerId);
+            if (player != null && !string.IsNullOrEmpty(player.SelectedAircraft))
+                return player.SelectedAircraft;
+
+            return "F-16C";
         }
 
         /// <summary>
@@ -349,7 +375,14 @@ namespace TCAMultiplayer.Sync
         /// <summary>Get a remote peer's aircraft (null if not spawned)</summary>
         public UniAircraft GetAircraft(ulong peerId)
         {
-            return _peers.TryGetValue(peerId, out var peer) ? peer.Aircraft : null;
+            if (!_peers.TryGetValue(peerId, out var peer))
+                return null;
+
+            // Unity fake-null guard: a natively destroyed clone (e.g. death VFX
+            // ran DestroyAircraft) leaves peer.Aircraft as a destroyed object
+            // that compares equal to null via Unity's operator but still passes
+            // C# `?.` checks downstream. Return a real null instead.
+            return peer.Aircraft != null ? peer.Aircraft : null;
         }
 
         /// <summary>Get a remote peer's interpolation buffer</summary>

@@ -144,7 +144,8 @@ namespace TCAMultiplayer.Combat
                 _connection.BroadcastReliable(data);
             else
                 _connection.BroadcastUnreliable(data); // cosmetic — losing one is fine
-            Log.Debug(Tag, $"Broadcast explosion at ({absX:F1}, {absY:F1}, {absZ:F1}) r={p.Explosion.Radius:F1} player={playerCaused}");
+            if (Log.DebugEnabled)
+                Log.Debug(Tag, $"Broadcast explosion at ({absX:F1}, {absY:F1}, {absZ:F1}) r={p.Explosion.Radius:F1} player={playerCaused}");
 
             // Craters are persistent world state; replicate the player's and
             // large AI blasts (bombs), not every AI shell scuff.
@@ -193,7 +194,8 @@ namespace TCAMultiplayer.Combat
             var payload = PacketSerializer.SerializeCraterSpawn(packet);
             var data = PacketSerializer.Serialize(PacketType.CraterSpawn, payload);
             _connection.BroadcastReliable(data);
-            Log.Debug(Tag, $"Broadcast crater size={packet.CraterSize}");
+            if (Log.DebugEnabled)
+                Log.Debug(Tag, $"Broadcast crater size={packet.CraterSize}");
         }
 
         private void HandleAnythingDestroyed(DestroyedEvent evt)
@@ -216,8 +218,9 @@ namespace TCAMultiplayer.Combat
 
             var payload = PacketSerializer.SerializeBuildingDestroy(packet);
             _connection.BroadcastReliable(PacketSerializer.Serialize(PacketType.BuildingDestroy, payload));
-            Log.Debug(Tag, $"Broadcast world destroy kind={packet.ObjectKind} name='{packet.ObjectName}' " +
-                           $"type={packet.TargetType} at ({packet.PosX:F1}, {packet.PosY:F1}, {packet.PosZ:F1})");
+            if (Log.DebugEnabled)
+                Log.Debug(Tag, $"Broadcast world destroy kind={packet.ObjectKind} name='{packet.ObjectName}' " +
+                               $"type={packet.TargetType} at ({packet.PosX:F1}, {packet.PosY:F1}, {packet.PosZ:F1})");
         }
 
         private void HandleLocalAircraftDestroyed(UniAircraft aircraft)
@@ -279,8 +282,9 @@ namespace TCAMultiplayer.Combat
 
             var payload = PacketSerializer.SerializeAircraftDestructionVfx(packet);
             _connection.BroadcastReliable(PacketSerializer.Serialize(PacketType.AircraftDestructionVfx, payload));
-            Log.Debug(Tag, $"Broadcast aircraft destruction VFX for peer {_session.LocalPeerId} " +
-                           $"reason={packet.DestructionReason}");
+            if (Log.DebugEnabled)
+                Log.Debug(Tag, $"Broadcast aircraft destruction VFX for peer {_session.LocalPeerId} " +
+                               $"reason={packet.DestructionReason}");
         }
 
         // ── Remote Packet Handlers ───────────────────────────────────────
@@ -303,7 +307,8 @@ namespace TCAMultiplayer.Combat
 
             SpawnExplosionVfx(localPos, packet.BlastRadius, packet.EffectPath,
                 packet.ExplosionType, packet.ImpactSurface);
-            Log.Debug(Tag, $"Remote explosion from {fromPeerId} at {localPos} r={packet.BlastRadius:F1}");
+            if (Log.DebugEnabled)
+                Log.Debug(Tag, $"Remote explosion from {fromPeerId} at {localPos} r={packet.BlastRadius:F1}");
         }
 
         private void HandleCraterSpawnRaw(ulong fromPeerId, byte[] rawData)
@@ -314,7 +319,8 @@ namespace TCAMultiplayer.Combat
             var packet = PacketSerializer.DeserializeCraterSpawn(payload);
             var localPos = _originService.AbsoluteToLocal(packet.PosX, packet.PosY, packet.PosZ);
             SpawnCrater(localPos, packet.CraterSize);
-            Log.Debug(Tag, $"Remote crater size={packet.CraterSize} from {fromPeerId}");
+            if (Log.DebugEnabled)
+                Log.Debug(Tag, $"Remote crater size={packet.CraterSize} from {fromPeerId}");
         }
 
         private void HandleBuildingDestroyRaw(ulong fromPeerId, byte[] rawData)
@@ -325,8 +331,9 @@ namespace TCAMultiplayer.Combat
             var packet = PacketSerializer.DeserializeBuildingDestroy(payload);
             var localPos = _originService.AbsoluteToLocal(packet.PosX, packet.PosY, packet.PosZ);
             DestroyWorldObject(packet, localPos);
-            Log.Debug(Tag, $"World object destroyed from {fromPeerId}: kind={packet.ObjectKind} " +
-                           $"name='{packet.ObjectName}' id={packet.BuildingInstanceId}");
+            if (Log.DebugEnabled)
+                Log.Debug(Tag, $"World object destroyed from {fromPeerId}: kind={packet.ObjectKind} " +
+                               $"name='{packet.ObjectName}' id={packet.BuildingInstanceId}");
         }
 
         private void HandleAircraftDestructionVfxRaw(ulong fromPeerId, byte[] rawData)
@@ -344,7 +351,8 @@ namespace TCAMultiplayer.Combat
             var rotation = new Quaternion(packet.RotX, packet.RotY, packet.RotZ, packet.RotW);
             var velocity = new Vector3(packet.VelX, packet.VelY, packet.VelZ);
             _remoteManager.PlayPeerDeath(packet.VictimId, localPos, rotation, packet.DestructionReason, velocity);
-            Log.Debug(Tag, $"Destruction VFX for {packet.VictimId} from {fromPeerId}");
+            if (Log.DebugEnabled)
+                Log.Debug(Tag, $"Destruction VFX for {packet.VictimId} from {fromPeerId}");
         }
 
         // ── VFX Spawning ─────────────────────────────────────────────────
@@ -558,8 +566,9 @@ namespace TCAMultiplayer.Combat
 
                 if (TryDestroyDamageable(packet, expectedPosition)) return;
 
-                Log.Debug(Tag, $"World object not found near {expectedPosition} " +
-                               $"kind={packet.ObjectKind} name='{packet.ObjectName}'");
+                if (Log.DebugEnabled)
+                    Log.Debug(Tag, $"World object not found near {expectedPosition} " +
+                                   $"kind={packet.ObjectKind} name='{packet.ObjectName}'");
             }
             catch (Exception ex)
             {
@@ -582,7 +591,8 @@ namespace TCAMultiplayer.Combat
             else if (!building.IsDestroyed)
                 building.DestroyBuilding();
 
-            Log.Debug(Tag, $"Destroyed building '{building.name}' via world sync");
+            if (Log.DebugEnabled)
+                Log.Debug(Tag, $"Destroyed building '{building.name}' via world sync");
             return true;
         }
 
@@ -596,7 +606,8 @@ namespace TCAMultiplayer.Combat
             else if (vehicle.Target != null && !vehicle.Target.IsDestroyed)
                 vehicle.DestroyVehicle();
 
-            Log.Debug(Tag, $"Destroyed vehicle '{vehicle.name}' via world sync");
+            if (Log.DebugEnabled)
+                Log.Debug(Tag, $"Destroyed vehicle '{vehicle.name}' via world sync");
             return true;
         }
 
@@ -606,7 +617,8 @@ namespace TCAMultiplayer.Combat
             if (damageable == null) return false;
 
             damageable.InstantlyDestroy();
-            Log.Debug(Tag, $"Destroyed damageable '{damageable.name}' via world sync");
+            if (Log.DebugEnabled)
+                Log.Debug(Tag, $"Destroyed damageable '{damageable.name}' via world sync");
             return true;
         }
 

@@ -35,6 +35,25 @@ namespace TCAMultiplayer.Combat
         private readonly Dictionary<ulong, bool> _remoteFiringState = new Dictionary<ulong, bool>();
         private readonly Dictionary<int, float> _lastGunSafetyRefresh = new Dictionary<int, float>();
 
+        // Phase 3.1: shared damageable-derived ignore lists, rebuilt at most once
+        // per DamageableCacheInterval and shared across all remote guns instead of
+        // running FindObjectsByType<Damageable> per gun on every safety refresh.
+        private const float DamageableCacheInterval = 1f;
+        private static readonly List<Collider> _damageableIgnoredColliders = new List<Collider>();
+        private static readonly List<Rigidbody> _damageableIgnoredRigidbodies = new List<Rigidbody>();
+        private static float _damageableCacheTime = float.NegativeInfinity;
+
+        // Phase 3.1: per-FireControl shooter collider/rigidbody cache keyed by
+        // instance ID. Validated by reference against the current shooter lookup,
+        // so despawn (Unity fake-null) or reparenting triggers a rebuild.
+        private sealed class ShooterIgnoreCache
+        {
+            public UniAircraft Shooter;
+            public Collider[] Colliders;
+            public Rigidbody[] Rigidbodies;
+        }
+        private readonly Dictionary<int, ShooterIgnoreCache> _shooterIgnoreCache = new Dictionary<int, ShooterIgnoreCache>();
+
         private bool _disposed;
         private bool _loggedGunCheck;
         private readonly HashSet<ulong> _loggedRemoteGunCheck = new HashSet<ulong>();
@@ -198,10 +217,45 @@ namespace TCAMultiplayer.Combat
                     gun.Reload();
 
                 var shooter = fireControl.GetComponentInParent<UniAircraft>();
-                foreach (var collider in BuildVisualOnlyIgnoredColliders(shooter))
-                    gun.AddIgnoredCollider(collider);
-                foreach (var rb in BuildVisualOnlyIgnoredRigidbodies(shooter))
-                    gun.AddIgnoredRigidbody(rb);
+
+                // Per-shooter self-collider lists, cached per FireControl and
+                // rebuilt when the shooter reference changes (including despawn,
+                // where GetComponentInParent returns a different/null reference).
+                if (!_shooterIgnoreCache.TryGetValue(gunId, out var shooterCache)
+                    || !ReferenceEquals(shooterCache.Shooter, shooter))
+                {
+                    shooterCache = new ShooterIgnoreCache
+                    {
+                        Shooter = shooter,
+                        Colliders = shooter != null
+                            ? shooter.GetComponentsInChildren<Collider>(true)
+                            : Array.Empty<Collider>(),
+                        Rigidbodies = shooter != null
+                            ? shooter.GetComponentsInChildren<Rigidbody>(true)
+                            : Array.Empty<Rigidbody>()
+                    };
+                    _shooterIgnoreCache[gunId] = shooterCache;
+                }
+
+                // Global damageable-derived lists, shared across all remote guns.
+                RefreshDamageableCaches(now);
+
+                // Gun2.AddIgnoredCollider/AddIgnoredRigidbody dedup via HashSet,
+                // so re-feeding cached entries is cheap. Skip Unity fake-nulls
+                // from destroyed objects that may linger in the caches.
+                foreach (var collider in shooterCache.Colliders)
+                    if (collider != null)
+                        gun.AddIgnoredCollider(collider);
+                foreach (var rb in shooterCache.Rigidbodies)
+                    if (rb != null)
+                        gun.AddIgnoredRigidbody(rb);
+
+                foreach (var collider in _damageableIgnoredColliders)
+                    if (collider != null)
+                        gun.AddIgnoredCollider(collider);
+                foreach (var rb in _damageableIgnoredRigidbodies)
+                    if (rb != null)
+                        gun.AddIgnoredRigidbody(rb);
             }
             catch (Exception ex)
             {
@@ -209,32 +263,34 @@ namespace TCAMultiplayer.Combat
             }
         }
 
-        private static List<Collider> BuildVisualOnlyIgnoredColliders(UniAircraft shooter)
+        /// <summary>
+        /// Rebuilds the shared damageable-derived ignore lists at most once per
+        /// DamageableCacheInterval. A newly spawned damageable is picked up within
+        /// that interval, matching the pre-existing ~1s refresh cadence.
+        /// </summary>
+        private static void RefreshDamageableCaches(float now)
         {
-            var ignored = new HashSet<Collider>();
-            AddColliders(ignored, shooter?.GetComponentsInChildren<Collider>(true));
+            if (now - _damageableCacheTime < DamageableCacheInterval) return;
+            _damageableCacheTime = now;
 
-            var damageables = UnityEngine.Object.FindObjectsByType<Damageable>(FindObjectsSortMode.None);
-            foreach (var damageable in damageables)
-                AddColliders(ignored, damageable?.GetComponentsInChildren<Collider>(true));
+            _damageableIgnoredColliders.Clear();
+            _damageableIgnoredRigidbodies.Clear();
 
-            return new List<Collider>(ignored);
-        }
-
-        private static List<Rigidbody> BuildVisualOnlyIgnoredRigidbodies(UniAircraft shooter)
-        {
-            var ignored = new HashSet<Rigidbody>();
-            AddRigidbodies(ignored, shooter?.GetComponentsInChildren<Rigidbody>(true));
+            var colliderSet = new HashSet<Collider>();
+            var rigidbodySet = new HashSet<Rigidbody>();
 
             var damageables = UnityEngine.Object.FindObjectsByType<Damageable>(FindObjectsSortMode.None);
             foreach (var damageable in damageables)
             {
-                var rb = damageable != null ? damageable.GetComponentInParent<Rigidbody>() : null;
+                if (damageable == null) continue;
+                AddColliders(colliderSet, damageable.GetComponentsInChildren<Collider>(true));
+                var rb = damageable.GetComponentInParent<Rigidbody>();
                 if (rb != null)
-                    ignored.Add(rb);
+                    rigidbodySet.Add(rb);
             }
 
-            return new List<Rigidbody>(ignored);
+            _damageableIgnoredColliders.AddRange(colliderSet);
+            _damageableIgnoredRigidbodies.AddRange(rigidbodySet);
         }
 
         private static void AddColliders(HashSet<Collider> set, Collider[] colliders)
@@ -243,14 +299,6 @@ namespace TCAMultiplayer.Combat
             foreach (var collider in colliders)
                 if (collider != null)
                     set.Add(collider);
-        }
-
-        private static void AddRigidbodies(HashSet<Rigidbody> set, Rigidbody[] rigidbodies)
-        {
-            if (rigidbodies == null) return;
-            foreach (var rb in rigidbodies)
-                if (rb != null)
-                    set.Add(rb);
         }
 
         // ── Cleanup ──────────────────────────────────────────────────────
@@ -293,6 +341,12 @@ namespace TCAMultiplayer.Combat
 
             _remoteFiringState.Clear();
             _lastGunSafetyRefresh.Clear();
+            _shooterIgnoreCache.Clear();
+
+            // Reset shared caches so a new session never feeds stale scene objects.
+            _damageableIgnoredColliders.Clear();
+            _damageableIgnoredRigidbodies.Clear();
+            _damageableCacheTime = float.NegativeInfinity;
 
             Log.Info(Tag, "Gun sync system disposed");
         }

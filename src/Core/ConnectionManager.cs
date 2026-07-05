@@ -82,9 +82,32 @@ namespace TCAMultiplayer.Core
         /// <summary>True if the transport is currently connected.</summary>
         public bool IsConnected => _transport?.IsConnected ?? false;
 
+        // PERF: snapshot of the transport peer list, rebuilt lazily and invalidated
+        // whenever peers connect/disconnect or the transport changes/clears. Avoids a
+        // LINQ ToArray() allocation on every ConnectedPeers read (polled per frame by
+        // UI/diagnostics). Exposed as IReadOnlyCollection so callers can't mutate it.
+        private ulong[] _connectedPeersSnapshot;
+
         /// <summary>Peer IDs currently connected at the transport level.</summary>
         public IReadOnlyCollection<ulong> ConnectedPeers
-            => _transport?.ConnectedPeers?.ToArray() ?? Array.Empty<ulong>();
+        {
+            get
+            {
+                var snapshot = _connectedPeersSnapshot;
+                if (snapshot == null)
+                {
+                    snapshot = _transport?.ConnectedPeers?.ToArray() ?? Array.Empty<ulong>();
+                    _connectedPeersSnapshot = snapshot;
+                }
+                return snapshot;
+            }
+        }
+
+        /// <summary>Force the next ConnectedPeers read to re-query the transport.</summary>
+        private void InvalidateConnectedPeersSnapshot()
+        {
+            _connectedPeersSnapshot = null;
+        }
 
         /// <summary>Transport configuration backing the current connection.</summary>
         public TransportConfig Config => _config;
@@ -153,6 +176,7 @@ namespace TCAMultiplayer.Core
             _transport = newTransport;
             _diagnostics = _transport as ITransportDiagnostics;
             _reliability = new ReliabilityLayer(_transport, _config);
+            InvalidateConnectedPeersSnapshot();
 
             // Wire new transport events
             _transport.OnPeerConnected += HandlePeerConnected;
@@ -184,6 +208,7 @@ namespace TCAMultiplayer.Core
             }
 
             _reliability.Clear();
+            InvalidateConnectedPeersSnapshot();
             SetStatusMessage(FormatHostStatus(port));
             _transport.StartHost(port);
 
@@ -217,6 +242,7 @@ namespace TCAMultiplayer.Core
             }
 
             _reliability.Clear();
+            InvalidateConnectedPeersSnapshot();
             _pendingJoinAddress = address ?? "";
             _pendingJoinPort = port;
             SetStatusMessage(FormatJoinStatus(_pendingJoinAddress, _pendingJoinPort));
@@ -253,6 +279,7 @@ namespace TCAMultiplayer.Core
             }
 
             _transport.Disconnect();
+            InvalidateConnectedPeersSnapshot();
 
             _reliability.Clear();
             _router.Clear();
@@ -284,6 +311,7 @@ namespace TCAMultiplayer.Core
                 _session.RemovePlayer(peerId);
             _reliability.RemovePeer(peerId);
             _transport.DisconnectPeer(peerId);
+            InvalidateConnectedPeersSnapshot();
             SetStatusMessage($"Peer {peerId} disconnected");
             OnPeerLeft?.Invoke(peerId);
         }
@@ -358,6 +386,18 @@ namespace TCAMultiplayer.Core
         {
             ThrowIfDisposed();
             _reliability.BroadcastUnreliable(data, except);
+        }
+
+        /// <summary>
+        /// Broadcast a payload living inside a larger buffer unreliably without
+        /// an exact-size copy when the transport supports it. See
+        /// <see cref="ReliabilityLayer.BroadcastUnreliableFrame"/> for the
+        /// buffer/headroom contract.
+        /// </summary>
+        public void BroadcastUnreliableFrame(byte[] buffer, int offset, int length, ulong? except = null)
+        {
+            ThrowIfDisposed();
+            _reliability.BroadcastUnreliableFrame(buffer, offset, length, except);
         }
 
         /// <summary>Number of reliable packets still awaiting ACK for a peer.</summary>
@@ -453,6 +493,8 @@ namespace TCAMultiplayer.Core
 
         private void HandlePeerConnected(ulong peerId)
         {
+            InvalidateConnectedPeersSnapshot();
+
             if (_session == null) return;
 
             // On CLIENT: transport assigns our real peer ID during handshake.
@@ -504,6 +546,8 @@ namespace TCAMultiplayer.Core
 
         private void HandlePeerDisconnected(ulong peerId)
         {
+            InvalidateConnectedPeersSnapshot();
+
             if (_session == null) return;
 
             if (!_session.IsHost && peerId == 1)

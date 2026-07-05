@@ -426,7 +426,12 @@ namespace TCAMultiplayer.Protocol
         /// <summary>Sequence number for ordering (drop out-of-order packets).</summary>
         public uint SequenceNumber;
 
-        /// <summary>Aircraft type for initial spawn (may be empty).</summary>
+        /// <summary>
+        /// Aircraft type for initial spawn. To save bandwidth it is only on the
+        /// wire for early packets and periodically afterwards
+        /// (PacketSerializer.ShouldSendAircraftType); deserialized packets carry
+        /// null when it was omitted — consumers must fall back to session data.
+        /// </summary>
         public string AircraftType;
 
         // Position (world space — doubles for precision with FloatingOrigin)
@@ -458,8 +463,11 @@ namespace TCAMultiplayer.Protocol
         public float NozzleAngle;  // VTOL nozzle angle in degrees
 
         // Physics and Aerodynamics
+        // SpeedKIAS is NOT serialized: it is reconstructed on deserialize from
+        // velocity magnitude (m/s → knots). Only drives remote animation
+        // heuristics (flaps, swing wings), so the TAS approximation is fine.
         public float SpeedKIAS;    // Indicated Airspeed in Knots
-        public float BrakeState;   // 0-1 Airbrake/Wheel brake
+        public float BrakeState;   // 0-1 Airbrake/Wheel brake (quantized to 1/255 on the wire)
 
         /// <summary>
         /// Packed boolean flags:

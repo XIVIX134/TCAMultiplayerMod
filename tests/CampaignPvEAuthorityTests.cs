@@ -109,6 +109,79 @@ namespace TCAMultiplayer.Tests
             }
         }
 
+        // Regression: clients must capture the host's authoritative clock from
+        // CampaignMissionStart itself (the fallback source used before/while the
+        // first runtime snapshot lands), not wait for snapshot cadence. The
+        // actual environment apply is a Unity-side effect that can't run
+        // headless, so this guards the plumbing that feeds it.
+        [Test]
+        public void ClientCapturesHostClockFromMissionStart()
+        {
+            var network = new FakeNetworkHarness();
+            using (var session = new GameSession(isHost: false))
+            using (var transport = network.CreateClient(2))
+            using (var connection = new ConnectionManager(transport))
+            {
+                session.LocalPeerId = 2;
+                session.StateMachine.TryTransition(GameState.ClientLobby);
+                session.StateMachine.TryTransition(GameState.Loading);
+                var router = new PacketRouter();
+                using (var manager = new CampaignPvEManager(session, connection, router))
+                {
+                    router.Route(1, Frame(PacketType.CampaignMissionStart,
+                        PacketSerializer.SerializeCampaignMissionStart(new CampaignMissionStartPacket
+                        {
+                            CampaignName = "TestCampaign",
+                            CampaignMissionName = "TestMission",
+                            ArenaMissionName = "TestArena",
+                            StartTimeHours = 6f,
+                            TimePasses = true,
+                            CurrentTimeSeconds = 23456f
+                        })));
+
+                    Assert.AreEqual(23456f, ReadHostClock(manager));
+                }
+            }
+        }
+
+        // Same clock capture must reject non-host senders along with the packet.
+        [Test]
+        public void ClientIgnoresHostClockFromNonHostMissionStart()
+        {
+            var network = new FakeNetworkHarness();
+            using (var session = new GameSession(isHost: false))
+            using (var transport = network.CreateClient(2))
+            using (var connection = new ConnectionManager(transport))
+            {
+                session.LocalPeerId = 2;
+                session.StateMachine.TryTransition(GameState.ClientLobby);
+                session.StateMachine.TryTransition(GameState.Loading);
+                var router = new PacketRouter();
+                using (var manager = new CampaignPvEManager(session, connection, router))
+                {
+                    router.Route(3, Frame(PacketType.CampaignMissionStart,
+                        PacketSerializer.SerializeCampaignMissionStart(new CampaignMissionStartPacket
+                        {
+                            CampaignName = "TestCampaign",
+                            CampaignMissionName = "TestMission",
+                            ArenaMissionName = "TestArena",
+                            TimePasses = true,
+                            CurrentTimeSeconds = 23456f
+                        })));
+
+                    Assert.AreEqual(0f, ReadHostClock(manager));
+                }
+            }
+        }
+
+        private static float ReadHostClock(CampaignPvEManager manager)
+        {
+            var field = typeof(CampaignPvEManager).GetField("_hostCurrentTimeSeconds",
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+            Assert.IsNotNull(field, "_hostCurrentTimeSeconds field missing (Plugin.ApplyCampaignTimeOfDay reads it by name via reflection)");
+            return (float)field.GetValue(manager);
+        }
+
         private static byte[] Frame(PacketType type, byte[] payload)
         {
             return PacketSerializer.Serialize(type, payload);

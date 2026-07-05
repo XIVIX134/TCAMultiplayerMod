@@ -113,7 +113,6 @@ namespace TCAMultiplayer.Protocol
                 PeerId = peerId,
                 SequenceNumber = seq,
                 FramedData = framed,
-                RawData = data,
                 TimeSinceSend = 0f,
                 RetryCount = 0
             };
@@ -192,6 +191,36 @@ namespace TCAMultiplayer.Protocol
             }
 
             _transport.Broadcast(data, false, except);
+        }
+
+        /// <summary>
+        /// Broadcast a payload that lives inside a larger buffer unreliably.
+        /// The payload is buffer[offset .. offset + length) and the caller must
+        /// guarantee <see cref="PacketWriter.FrameHeadroom"/> writable bytes
+        /// before <paramref name="offset"/> (see <see cref="IFrameSendTransport"/>).
+        /// Uses the transport's in-place frame path when supported; otherwise
+        /// copies the exact slice into a new array — wire bytes are identical
+        /// either way.
+        /// </summary>
+        public void BroadcastUnreliableFrame(byte[] buffer, int offset, int length, ulong? except = null)
+        {
+            if (buffer == null || length <= 0)
+            {
+                Log.Warning(Tag, "BroadcastUnreliableFrame called with null/empty data");
+                return;
+            }
+
+            if (_transport is IFrameSendTransport frameTransport)
+            {
+                frameTransport.BroadcastFrame(buffer, offset, length, false, except);
+                return;
+            }
+
+            // Fallback for transports without the frame capability (e.g. Steam P2P):
+            // copy the slice so the transport sees a plain exact-size packet.
+            var copy = new byte[length];
+            Buffer.BlockCopy(buffer, offset, copy, 0, length);
+            _transport.Broadcast(copy, false, except);
         }
 
         // ═══════════════════════════════════════════════════════════════
@@ -552,7 +581,6 @@ namespace TCAMultiplayer.Protocol
             public ulong PeerId;
             public uint SequenceNumber;
             public byte[] FramedData;   // Full wire packet (marker + seq + payload)
-            public byte[] RawData;      // Original payload (for diagnostics)
             public float TimeSinceSend;
             public int RetryCount;
         }

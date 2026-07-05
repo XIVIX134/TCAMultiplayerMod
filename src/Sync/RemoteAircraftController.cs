@@ -1,8 +1,11 @@
 using System;
 using System.Collections.Generic;
+using System.Linq.Expressions;
 using System.Reflection;
 using UnityEngine;
+using Falcon.Controls;
 using Falcon.Damage;
+using Falcon.Effects;
 using Falcon.UniversalAircraft;
 using Falcon.Targeting;
 using TCAMultiplayer.Core;
@@ -83,23 +86,37 @@ namespace TCAMultiplayer.Sync
         public bool IsFlareFiring => _isFlareFiring;
         public bool IsChaffFiring => _isChaffFiring;
 
-        private static Type _engineFXType;
-        private static FieldInfo _efxRunning, _efxAfterburn, _efxThrottle, _efxHasAfterburner;
-        private static MethodInfo _efxSetThrottle, _efxSetAfterburner, _efxStartup;
+        // EngineFX access (Falcon.Effects.EngineFX is a public class, referenced at
+        // compile time like the other Falcon types in this file). Public members
+        // (Startup/SetThrottle/SetAfterburner) are called directly; the private
+        // per-frame members go through open-instance delegates compiled once per
+        // process. The MethodInfo/FieldInfo mirrors are kept as reflection fallbacks
+        // in case delegate creation fails on an unexpected runtime. These caches are
+        // bound to the EngineFX *type* only — never to a component instance — so
+        // they cannot go stale across respawns; per-clone instance lists below are
+        // rebuilt from scratch in Initialize() on every spawn.
+        private static FieldInfo _efxRunning, _efxHasAfterburner;
         private static MethodInfo _efxConfigureAfterburner, _efxUpdateAfterburnerMesh, _efxUpdate;
-        private readonly List<Component> _engineFXComponents = new List<Component>();
-        private readonly HashSet<Component> _startedEngineFX = new HashSet<Component>();
+        private static Action<EngineFX> _efxUpdateFast, _efxConfigureAfterburnerFast;
+        private static Action<EngineFX, float> _efxUpdateAfterburnerMeshFast;
+        private static Func<EngineFX, bool> _efxGetHasAfterburnerFast;
+        private static readonly object BoxedTrue = true;
+        private static bool _efxAccessorsBuilt;
+        private readonly List<EngineFX> _engineFXComponents = new List<EngineFX>();
+        private readonly HashSet<EngineFX> _startedEngineFX = new HashSet<EngineFX>();
+        // Reused argument buffer for the reflection fallback path only (no per-frame
+        // object[] allocation even when delegates are unavailable).
+        private readonly object[] _efxFloatArg = new object[1];
         private Renderer[] _renderers;
 
         private static Type _animPartType;
-        private static MethodInfo _animPartUpdateAuto;
-        private readonly List<object> _animatedParts = new List<object>();
+        private readonly List<UniAnimatedPart> _animatedParts = new List<UniAnimatedPart>();
 
-        private static Type _flightInputType;
-        private static FieldInfo _fiPitch, _fiRoll, _fiYaw, _fiNozzle, _fiThrottle;
-        private static FieldInfo _fiAfterburner, _fiBrakes, _fiAreFlapsRequested;
-        private static PropertyInfo _fiPitchProp, _fiRollProp, _fiYawProp;
-        private object _dummyFlightInput;
+        // Scratch FlightInput fed to UniAnimatedPart.UpdateAutomatic. FlightInput is
+        // a public struct (already used typed in ApplyRemoteFlightControls), so the
+        // old reflection dummy object + 8 boxed SetValue calls per frame are
+        // unnecessary. Constructed exactly like the old dummy: FlightInput(true).
+        private FlightInput _partsFlightInput = new FlightInput(true);
 
         private SwingWings _swingWings;
         private readonly List<Falcon.Vehicles.SpinningPart> _spinningParts =
@@ -191,7 +208,7 @@ namespace TCAMultiplayer.Sync
 
         private void FixedUpdate()
         {
-            long probeStart = PerfProbe.Begin();
+            long probeStart = PerfProbe.Enabled ? PerfProbe.Begin() : PerfProbe.DisabledProbe;
             try
             {
                 FixedUpdateCore();
@@ -1113,24 +1130,36 @@ namespace TCAMultiplayer.Sync
 
                     if (!_startedEngineFX.Contains(efx))
                     {
-                        _efxStartup?.Invoke(efx, null);
+                        efx.Startup();
                         if (efxHasAfterburner)
-                            _efxConfigureAfterburner?.Invoke(efx, null);
+                        {
+                            if (_efxConfigureAfterburnerFast != null)
+                                _efxConfigureAfterburnerFast(efx);
+                            else
+                                _efxConfigureAfterburner?.Invoke(efx, null);
+                        }
                         _startedEngineFX.Add(efx);
                     }
-                    _efxRunning?.SetValue(efx, true);
-                    if (_efxSetThrottle != null)
-                        _efxSetThrottle.Invoke(efx, new object[] { _throttle });
-                    else
-                        _efxThrottle?.SetValue(efx, _throttle);
+                    // Pre-boxed value: FieldInfo.SetValue with a cached box is
+                    // allocation-free, and this write is always `true`.
+                    _efxRunning?.SetValue(efx, BoxedTrue);
+                    efx.SetThrottle(_throttle);
+                    efx.SetAfterburner(efxAfterburnerThrottle);
 
-                    if (_efxSetAfterburner != null)
-                        _efxSetAfterburner.Invoke(efx, new object[] { efxAfterburnerThrottle });
-                    else
-                        _efxAfterburn?.SetValue(efx, efxAfterburnerThrottle);
+                    if (_efxUpdateAfterburnerMeshFast != null)
+                    {
+                        _efxUpdateAfterburnerMeshFast(efx, efxAfterburnerThrottle);
+                    }
+                    else if (_efxUpdateAfterburnerMesh != null)
+                    {
+                        _efxFloatArg[0] = efxAfterburnerThrottle;
+                        _efxUpdateAfterburnerMesh.Invoke(efx, _efxFloatArg);
+                    }
 
-                    _efxUpdateAfterburnerMesh?.Invoke(efx, new object[] { efxAfterburnerThrottle });
-                    _efxUpdate?.Invoke(efx, null);
+                    if (_efxUpdateFast != null)
+                        _efxUpdateFast(efx);
+                    else
+                        _efxUpdate?.Invoke(efx, null);
                 }
                 catch { }
             }
@@ -1169,9 +1198,20 @@ namespace TCAMultiplayer.Sync
             return max;
         }
 
-        private static bool EngineFxHasAfterburner(Component efx)
+        private static bool EngineFxHasAfterburner(EngineFX efx)
         {
-            if (efx == null || _efxHasAfterburner == null)
+            if (efx == null)
+                return false;
+
+            // Compiled field getter: no boxed bool per read. Read every frame (not
+            // cached per component) because InitializeWithData can rewrite the field.
+            if (_efxGetHasAfterburnerFast != null)
+            {
+                try { return _efxGetHasAfterburnerFast(efx); }
+                catch { return false; }
+            }
+
+            if (_efxHasAfterburner == null)
                 return false;
 
             try { return Convert.ToBoolean(_efxHasAfterburner.GetValue(efx)); }
@@ -1206,30 +1246,30 @@ namespace TCAMultiplayer.Sync
 
         private void UpdateControlSurfaces()
         {
-            if (_animatedParts.Count > 0 && _animPartUpdateAuto != null)
+            if (_animatedParts.Count > 0)
             {
-                EnsureDummyFlightInput();
-                if (_dummyFlightInput != null)
-                {
-                    SetFlightInputAxis(_fiPitchProp, _fiPitch, _pitch);
-                    SetFlightInputAxis(_fiRollProp, _fiRoll, _roll);
-                    SetFlightInputAxis(_fiYawProp, _fiYaw, _yaw);
-                    _fiNozzle?.SetValue(_dummyFlightInput, GetNozzleAnalog());
-                    _fiThrottle?.SetValue(_dummyFlightInput, _throttle);
-                    _fiAfterburner?.SetValue(_dummyFlightInput, GetAfterburnerThrottle());
-                    _fiBrakes?.SetValue(_dummyFlightInput, _brakeState);
-                    _fiAreFlapsRequested?.SetValue(_dummyFlightInput, _flapsDown);
+                // FlightInput is a plain public struct — write it directly instead
+                // of the old reflection dummy (8 boxed SetValue calls per frame).
+                // Same values assigned in the same order as before.
+                _partsFlightInput.Pitch = _pitch;
+                _partsFlightInput.Roll = _roll;
+                _partsFlightInput.Yaw = _yaw;
+                _partsFlightInput.NozzleAnalog = GetNozzleAnalog();
+                _partsFlightInput.Throttle = _throttle;
+                _partsFlightInput.Afterburner = GetAfterburnerThrottle();
+                _partsFlightInput.Brakes = _brakeState;
+                _partsFlightInput.AreFlapsRequested = _flapsDown;
 
-                    float flapAngle = GetFlapAngle();
-                    foreach (var part in _animatedParts)
+                float flapAngle = GetFlapAngle();
+                float deltaTime = Time.deltaTime;
+                foreach (var part in _animatedParts)
+                {
+                    try
                     {
-                        try
-                        {
-                            _animPartUpdateAuto.Invoke(part, new object[]
-                                { _dummyFlightInput, flapAngle, _speedKIAS, _brakeState, _isWeightOnWheels, Time.deltaTime });
-                        }
-                        catch { }
+                        part?.UpdateAutomatic(_partsFlightInput, flapAngle, _speedKIAS,
+                            _brakeState, _isWeightOnWheels, deltaTime);
                     }
+                    catch { }
                 }
             }
 
@@ -1243,25 +1283,6 @@ namespace TCAMultiplayer.Sync
                 if (part != null && part.Part != null)
                     part.Spin(Time.deltaTime);
             }
-        }
-
-        private void EnsureDummyFlightInput()
-        {
-            if (_dummyFlightInput != null || _flightInputType == null) return;
-            try { _dummyFlightInput = Activator.CreateInstance(_flightInputType, new object[] { true }); }
-            catch (Exception ex) { Log.Warning(Tag, $"FlightInput create failed: {ex.Message}"); }
-        }
-
-        private void SetFlightInputAxis(PropertyInfo property, FieldInfo field, float value)
-        {
-            try
-            {
-                if (property != null)
-                    property.SetValue(_dummyFlightInput, value);
-                else
-                    field?.SetValue(_dummyFlightInput, value);
-            }
-            catch { }
         }
 
         private void UpdateGunFireEffects()
@@ -1320,52 +1341,83 @@ namespace TCAMultiplayer.Sync
         {
             if (_reflectionInitialized) return;
             _reflectionInitialized = true;
-            var f = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
 
-            _engineFXType = Type.GetType("Falcon.Effects.EngineFX, Assembly-CSharp");
-            if (_engineFXType != null)
-            {
-                _efxRunning = _engineFXType.GetField("isRunning", f);
-                _efxAfterburn = _engineFXType.GetField("targetAfterburn", f);
-                _efxThrottle = _engineFXType.GetField("jetThrottle", f);
-                _efxHasAfterburner = _engineFXType.GetField("hasAfterburner", f);
-                _efxSetThrottle = _engineFXType.GetMethod("SetThrottle", f);
-                _efxSetAfterburner = _engineFXType.GetMethod("SetAfterburner", f);
-                _efxStartup = _engineFXType.GetMethod("Startup", f);
-                _efxConfigureAfterburner = _engineFXType.GetMethod("ConfigureAfterburner", f);
-                _efxUpdateAfterburnerMesh = _engineFXType.GetMethod("UpdateAfterburnerMesh", f);
-                _efxUpdate = _engineFXType.GetMethod("Update", f);
-            }
+            BuildEngineFxAccessors();
 
             _animPartType = Type.GetType("Falcon.UniversalAircraft.UniAnimatedPart, Assembly-CSharp");
-            if (_animPartType != null)
-                _animPartUpdateAuto = _animPartType.GetMethod("UpdateAutomatic", f);
 
-            _flightInputType = Type.GetType("Falcon.Controls.FlightInput, Assembly-CSharp");
-            if (_flightInputType != null)
+            Log.Debug(Tag, $"Reflection: EFXfast update={_efxUpdateFast != null} " +
+                $"mesh={_efxUpdateAfterburnerMeshFast != null} hasAB={_efxGetHasAfterburnerFast != null} " +
+                $"Anim={_animPartType != null}");
+        }
+
+        /// <summary>
+        /// Builds the static EngineFX private-member accessors once per process.
+        /// They are bound to the EngineFX type only (open-instance delegates), never
+        /// to a component instance, so they cannot go stale across respawns or
+        /// component changes; per-instance state (_engineFXComponents,
+        /// _startedEngineFX) is rebuilt in Initialize() on every spawn. Any failure
+        /// leaves the corresponding *Fast delegate null and the code falls back to
+        /// the original MethodInfo/FieldInfo reflection path.
+        /// </summary>
+        private static void BuildEngineFxAccessors()
+        {
+            if (_efxAccessorsBuilt) return;
+            _efxAccessorsBuilt = true;
+
+            var f = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+            var t = typeof(EngineFX);
+            _efxRunning = t.GetField("isRunning", f);
+            _efxHasAfterburner = t.GetField("hasAfterburner", f);
+            _efxConfigureAfterburner = t.GetMethod("ConfigureAfterburner", f);
+            _efxUpdateAfterburnerMesh = t.GetMethod("UpdateAfterburnerMesh", f);
+            _efxUpdate = t.GetMethod("Update", f);
+
+            // Open-instance delegates for the private per-frame methods: no
+            // object[] argument array and no boxing per call.
+            try
             {
-                _fiPitchProp = _flightInputType.GetProperty("Pitch", f);
-                _fiRollProp = _flightInputType.GetProperty("Roll", f);
-                _fiYawProp = _flightInputType.GetProperty("Yaw", f);
-                _fiPitch = _flightInputType.GetField("Pitch", f) ?? _flightInputType.GetField("<Pitch>k__BackingField", f);
-                _fiRoll = _flightInputType.GetField("Roll", f) ?? _flightInputType.GetField("<Roll>k__BackingField", f);
-                _fiYaw = _flightInputType.GetField("Yaw", f) ?? _flightInputType.GetField("<Yaw>k__BackingField", f);
-                _fiNozzle = _flightInputType.GetField("NozzleAnalog", f) ?? _flightInputType.GetField("<NozzleAnalog>k__BackingField", f);
-                _fiThrottle = _flightInputType.GetField("Throttle", f) ?? _flightInputType.GetField("<Throttle>k__BackingField", f);
-                _fiAfterburner = _flightInputType.GetField("Afterburner", f);
-                _fiBrakes = _flightInputType.GetField("Brakes", f);
-                _fiAreFlapsRequested = _flightInputType.GetField("AreFlapsRequested", f);
+                if (_efxUpdate != null)
+                    _efxUpdateFast = (Action<EngineFX>)Delegate.CreateDelegate(
+                        typeof(Action<EngineFX>), _efxUpdate);
             }
+            catch (Exception ex) { Log.Warning(Tag, $"EngineFX Update delegate failed: {ex.Message}"); }
 
-            Log.Debug(Tag, $"Reflection: EFX={_engineFXType != null} Anim={_animPartType != null} " +
-                $"FI={_flightInputType != null}");
+            try
+            {
+                if (_efxConfigureAfterburner != null)
+                    _efxConfigureAfterburnerFast = (Action<EngineFX>)Delegate.CreateDelegate(
+                        typeof(Action<EngineFX>), _efxConfigureAfterburner);
+            }
+            catch (Exception ex) { Log.Warning(Tag, $"EngineFX ConfigureAfterburner delegate failed: {ex.Message}"); }
+
+            try
+            {
+                if (_efxUpdateAfterburnerMesh != null)
+                    _efxUpdateAfterburnerMeshFast = (Action<EngineFX, float>)Delegate.CreateDelegate(
+                        typeof(Action<EngineFX, float>), _efxUpdateAfterburnerMesh);
+            }
+            catch (Exception ex) { Log.Warning(Tag, $"EngineFX UpdateAfterburnerMesh delegate failed: {ex.Message}"); }
+
+            // Compiled getter for the private hasAfterburner field (avoids a boxed
+            // bool per component per frame from FieldInfo.GetValue).
+            try
+            {
+                if (_efxHasAfterburner != null)
+                {
+                    var efx = Expression.Parameter(typeof(EngineFX), "efx");
+                    _efxGetHasAfterburnerFast = Expression.Lambda<Func<EngineFX, bool>>(
+                        Expression.Field(efx, _efxHasAfterburner), efx).Compile();
+                }
+            }
+            catch (Exception ex) { Log.Warning(Tag, $"EngineFX hasAfterburner getter failed: {ex.Message}"); }
         }
 
         private void FindEngineFXComponents()
         {
-            if (_engineFXType == null) return;
-            foreach (var c in GetComponentsInChildren<Component>(true))
-                if (c != null && _engineFXType.IsAssignableFrom(c.GetType())) _engineFXComponents.Add(c);
+            // EngineFX is a compile-time type; the generic overload matches the old
+            // IsAssignableFrom scan (derived components included).
+            GetComponentsInChildren(true, _engineFXComponents);
             Log.Debug(Tag, $"Found {_engineFXComponents.Count} EngineFX");
         }
 
@@ -1425,7 +1477,15 @@ namespace TCAMultiplayer.Sync
                             string tn = partRefField?.GetValue(pd)?.ToString() ?? "";
                             if (tDict.TryGetValue(tn, out Transform pt))
                             {
-                                try { _animatedParts.Add(Activator.CreateInstance(_animPartType, pd, pt)); }
+                                try
+                                {
+                                    // _animPartType always resolves to the referenced
+                                    // Assembly-CSharp type, so the cast is a formality
+                                    // that lets the hot path call UpdateAutomatic
+                                    // directly instead of via MethodInfo.Invoke.
+                                    if (Activator.CreateInstance(_animPartType, pd, pt) is UniAnimatedPart typedPart)
+                                        _animatedParts.Add(typedPart);
+                                }
                                 catch { }
                             }
                         }
@@ -1504,7 +1564,6 @@ namespace TCAMultiplayer.Sync
                 _originService.OriginShifted -= HandleOriginShift;
 
             _countermeasures = null;
-            _dummyFlightInput = null;
             _swingWings = null;
             _spinningParts.Clear();
             _animatedParts.Clear();

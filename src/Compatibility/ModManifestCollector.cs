@@ -80,6 +80,14 @@ namespace TCAMultiplayer.Compatibility
             _router.Register(PacketType.ModSyncChunk, HandleSyncChunkRaw);
 
             _session.OnPlayerJoined += OnPlayerJoined;
+
+            // Session creation runs on the main thread well before the first
+            // handshake Collect() (client: connected + peer id assigned;
+            // host: first client manifest arrives). Start warming the per-file
+            // hash cache now so that Collect() is stat-only instead of a
+            // ~1.4 s whole-Mods-folder SHA-256 pass on the main thread.
+            ModFileManifest.BeginHashCachePrewarm();
+
             Log.Info(Tag, "Initialized");
         }
 

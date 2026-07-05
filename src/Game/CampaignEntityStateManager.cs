@@ -27,11 +27,14 @@ namespace TCAMultiplayer.Game
         // How long a despawned entity id stays blacklisted so a late/out-of-order
         // IsAlive=true packet can't resurrect a ghost puppet.
         private const float EndedEntityTombstoneSeconds = 10.0f;
-        // Stationary vehicles resend at this interval instead of 10 Hz. The
-        // despawn timeout below must comfortably exceed it.
-        private const float IdleVehicleKeepaliveSeconds = 1.0f;
+        // Send-cadence thresholds feeding CampaignEntityBroadcastPolicy (the
+        // pure tier decision lives there so it is unit-testable). The client
+        // DespawnTimeoutSeconds above must comfortably exceed the slowest
+        // cadence (the ~1 Hz idle keepalive).
         private const float IdleMoveThresholdSqr = 0.25f;   // 0.5 m
         private const float IdleRotateThresholdDeg = 2f;
+        // Vehicle flags bit 3: any turret gun firing (see BuildVehicleFlags).
+        private const byte VehicleFlagFiring = 0x08;
         // The broken-vehicle reaper needs a raw scene scan (broken units have no
         // Target and never register with TargetManagement); run it sparsely.
         private const float BrokenVehicleScanInterval = 5.0f;
@@ -58,6 +61,60 @@ namespace TCAMultiplayer.Game
         // Entity ids that recently despawned (host never reuses ids; see tombstone const).
         private readonly Dictionary<uint, float> _endedEntityTombstones =
             new Dictionary<uint, float>();
+
+        // Scratch collections reused across broadcast/cleanup passes. All use is
+        // local to a single synchronous pass on the Unity main thread (never held
+        // across frames, no reentrancy), so hoisting them kills the per-pass GC
+        // churn without behavior change.
+        private readonly HashSet<int> _seenScratch = new HashSet<int>();
+        private readonly List<int> _staleHostScratch = new List<int>();
+        private readonly List<uint> _staleClientScratch = new List<uint>();
+
+        // Client bind scan: one Target->JVehicle2 map built at most once per frame
+        // and shared by every pending entity whose bind attempt lands in the same
+        // packet drain. Turns O(pending x targets) GetComponentInParent walks into
+        // one O(targets) pass. Liveness checks (ShouldTrackClientVehicle) still run
+        // at lookup time so nothing stale is baked in.
+        private readonly Dictionary<Target, JVehicle2> _bindScanCache =
+            new Dictionary<Target, JVehicle2>();
+        private int _bindScanCacheFrame = -1;
+
+        // Vehicles currently referenced by a ClientVehicleState (value = entity id).
+        // Replaces the linear IsClientVehicleAlreadyBound scan during bind passes
+        // and the linear reverse lookup in TryResolveEntityId(JVehicle2) on the
+        // client combat path. Maintained at every ClientVehicleState.Vehicle
+        // assignment (BindClientVehicle / DespawnClientVehicle / Reset).
+        private readonly Dictionary<JVehicle2, uint> _boundClientVehicles =
+            new Dictionary<JVehicle2, uint>();
+
+        // Spawned client campaign aircraft -> entity id, replacing the linear scan
+        // in TryResolveEntityId(UniAircraft) on the client combat path. Maintained
+        // in SpawnClientEntity / DespawnClientEntity / Reset.
+        private readonly Dictionary<UniAircraft, uint> _clientAircraftByInstance =
+            new Dictionary<UniAircraft, uint>();
+
+        // ── Spawn hitch smoothing (Phase 5.1) ─────────────────────────────
+        // Client campaign spawns used to run fully inline on packet arrival
+        // (native spawn + several GetComponentsInChildren sweeps, ~12 ms each);
+        // a name burst (seq <= 20) could spawn several entities in one frame.
+        // Aircraft spawns are queued here and drained at most one per frame
+        // from Update(); vehicle bind/spawn attempts share the same one-per-
+        // frame budget (they are packet-driven and already retried, so denial
+        // just means the next packet tries again). Entries are validated at
+        // dequeue time against _clientAircraft, so despawn/timeout/Reset paths
+        // (which remove the entry) implicitly cancel pending work.
+        private readonly Queue<uint> _pendingAircraftSpawns = new Queue<uint>();
+        private int _spawnBudgetFrame = -1;
+
+        /// <summary>At most one heavyweight entity spawn (aircraft dequeue or
+        /// vehicle bind/spawn attempt) may run per rendered frame.</summary>
+        private bool TrySpendSpawnBudget()
+        {
+            if (_spawnBudgetFrame == Time.frameCount)
+                return false;
+            _spawnBudgetFrame = Time.frameCount;
+            return true;
+        }
 
         // Host-side discovery rides the game's own target registry
         // (TargetManagement.OnTargetAdded/Removed) instead of FindObjectsByType
@@ -149,13 +206,13 @@ namespace TCAMultiplayer.Game
                 }
             }
 
-            foreach (var kvp in _clientAircraft)
+            // Reverse map mirrors _clientAircraft entries with IsSpawned && Aircraft
+            // set (see SpawnClientEntity/DespawnClientEntity) — replaces a linear
+            // scan on the hot combat path.
+            if (_clientAircraftByInstance.TryGetValue(aircraft, out uint clientEntityId))
             {
-                if (kvp.Value.IsSpawned && ReferenceEquals(kvp.Value.Aircraft, aircraft))
-                {
-                    entityId = kvp.Key;
-                    return true;
-                }
+                entityId = clientEntityId;
+                return true;
             }
 
             return false;
@@ -196,13 +253,12 @@ namespace TCAMultiplayer.Game
                 }
             }
 
-            foreach (var kvp in _clientVehicles)
+            // Reverse map mirrors every ClientVehicleState.Vehicle assignment —
+            // replaces a linear scan on the hot combat path.
+            if (_boundClientVehicles.TryGetValue(vehicle, out uint clientEntityId))
             {
-                if (ReferenceEquals(kvp.Value.Vehicle, vehicle))
-                {
-                    entityId = kvp.Key;
-                    return true;
-                }
+                entityId = clientEntityId;
+                return true;
             }
 
             return false;
@@ -257,7 +313,37 @@ namespace TCAMultiplayer.Game
             }
             else
             {
+                ProcessPendingAircraftSpawns();
                 CleanupTimedOutClientEntities();
+            }
+        }
+
+        // Dequeue at most one pending campaign aircraft spawn per frame. Stale
+        // entries (entity despawned/timed out before its turn, or already
+        // spawned via a duplicate entry) are skipped without consuming the
+        // frame's spawn budget.
+        private void ProcessPendingAircraftSpawns()
+        {
+            while (_pendingAircraftSpawns.Count > 0)
+            {
+                uint entityId = _pendingAircraftSpawns.Peek();
+                if (!_clientAircraft.TryGetValue(entityId, out var entity)
+                    || entity.IsSpawned
+                    || string.IsNullOrWhiteSpace(entity.DataName))
+                {
+                    if (entity != null)
+                        entity.SpawnQueued = false;
+                    _pendingAircraftSpawns.Dequeue();
+                    continue;
+                }
+
+                if (!TrySpendSpawnBudget())
+                    return;
+
+                _pendingAircraftSpawns.Dequeue();
+                entity.SpawnQueued = false;
+                SpawnClientEntity(entity);
+                return;
             }
         }
 
@@ -395,26 +481,57 @@ namespace TCAMultiplayer.Game
             entity.DataName = string.IsNullOrWhiteSpace(packet.DataName) ? entity.DataName : packet.DataName;
             entity.FactionName = string.IsNullOrWhiteSpace(packet.FactionName) ? entity.FactionName : packet.FactionName;
             entity.Coalition = packet.Coalition;
+            entity.LastFlags = packet.Flags;
             entity.Buffer.AddSample(ToInterpolationSample(packet));
 
             // Names arrive at ~1 Hz (not on every packet); wait for one instead
-            // of spawning a placeholder type.
+            // of spawning a placeholder type. The spawn itself is deferred to the
+            // per-frame queue (see ProcessPendingAircraftSpawns) — running it
+            // inline here let a name burst spawn several entities in one frame,
+            // the measured ~12 ms/packet hitch. State keeps buffering meanwhile,
+            // so interpolation picks up seamlessly once the puppet exists.
             if (!entity.IsSpawned && !string.IsNullOrWhiteSpace(entity.DataName))
-                SpawnClientEntity(entity, packet);
+                QueueClientEntitySpawn(entity, packet);
 
-            // Nav lights follow nav mode (bit 6 of Flags byte). Campaign AI clones
-            // never had this synced before — their lights stayed off regardless of
-            // the host's flight mode.
-            if (entity.Aircraft != null)
+            ApplyNavLights(entity, packet.Flags);
+        }
+
+        // Nav lights follow nav mode (bit 6 of Flags byte). Campaign AI clones
+        // never had this synced before — their lights stayed off regardless of
+        // the host's flight mode. Also called right after a deferred spawn with
+        // the latest received flags, so a queued spawn doesn't wait one packet
+        // interval for its lights.
+        private static void ApplyNavLights(ClientEntityState entity, byte flags)
+        {
+            if (entity.Aircraft == null)
+                return;
+
+            bool navMode = (flags & 0x40) != 0;
+            bool currentLightsOn = GetAreLightsOn(entity.Aircraft);
+            if (currentLightsOn != navMode)
             {
-                bool navMode = (packet.Flags & 0x40) != 0;
-                bool currentLightsOn = GetAreLightsOn(entity.Aircraft);
-                if (currentLightsOn != navMode)
-                {
-                    try { entity.Aircraft.SetLightsOn(navMode); }
-                    catch { /* never let cosmetic lighting break state sync */ }
-                }
+                try { entity.Aircraft.SetLightsOn(navMode); }
+                catch { /* never let cosmetic lighting break state sync */ }
             }
+        }
+
+        // Record the newest absolute spawn pose (origin conversion happens at
+        // dequeue time — the floating origin may shift before the spawn runs)
+        // and enqueue once. Later packets refresh the pose without re-queueing.
+        private void QueueClientEntitySpawn(ClientEntityState entity, CampaignEntityStatePacket packet)
+        {
+            entity.PendingSpawnPosX = packet.PosX;
+            entity.PendingSpawnPosY = packet.PosY;
+            entity.PendingSpawnPosZ = packet.PosZ;
+            entity.PendingSpawnRotX = packet.RotX;
+            entity.PendingSpawnRotY = packet.RotY;
+            entity.PendingSpawnRotZ = packet.RotZ;
+            entity.PendingSpawnRotW = packet.RotW;
+
+            if (entity.SpawnQueued)
+                return;
+            entity.SpawnQueued = true;
+            _pendingAircraftSpawns.Enqueue(entity.EntityId);
         }
 
         public void Reset()
@@ -430,6 +547,12 @@ namespace TCAMultiplayer.Game
             foreach (var kvp in _clientVehicles)
                 DespawnClientVehicle(kvp.Value);
             _clientVehicles.Clear();
+            _clientAircraftByInstance.Clear();
+            _boundClientVehicles.Clear();
+            _bindScanCache.Clear();
+            _bindScanCacheFrame = -1;
+            _pendingAircraftSpawns.Clear();
+            _spawnBudgetFrame = -1;
             _endedEntityTombstones.Clear();
             _nextEntityId = 1;
             _lastBroadcastTime = 0f;
@@ -437,14 +560,15 @@ namespace TCAMultiplayer.Game
 
         private void BroadcastHostAircraft()
         {
-            var seen = new HashSet<int>();
+            var seen = _seenScratch;
+            seen.Clear();
 
             foreach (var candidate in _hostCandidates.Values)
             {
                 if (CandidateNeedsResolve(candidate))
                     TryResolveCandidate(candidate);
                 var ai = candidate.Aircraft;
-                if (ai == null || !ShouldSyncHostAircraft(ai))
+                if (ai == null || !ShouldSyncHostAircraft(ai, candidate))
                     continue;
 
                 int instanceId = ai.GetInstanceID();
@@ -456,7 +580,12 @@ namespace TCAMultiplayer.Game
                         InstanceId = instanceId,
                         EntityId = _nextEntityId++,
                         DataName = ai.Data?.Name ?? "",
-                        FactionName = ResolveFactionName(ai)
+                        FactionName = ResolveFactionName(ai),
+                        // Cached for packet building; a HostEntityState is keyed
+                        // to this one aircraft instance for its whole life, so
+                        // the cache can't leak across respawn/rebind.
+                        Rigidbody = ai.GetComponent<Rigidbody>(),
+                        RigidbodyChecked = true
                     };
                     _hostAircraft[instanceId] = state;
                     Log.Info(Tag, $"Registered campaign AI aircraft entity {state.EntityId}: {state.DataName}");
@@ -469,7 +598,8 @@ namespace TCAMultiplayer.Game
             if (_hostAircraft.Count == seen.Count)
                 return;
 
-            var stale = new List<int>();
+            var stale = _staleHostScratch;
+            stale.Clear();
             foreach (var kvp in _hostAircraft)
             {
                 if (!seen.Contains(kvp.Key))
@@ -504,9 +634,26 @@ namespace TCAMultiplayer.Game
             return sequence <= 20 || sequence % 10 == 0;
         }
 
+        // Returns the per-entity cached Rigidbody, refetching only when the cache
+        // was never primed or the cached component was destroyed (Unity fake-null).
+        // A genuinely absent Rigidbody stays a real null and is never re-queried —
+        // these entities never gain one at runtime, and the packet builders already
+        // handle the null fallback.
+        private static Rigidbody ResolveCachedRigidbody(Component owner, HostEntityState state)
+        {
+            var rb = state.Rigidbody;
+            if (!state.RigidbodyChecked || (!ReferenceEquals(rb, null) && rb == null))
+            {
+                rb = owner.GetComponent<Rigidbody>();
+                state.Rigidbody = rb;
+                state.RigidbodyChecked = true;
+            }
+            return rb;
+        }
+
         private CampaignEntityStatePacket BuildStatePacket(UniAircraft aircraft, HostEntityState state, bool isAlive)
         {
-            var rb = aircraft.GetComponent<Rigidbody>();
+            var rb = ResolveCachedRigidbody(aircraft, state);
             Vector3 position = rb != null ? rb.position : aircraft.transform.position;
             Quaternion rotation = rb != null ? rb.rotation : aircraft.transform.rotation;
             Vector3 velocity = rb != null ? rb.velocity : Vector3.zero;
@@ -585,7 +732,8 @@ namespace TCAMultiplayer.Game
 
         private void BroadcastHostVehicles()
         {
-            var seen = new HashSet<int>();
+            var seen = _seenScratch;
+            seen.Clear();
 
             foreach (var candidate in _hostCandidates.Values)
             {
@@ -604,23 +752,33 @@ namespace TCAMultiplayer.Game
 
                 state.Vehicle = vehicle;
 
-                // Parked vehicles don't need 10 Hz: resend only on movement,
-                // rotation, a flag change (turrets opening fire!), or the
-                // keepalive interval. Cuts the packet/allocation rate ~5-10x
-                // in a typical campaign where most units sit in bases.
+                // Tiered send rates (see CampaignEntityBroadcastPolicy):
+                //   - full 10 Hz for anything a client must mirror immediately
+                //     (movement, rotation, flag transitions, active gunfire);
+                //   - ~5 Hz for engaged-but-not-firing turret aim tracking (the
+                //     aim point moves, but half-rate interpolation is plenty);
+                //   - ~1 Hz keepalive for parked/idle vehicles (unchanged).
+                // Skipped vehicles were already added to `seen` above, so the
+                // stale/despawn reconciliation below never mistakes a skipped
+                // send for a despawned entity. Cuts the packet/allocation rate
+                // ~5-10x in a typical campaign where most units sit in bases.
+                // Engagement is checked via the allocation-free mirror so the
+                // aim-state array is only built for packets that actually send.
                 Vector3 pos = vehicle.transform.position;
                 Quaternion rot = vehicle.transform.rotation;
                 byte flags = BuildVehicleFlags(vehicle);
-                // Engaged turrets stream at the full broadcast rate: their aim
-                // point tracks a moving target even when the hull sits still.
-                var turretStates = BuildTurretAimStates(vehicle, pos, out bool anyTurretEngaged);
-                bool changed = anyTurretEngaged
-                    || (pos - state.LastSentPosition).sqrMagnitude > IdleMoveThresholdSqr
-                    || Quaternion.Angle(rot, state.LastSentRotation) > IdleRotateThresholdDeg
-                    || flags != state.LastSentFlags;
-                if (!changed && Time.time - state.LastSentTime < IdleVehicleKeepaliveSeconds)
+                bool anyTurretEngaged = HasEngagedTurret(vehicle);
+                var tier = CampaignEntityBroadcastPolicy.ClassifyVehicleSendTier(
+                    moved: (pos - state.LastSentPosition).sqrMagnitude > IdleMoveThresholdSqr,
+                    rotated: Quaternion.Angle(rot, state.LastSentRotation) > IdleRotateThresholdDeg,
+                    flagsChanged: flags != state.LastSentFlags,
+                    firing: (flags & VehicleFlagFiring) != 0,
+                    turretEngaged: anyTurretEngaged);
+                if (!CampaignEntityBroadcastPolicy.ShouldSendVehicleState(
+                        tier, Time.time - state.LastSentTime))
                     continue;
 
+                var turretStates = BuildTurretAimStates(vehicle, pos, out _);
                 state.LastSentPosition = pos;
                 state.LastSentRotation = rot;
                 state.LastSentFlags = flags;
@@ -631,7 +789,8 @@ namespace TCAMultiplayer.Game
             if (_hostVehicles.Count == seen.Count)
                 return;
 
-            var stale = new List<int>();
+            var stale = _staleHostScratch;
+            stale.Clear();
             foreach (var kvp in _hostVehicles)
                 if (!seen.Contains(kvp.Key))
                     stale.Add(kvp.Key);
@@ -674,7 +833,11 @@ namespace TCAMultiplayer.Game
                 EntityId = _nextEntityId++,
                 DataName = GetVehicleDataName(vehicle),
                 FactionName = ResolveFactionName(vehicle),
-                Vehicle = vehicle
+                Vehicle = vehicle,
+                // Cached for packet building (see ResolveCachedRigidbody); the
+                // NavMeshAgent fallback is resolved lazily on first velocity read.
+                Rigidbody = vehicle.GetComponent<Rigidbody>(),
+                RigidbodyChecked = true
             };
             _hostVehicles[instanceId] = state;
             Log.Info(Tag, $"Registered campaign vehicle entity {state.EntityId}: {state.DataName}");
@@ -736,12 +899,40 @@ namespace TCAMultiplayer.Game
             }
         }
 
+        /// <summary>
+        /// Allocation-free mirror of <see cref="BuildTurretAimStates"/>' engagement
+        /// detection (same turret bound, same exception posture) so the idle-send
+        /// suppression can run before the aim-state array is built.
+        /// </summary>
+        private static bool HasEngagedTurret(JVehicle2 vehicle)
+        {
+            try
+            {
+                var turrets = vehicle.Turrets;
+                if (turrets == null || turrets.Count == 0)
+                    return false;
+
+                int count = Math.Min(turrets.Count, (int)byte.MaxValue);
+                for (int i = 0; i < count; i++)
+                {
+                    var turret = turrets[i];
+                    if (turret != null && turret.Mode != Turret2.AimingMode.Idle)
+                        return true;
+                }
+                return false;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         private CampaignEntityStatePacket BuildVehicleStatePacket(JVehicle2 vehicle, HostEntityState state, bool isAlive, byte flags, TurretAimState[] turretStates = null)
         {
-            var rb = vehicle.GetComponent<Rigidbody>();
+            var rb = ResolveCachedRigidbody(vehicle, state);
             Vector3 position = vehicle.transform.position;
             Quaternion rotation = vehicle.transform.rotation;
-            Vector3 velocity = rb != null ? rb.velocity : ResolveVehicleVelocity(vehicle);
+            Vector3 velocity = rb != null ? rb.velocity : ResolveVehicleVelocity(vehicle, state);
             Vector3 angularVelocity = rb != null ? rb.angularVelocity : Vector3.zero;
             _originService.LocalToAbsolute(position, out double absX, out double absY, out double absZ);
 
@@ -790,7 +981,7 @@ namespace TCAMultiplayer.Game
                     {
                         if (turret?.Gun != null && turret.Gun.IsFiring)
                         {
-                            flags |= 0x08;
+                            flags |= VehicleFlagFiring;
                             break;
                         }
                     }
@@ -811,10 +1002,13 @@ namespace TCAMultiplayer.Game
             return 0;
         }
 
-        private void SpawnClientEntity(ClientEntityState entity, CampaignEntityStatePacket packet)
+        private void SpawnClientEntity(ClientEntityState entity)
         {
-            Vector3 localPos = _originService.AbsoluteToLocal(packet.PosX, packet.PosY, packet.PosZ);
-            Quaternion rotation = new Quaternion(packet.RotX, packet.RotY, packet.RotZ, packet.RotW);
+            Vector3 localPos = _originService.AbsoluteToLocal(
+                entity.PendingSpawnPosX, entity.PendingSpawnPosY, entity.PendingSpawnPosZ);
+            Quaternion rotation = new Quaternion(
+                entity.PendingSpawnRotX, entity.PendingSpawnRotY,
+                entity.PendingSpawnRotZ, entity.PendingSpawnRotW);
             if (rotation.x == 0f && rotation.y == 0f && rotation.z == 0f && rotation.w == 0f)
                 rotation = Quaternion.identity;
 
@@ -832,6 +1026,10 @@ namespace TCAMultiplayer.Game
             entity.Controller = entity.Aircraft.gameObject.AddComponent<RemoteAircraftController>();
             entity.Controller.Initialize(entity.Buffer, _originService);
             entity.IsSpawned = true;
+            _clientAircraftByInstance[entity.Aircraft] = entity.EntityId;
+            // Deferred spawn: apply the latest known nav-light state now instead
+            // of waiting for the next 10 Hz packet.
+            ApplyNavLights(entity, entity.LastFlags);
             Log.Info(Tag, $"Spawned campaign aircraft puppet for entity {entity.EntityId}");
         }
 
@@ -878,8 +1076,10 @@ namespace TCAMultiplayer.Game
 
                 if (vehicleState.Vehicle == null || vehicleState.Vehicle.gameObject == null)
                 {
+                    // Final packet for this entity — there is no later retry, so
+                    // the bind/spawn attempt may not be deferred by the budget.
                     if (HasUsableVehiclePose(packet))
-                        ApplyVehicleState(vehicleState, packet);
+                        ApplyVehicleState(vehicleState, packet, bypassSpawnBudget: true);
                     else
                         Log.Info(Tag, $"Campaign vehicle entity {packet.EntityId} ended before a client vehicle was available: {vehicleState.DataName}");
                 }
@@ -893,7 +1093,7 @@ namespace TCAMultiplayer.Game
             ApplyVehicleState(vehicleState, packet);
         }
 
-        private void ApplyVehicleState(ClientVehicleState state, CampaignEntityStatePacket packet)
+        private void ApplyVehicleState(ClientVehicleState state, CampaignEntityStatePacket packet, bool bypassSpawnBudget = false)
         {
             Vector3 position = _originService.AbsoluteToLocal(packet.PosX, packet.PosY, packet.PosZ);
             Quaternion rotation = new Quaternion(packet.RotX, packet.RotY, packet.RotZ, packet.RotW);
@@ -905,10 +1105,13 @@ namespace TCAMultiplayer.Game
             // Acquire attempts (bind scan + spawn) are throttled per entity: an
             // entity that can't be materialized (missing data/faction) must not
             // retry on every 10 Hz packet — with dozens of such entities that
-            // alone was tanking client FPS.
+            // alone was tanking client FPS. They additionally share the global
+            // one-spawn-per-frame budget (Phase 5.1): a denied attempt leaves
+            // NextAcquireAttemptTime untouched, so the very next packet retries.
             if ((state.Vehicle == null || state.Vehicle.gameObject == null)
                 && !string.IsNullOrWhiteSpace(state.DataName)
-                && Time.time >= state.NextAcquireAttemptTime)
+                && Time.time >= state.NextAcquireAttemptTime
+                && (bypassSpawnBudget || TrySpendSpawnBudget()))
             {
                 state.NextAcquireAttemptTime = Time.time + 0.5f;
                 PerfProbe.CountAcquireAttempt();
@@ -921,10 +1124,10 @@ namespace TCAMultiplayer.Game
                     // every frame and could be killed locally. Puppet it exactly
                     // like a spawned clone.
                     MakeVehiclePuppet(state, bound);
-                    state.Vehicle = bound;
+                    BindClientVehicle(state, bound);
                 }
                 if (state.Vehicle == null || state.Vehicle.gameObject == null)
-                    state.Vehicle = SpawnClientVehicle(state, position, rotation);
+                    BindClientVehicle(state, SpawnClientVehicle(state, position, rotation));
             }
 
             var vehicle = state.Vehicle;
@@ -952,19 +1155,16 @@ namespace TCAMultiplayer.Game
             JVehicle2 best = null;
             float bestScore = float.MaxValue;
             // The game's own target registry already tracks every live faction
-            // unit — no scene-wide FindObjectsByType sweep needed.
-            foreach (var target in TargetManagement.AllTargets ?? new List<Target>())
+            // unit — no scene-wide FindObjectsByType sweep needed. The
+            // Target->vehicle component walk is cached per frame and shared by
+            // all pending entities; liveness/bound checks still run per lookup.
+            RefreshBindScanCache();
+            foreach (var kvp in _bindScanCache)
             {
-                if (target == null || !Target.IsSurfaceTarget(target.TargetType)
-                    || target.TargetType == TargetType.Structure)
-                {
-                    continue;
-                }
-
-                var vehicle = target.GetComponentInParent<JVehicle2>();
+                var vehicle = kvp.Value;
                 if (!ShouldTrackClientVehicle(vehicle))
                     continue;
-                if (IsClientVehicleAlreadyBound(vehicle))
+                if (_boundClientVehicles.ContainsKey(vehicle))
                     continue;
 
                 float score = (vehicle.transform.position - expectedPosition).sqrMagnitude;
@@ -984,6 +1184,36 @@ namespace TCAMultiplayer.Game
 
             Log.Info(Tag, $"Bound campaign vehicle entity {state.EntityId} to '{best.name}'");
             return best;
+        }
+
+        // Rebuilds the shared Target->JVehicle2 map at most once per frame. Bind
+        // attempts are already throttled to 0.5 s per entity, so a vehicle spawned
+        // later in the same frame is simply picked up on the next attempt — same
+        // acquisition cadence as before, minus the redundant component walks.
+        private void RefreshBindScanCache()
+        {
+            if (_bindScanCacheFrame == Time.frameCount)
+                return;
+            _bindScanCacheFrame = Time.frameCount;
+            _bindScanCache.Clear();
+
+            var targets = TargetManagement.AllTargets;
+            if (targets == null)
+                return;
+
+            foreach (var target in targets)
+            {
+                if (target == null || !Target.IsSurfaceTarget(target.TargetType)
+                    || target.TargetType == TargetType.Structure)
+                {
+                    continue;
+                }
+
+                var vehicle = target.GetComponentInParent<JVehicle2>();
+                if (vehicle == null)
+                    continue;
+                _bindScanCache[target] = vehicle;
+            }
         }
 
         private JVehicle2 SpawnClientVehicle(ClientVehicleState state, Vector3 position, Quaternion rotation)
@@ -1118,12 +1348,18 @@ namespace TCAMultiplayer.Game
             }
         }
 
-        private bool IsClientVehicleAlreadyBound(JVehicle2 vehicle)
+        /// <summary>
+        /// Single point of assignment for <see cref="ClientVehicleState.Vehicle"/>
+        /// (outside despawn) so the bound-vehicle reverse map stays exact. Handles
+        /// re-binding after an externally destroyed vehicle by dropping the stale key.
+        /// </summary>
+        private void BindClientVehicle(ClientVehicleState state, JVehicle2 vehicle)
         {
-            foreach (var kvp in _clientVehicles)
-                if (ReferenceEquals(kvp.Value.Vehicle, vehicle))
-                    return true;
-            return false;
+            if (!ReferenceEquals(state.Vehicle, null) && !ReferenceEquals(state.Vehicle, vehicle))
+                _boundClientVehicles.Remove(state.Vehicle);
+            state.Vehicle = vehicle;
+            if (!ReferenceEquals(vehicle, null))
+                _boundClientVehicles[vehicle] = state.EntityId;
         }
 
         private static bool ShouldTrackClientVehicle(JVehicle2 vehicle)
@@ -1200,7 +1436,8 @@ namespace TCAMultiplayer.Game
             if (_clientAircraft.Count == 0 && _clientVehicles.Count == 0)
                 return;
 
-            var stale = new List<uint>();
+            var stale = _staleClientScratch;
+            stale.Clear();
             foreach (var kvp in _clientAircraft)
             {
                 if (kvp.Value.LastReceivedTime > 0f
@@ -1270,6 +1507,8 @@ namespace TCAMultiplayer.Game
             }
 
             _spawner.DestroyCampaignAircraft(entityId);
+            if (!ReferenceEquals(entity.Aircraft, null))
+                _clientAircraftByInstance.Remove(entity.Aircraft);
             entity.Aircraft = null;
             entity.IsSpawned = false;
             entity.Buffer?.Clear();
@@ -1282,6 +1521,8 @@ namespace TCAMultiplayer.Game
 
             if (state.IsSpawnedPuppet && state.Vehicle != null && state.Vehicle.gameObject != null)
                 UnityEngine.Object.Destroy(state.Vehicle.gameObject);
+            if (!ReferenceEquals(state.Vehicle, null))
+                _boundClientVehicles.Remove(state.Vehicle);
             state.Vehicle = null;
             state.IsSpawnedPuppet = false;
             state.Buffer?.Clear();
@@ -1290,26 +1531,58 @@ namespace TCAMultiplayer.Game
         private void Broadcast(CampaignEntityStatePacket packet)
         {
             PerfProbe.CountPacketOut();
-            var serialized = PacketSerializer.Serialize(
-                PacketType.CampaignEntityState,
-                PacketSerializer.SerializeCampaignEntityState(packet));
 
             // Destruction/despawn events must use reliable channel to prevent
             // entities getting stuck alive on clients when the final IsAlive=false
             // or Destroyed=true packet is dropped by the unreliable channel.
+            // Reliable sends keep the classic path because the reliability layer
+            // retains the buffer for retransmission and needs an owned array.
             if (!packet.IsAlive || packet.Destroyed)
-                _connection.BroadcastReliable(serialized);
+            {
+                _connection.BroadcastReliable(PacketSerializer.Serialize(
+                    PacketType.CampaignEntityState,
+                    PacketSerializer.SerializeCampaignEntityState(packet)));
+            }
             else
-                _connection.BroadcastUnreliable(serialized);
+            {
+                // Single-buffer frame path (Phase 1.2): serialize [PacketType][payload]
+                // once into a pooled writer; wire bytes identical to Serialize + Broadcast.
+                var writer = PacketSerializer.SerializeCampaignEntityStateFrame(packet);
+                _connection.BroadcastUnreliableFrame(writer.FrameBuffer, writer.DataOffset, writer.DataLength);
+                writer.Release();
+            }
         }
 
-        private static bool ShouldSyncHostAircraft(UniAircraft aircraft)
+        // RemoteAircraftController presence is sticky once seen: the controller
+        // lives for the clone's entire lifetime, and the candidate dies with its
+        // Target when the clone despawns (and erring toward "present" only ever
+        // suppresses syncing, never syncs a wrong entity). While unseen, re-check
+        // at 1 Hz instead of on every 10 Hz broadcast pass — spawn-order races
+        // (Target registered before RemoteAircraftManager adds the controller)
+        // are still caught within a second, and the MP_Remote_ name check in
+        // ShouldSyncHostAircraft catches player clones on every pass regardless.
+        private static bool HasRemoteAircraftController(UniAircraft aircraft, HostCandidate candidate)
+        {
+            if (candidate.HasRemoteController)
+                return true;
+            if (Time.time < candidate.NextRemoteControllerCheckTime)
+                return false;
+            candidate.NextRemoteControllerCheckTime = Time.time + 1f;
+            if (aircraft.gameObject.GetComponent<RemoteAircraftController>() != null)
+            {
+                candidate.HasRemoteController = true;
+                return true;
+            }
+            return false;
+        }
+
+        private static bool ShouldSyncHostAircraft(UniAircraft aircraft, HostCandidate candidate)
         {
             if (aircraft == null || aircraft.gameObject == null)
                 return false;
             if (ReferenceEquals(aircraft, UniAircraft.Player))
                 return false;
-            if (aircraft.gameObject.GetComponent<RemoteAircraftController>() != null)
+            if (HasRemoteAircraftController(aircraft, candidate))
                 return false;
             if (aircraft.gameObject.name.StartsWith("MP_Remote_", StringComparison.Ordinal)
                 || aircraft.gameObject.name.StartsWith("MP_CampaignEntity_", StringComparison.Ordinal))
@@ -1350,20 +1623,57 @@ namespace TCAMultiplayer.Game
                 || !string.IsNullOrWhiteSpace(vehicle?.Target?.DataName);
         }
 
-        private static Vector3 ResolveVehicleVelocity(JVehicle2 vehicle)
+        // Reflection metadata for the NavMeshAgent velocity fallback. PropertyInfo
+        // is per-type metadata and can never go stale across instances; the owner
+        // type is tracked so a different vehicle/agent subclass re-resolves.
+        private static PropertyInfo _navMeshAgentProperty;
+        private static Type _navMeshAgentPropertyOwner;
+        private static PropertyInfo _agentVelocityProperty;
+        private static Type _agentVelocityPropertyOwner;
+
+        private static Vector3 ResolveVehicleVelocity(JVehicle2 vehicle, HostEntityState state)
         {
             try
             {
-                var property = vehicle.GetType().GetProperty("NavMeshAgent", BindingFlags.Public | BindingFlags.Instance);
-                var agent = property?.GetValue(vehicle, null);
-                var velocityProperty = agent?.GetType().GetProperty("velocity", BindingFlags.Public | BindingFlags.Instance);
-                if (velocityProperty?.GetValue(agent, null) is Vector3 velocity)
+                // Agent instance is cached per entity; refetch only when never
+                // primed or when the cached agent was destroyed (Unity fake-null).
+                var agent = state.NavAgent;
+                if (!state.NavAgentChecked || (!ReferenceEquals(agent, null) && agent == null))
+                {
+                    state.NavAgentChecked = true;
+                    agent = ResolveNavMeshAgent(vehicle);
+                    state.NavAgent = agent;
+                }
+                if (agent == null)
+                    return Vector3.zero;
+
+                Type agentType = agent.GetType();
+                if (_agentVelocityPropertyOwner != agentType)
+                {
+                    _agentVelocityProperty = agentType.GetProperty("velocity", BindingFlags.Public | BindingFlags.Instance);
+                    _agentVelocityPropertyOwner = agentType;
+                }
+                if (_agentVelocityProperty?.GetValue(agent, null) is Vector3 velocity)
                     return velocity;
             }
             catch
             {
+                // Agent destroyed mid-read or reflection failure — same posture
+                // as before (report no velocity); a destroyed agent re-resolves
+                // via the fake-null check on the next send.
             }
             return Vector3.zero;
+        }
+
+        private static Component ResolveNavMeshAgent(JVehicle2 vehicle)
+        {
+            Type vehicleType = vehicle.GetType();
+            if (_navMeshAgentPropertyOwner != vehicleType)
+            {
+                _navMeshAgentProperty = vehicleType.GetProperty("NavMeshAgent", BindingFlags.Public | BindingFlags.Instance);
+                _navMeshAgentPropertyOwner = vehicleType;
+            }
+            return _navMeshAgentProperty?.GetValue(vehicle, null) as Component;
         }
 
         private static byte BuildFlags(UniAircraft aircraft)
@@ -1558,13 +1868,22 @@ namespace TCAMultiplayer.Game
             Reset();
         }
 
+        // FieldInfo is per-type metadata — it can never go stale across aircraft
+        // instances, so resolve it once instead of per state packet.
+        private static FieldInfo _areLightsOnField;
+        private static bool _areLightsOnFieldResolved;
+
         private static bool GetAreLightsOn(UniAircraft aircraft)
         {
             try
             {
-                var field = typeof(UniAircraft).GetField("AreLightsOn",
-                    BindingFlags.NonPublic | BindingFlags.Instance);
-                return field != null && (bool)field.GetValue(aircraft);
+                if (!_areLightsOnFieldResolved)
+                {
+                    _areLightsOnField = typeof(UniAircraft).GetField("AreLightsOn",
+                        BindingFlags.NonPublic | BindingFlags.Instance);
+                    _areLightsOnFieldResolved = true;
+                }
+                return _areLightsOnField != null && (bool)_areLightsOnField.GetValue(aircraft);
             }
             catch
             {
@@ -1585,6 +1904,15 @@ namespace TCAMultiplayer.Game
             public Quaternion LastSentRotation;
             public byte LastSentFlags;
             public float LastSentTime;
+            // Per-entity component caches for packet building. Safe against
+            // rebind/respawn staleness: a HostEntityState is keyed by one
+            // aircraft/vehicle instance id for its whole life and is dropped on
+            // despawn/Reset; destroyed components are caught via Unity fake-null
+            // checks and refetched (ResolveCachedRigidbody/ResolveVehicleVelocity).
+            public Rigidbody Rigidbody;
+            public bool RigidbodyChecked;
+            public Component NavAgent;
+            public bool NavAgentChecked;
         }
 
         /// <summary>A native Target registered with TargetManagement, resolved
@@ -1596,6 +1924,12 @@ namespace TCAMultiplayer.Game
             public JVehicle2 Vehicle;
             public bool IsAir;
             public int ResolveAttempts;
+            // Cached RemoteAircraftController presence (see
+            // HasRemoteAircraftController): sticky once true, re-checked at
+            // 1 Hz while false. Candidate lifetime is tied to one Target (and
+            // thus one aircraft instance), so this can't go stale across respawn.
+            public bool HasRemoteController;
+            public float NextRemoteControllerCheckTime;
         }
 
         private sealed class ClientEntityState
@@ -1611,6 +1945,18 @@ namespace TCAMultiplayer.Game
             public uint LastSequenceNumber;
             public bool HasReceivedSequence;
             public float LastReceivedTime;
+            // Deferred-spawn bookkeeping (see QueueClientEntitySpawn /
+            // ProcessPendingAircraftSpawns). Pose is stored in absolute
+            // coordinates; conversion to local space happens at spawn time.
+            public bool SpawnQueued;
+            public byte LastFlags;
+            public double PendingSpawnPosX;
+            public double PendingSpawnPosY;
+            public double PendingSpawnPosZ;
+            public float PendingSpawnRotX;
+            public float PendingSpawnRotY;
+            public float PendingSpawnRotZ;
+            public float PendingSpawnRotW;
         }
 
         private sealed class ClientVehicleState
@@ -1630,6 +1976,79 @@ namespace TCAMultiplayer.Game
             public float DestroyedTime;
             /// <summary>Earliest time the next bind/spawn attempt may run.</summary>
             public float NextAcquireAttemptTime;
+        }
+    }
+
+    /// <summary>Host vehicle broadcast send-rate tier (see
+    /// <see cref="CampaignEntityBroadcastPolicy"/>).</summary>
+    internal enum CampaignVehicleSendTier : byte
+    {
+        /// <summary>Send on every broadcast pass (full 10 Hz).</summary>
+        Immediate = 0,
+        /// <summary>Engaged-but-not-firing turret aim tracking (~5 Hz).</summary>
+        EngagedAim = 1,
+        /// <summary>Parked/idle keepalive (~1 Hz).</summary>
+        IdleKeepalive = 2,
+    }
+
+    /// <summary>
+    /// Pure send-cadence policy for host campaign vehicle broadcasts, extracted
+    /// from <see cref="CampaignEntityStateManager"/> so the tier decision and
+    /// its hysteresis are unit-testable without Unity/game types. The caller
+    /// still owns despawn/stale reconciliation (final IsAlive=false packets are
+    /// always sent, reliably, and never pass through this policy).
+    /// </summary>
+    internal static class CampaignEntityBroadcastPolicy
+    {
+        /// <summary>
+        /// Minimum seconds between engaged-aim sends. Broadcast passes run at
+        /// >= 0.1 s spacing (frame-quantized), so a threshold of 1.5x the pass
+        /// interval reliably selects every other pass: one skipped pass leaves
+        /// ~0.2 s elapsed (>= 0.15) while consecutive passes leave ~0.1 s
+        /// (&lt; 0.15). Effective rate ~5 Hz regardless of frame timing jitter.
+        /// </summary>
+        internal const float EngagedAimSendIntervalSeconds = 0.15f;
+
+        /// <summary>Stationary/idle vehicles resend at this interval instead of
+        /// 10 Hz. The client-side despawn timeout (5 s) must comfortably exceed
+        /// this so a quiet-but-alive vehicle is never reaped as stale.</summary>
+        internal const float IdleKeepaliveSeconds = 1.0f;
+
+        /// <summary>
+        /// Classify a live host vehicle into a send tier. Any immediate change
+        /// (hull movement/rotation past the idle thresholds, a flags-byte
+        /// transition such as fire starting or stopping, or sustained gunfire)
+        /// keeps the full broadcast rate; an engaged-but-quiet turret drops to
+        /// the ~5 Hz aim tier; everything else idles at the keepalive rate.
+        /// </summary>
+        internal static CampaignVehicleSendTier ClassifyVehicleSendTier(
+            bool moved,
+            bool rotated,
+            bool flagsChanged,
+            bool firing,
+            bool turretEngaged)
+        {
+            if (moved || rotated || flagsChanged || firing)
+                return CampaignVehicleSendTier.Immediate;
+            return turretEngaged
+                ? CampaignVehicleSendTier.EngagedAim
+                : CampaignVehicleSendTier.IdleKeepalive;
+        }
+
+        /// <summary>Whether a state packet should be sent this broadcast pass,
+        /// given the tier and the seconds elapsed since the last send.</summary>
+        internal static bool ShouldSendVehicleState(
+            CampaignVehicleSendTier tier, float secondsSinceLastSend)
+        {
+            switch (tier)
+            {
+                case CampaignVehicleSendTier.Immediate:
+                    return true;
+                case CampaignVehicleSendTier.EngagedAim:
+                    return secondsSinceLastSend >= EngagedAimSendIntervalSeconds;
+                default:
+                    return secondsSinceLastSend >= IdleKeepaliveSeconds;
+            }
         }
     }
 }

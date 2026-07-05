@@ -85,4 +85,25 @@ namespace TCAMultiplayer.Transport
         /// </summary>
         void Update();
     }
+
+    /// <summary>
+    /// Optional transport capability: send a payload that lives inside a larger
+    /// buffer without first copying it into an exact-size array.
+    ///
+    /// Contract:
+    /// - The payload is buffer[offset .. offset + length).
+    /// - The caller guarantees at least 10 writable bytes BEFORE offset
+    ///   (see <see cref="Protocol.PacketWriter.FrameHeadroom"/>); the transport
+    ///   may stamp its wire header into that headroom in place.
+    /// - The transport must not retain the buffer after the call returns.
+    /// - Wire bytes must be identical to Send/Broadcast with an exact-size array.
+    /// </summary>
+    internal interface IFrameSendTransport
+    {
+        /// <summary>Send a buffer segment to one peer. Same semantics as <see cref="ITransport.Send"/>.</summary>
+        void SendFrame(ulong peerId, byte[] buffer, int offset, int length, bool reliable);
+
+        /// <summary>Broadcast a buffer segment to all peers. Same semantics as <see cref="ITransport.Broadcast"/>.</summary>
+        void BroadcastFrame(byte[] buffer, int offset, int length, bool reliable, ulong? except = null);
+    }
 }

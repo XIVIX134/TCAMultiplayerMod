@@ -14,6 +14,14 @@ namespace TCAMultiplayer.Core
         private static ManualLogSource _logger;
 
         /// <summary>
+        /// Gates all <see cref="Debug(string)"/> output. Defaults to true so
+        /// debug visibility is preserved unless config explicitly disables it
+        /// (wired from Logging.VerboseAll by the plugin entry point).
+        /// Hot paths should also check this before building debug strings.
+        /// </summary>
+        public static bool DebugEnabled = true;
+
+        /// <summary>
         /// Initialize with a BepInEx log source. Safe to call multiple times (last writer wins).
         /// </summary>
         public static void Init(ManualLogSource logger)
@@ -52,6 +60,8 @@ namespace TCAMultiplayer.Core
 
         public static void Debug(string message)
         {
+            if (!DebugEnabled)
+                return;
             if (_logger != null)
                 _logger.LogDebug(message);
             else
@@ -64,6 +74,10 @@ namespace TCAMultiplayer.Core
         public static void Info(string tag, string message)  => Info($"[{tag}] {message}");
         public static void Warning(string tag, string message) => Warning($"[{tag}] {message}");
         public static void Error(string tag, string message)   => Error($"[{tag}] {message}");
-        public static void Debug(string tag, string message)   => Debug($"[{tag}] {message}");
+        public static void Debug(string tag, string message)
+        {
+            if (DebugEnabled)
+                Debug($"[{tag}] {message}");
+        }
     }
 }

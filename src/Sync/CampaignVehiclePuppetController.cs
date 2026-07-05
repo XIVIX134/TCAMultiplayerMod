@@ -26,6 +26,12 @@ namespace TCAMultiplayer.Sync
         private Vector3 _lastVelocity;
         private float _lastErrorTime;
 
+        // Cached fallback Target lookup. GetComponentInChildren every physics
+        // tick is expensive on vehicles without a Target, so failed searches
+        // are retried on a ~1s timer (a Target added later is still found).
+        private Target _cachedTarget;
+        private float _nextTargetSearchTime;
+
         // Latest host-authoritative per-turret aim/fire state (latest-wins;
         // the native traverse/elevation speed limits below smooth it out).
         private TurretAimState[] _turretStates;
@@ -47,6 +53,10 @@ namespace TCAMultiplayer.Sync
             enabled = true;
 
             _vehicle = GetComponent<JVehicle2>() ?? GetComponentInChildren<JVehicle2>(true);
+            // Re-binding may point us at a different hierarchy; drop the cached
+            // Target and search again on the next update.
+            _cachedTarget = null;
+            _nextTargetSearchTime = 0f;
             _rb = GetComponent<Rigidbody>() ?? GetComponentInChildren<Rigidbody>(true);
             if (_vehicle != null)
                 _vehicle.enabled = false;
@@ -77,7 +87,7 @@ namespace TCAMultiplayer.Sync
 
         private void FixedUpdate()
         {
-            long probeStart = PerfProbe.Begin();
+            long probeStart = PerfProbe.Enabled ? PerfProbe.Begin() : PerfProbe.DisabledProbe;
             try
             {
                 FixedUpdateCore();
@@ -131,11 +141,24 @@ namespace TCAMultiplayer.Sync
                 if (_vehicle.Viewable != null)
                     _vehicle.Viewable.UpdateStats(position, velocity, acceleration, 1f);
 
-                var target = _vehicle.Target ?? _vehicle.GetComponentInChildren<Target>(true);
+                var target = _vehicle.Target;
+                if (target == null)
+                {
+                    // Unity's overloaded null-check also covers a destroyed
+                    // cached Target, so respawned vehicles get re-searched.
+                    if (_cachedTarget == null && Time.time >= _nextTargetSearchTime)
+                    {
+                        _nextTargetSearchTime = Time.time + 1f;
+                        _cachedTarget = _vehicle.GetComponentInChildren<Target>(true);
+                    }
+                    target = _cachedTarget;
+                }
                 if (target != null)
                 {
-                    target.enabled = true;
-                    target.IsDestroyed = false;
+                    if (!target.enabled)
+                        target.enabled = true;
+                    if (target.IsDestroyed)
+                        target.IsDestroyed = false;
                 }
             }
             catch (Exception ex)

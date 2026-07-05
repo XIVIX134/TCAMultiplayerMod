@@ -45,6 +45,7 @@ namespace TCAMultiplayer.Combat
         {
             try
             {
+                shooterClone = NormalizeUnityNull(shooterClone);
                 var missile = ReleaseLoadedMunition(shooterClone, packet.MissileType)
                     ?? SpawnDetachedMunition(packet.MissileType);
                 if (missile == null)
@@ -92,9 +93,21 @@ namespace TCAMultiplayer.Combat
             }
             catch (Exception ex)
             {
-                Log.Error(Tag, $"Failed spawning remote missile '{packet.MissileType}': {ex.Message}");
+                Log.Error(Tag, $"Failed spawning remote missile '{packet.MissileType}': {ex.GetType().Name}: {ex.Message}\n{ex.StackTrace}");
                 return null;
             }
+        }
+
+        /// <summary>
+        /// Defense-in-depth against Unity fake-null: a destroyed shooter clone
+        /// compares equal to null via Unity's overloaded operator, but is a live
+        /// C# reference, so `shooterClone?.GetComponent&lt;Rigidbody&gt;()` would
+        /// throw instead of falling back to the detached-munition path.
+        /// Normalize to a real null so all `?.` guards behave as intended.
+        /// </summary>
+        private static UniAircraft NormalizeUnityNull(UniAircraft shooterClone)
+        {
+            return shooterClone != null ? shooterClone : null;
         }
 
         private static void SetSeekerTracking(Munition munition, bool isTracking)
@@ -117,6 +130,7 @@ namespace TCAMultiplayer.Combat
         {
             try
             {
+                shooterClone = NormalizeUnityNull(shooterClone);
                 var bomb = ReleaseLoadedMunition(shooterClone, packet.BombType)
                     ?? SpawnDetachedMunition(packet.BombType);
                 if (bomb == null)
@@ -146,7 +160,7 @@ namespace TCAMultiplayer.Combat
             }
             catch (Exception ex)
             {
-                Log.Error(Tag, $"Failed spawning remote bomb '{packet.BombType}': {ex.Message}");
+                Log.Error(Tag, $"Failed spawning remote bomb '{packet.BombType}': {ex.GetType().Name}: {ex.Message}\n{ex.StackTrace}");
                 return null;
             }
         }

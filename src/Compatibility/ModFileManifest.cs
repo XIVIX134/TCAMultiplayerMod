@@ -4,6 +4,7 @@ using System.IO;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading.Tasks;
 using BepInEx;
 using Falcon;
 using TCAMultiplayer.Core;
@@ -35,8 +36,22 @@ namespace TCAMultiplayer.Compatibility
 
         internal static void ResetResolversForTests()
         {
+            // Let any in-flight prewarm drain first so it can't repopulate the
+            // cache (or race resolver swaps) after we reset state below.
+            WaitForPendingPrewarm();
+            lock (PrewarmLock)
+            {
+                _prewarmTask = null;
+            }
+
             GameRootResolver = ResolveGameRootPath;
             ExternalModSourceResolver = ResolveLoadedGameModSources;
+            lock (HashCacheLock)
+            {
+                FileHashCache.Clear();
+                _hashCacheLoadedFrom = null;
+                _hashCacheDirty = false;
+            }
         }
 
         private static readonly HashSet<string> BlockedSyncExtensions =
@@ -89,6 +104,14 @@ namespace TCAMultiplayer.Compatibility
 
         private static ModFileManifest Collect(ISet<string> suppressedExternalDestinations)
         {
+            // If a background prewarm is still hashing, join it instead of
+            // hashing the same files concurrently: waiting costs at most the
+            // remaining hash time (never more than doing the work here) and
+            // avoids double disk I/O. Collect() then re-reads current disk
+            // state itself, so results are identical with or without prewarm.
+            WaitForPendingPrewarm();
+            EnsureHashCacheLoaded();
+
             var manifest = new ModFileManifest();
             var seenPaths = new HashSet<string>(StringComparer.Ordinal);
             string root = ModsRoot;
@@ -118,6 +141,7 @@ namespace TCAMultiplayer.Compatibility
             CollectEnabledModStates(manifest, rootFull, suppressedExternalDestinations);
 
             manifest.Files.Sort((a, b) => string.CompareOrdinal(a.Path, b.Path));
+            PersistHashCacheIfDirty();
             Log.Info(Tag, $"Collected {manifest.Files.Count} mod files from {root ?? "(unknown)"}");
             return manifest;
         }
@@ -1166,6 +1190,354 @@ namespace TCAMultiplayer.Compatibility
         private static readonly Dictionary<string, FileHashCacheEntry> FileHashCache =
             new Dictionary<string, FileHashCacheEntry>(StringComparer.OrdinalIgnoreCase);
 
+        // ── Background hash-cache prewarm ───────────────────────────────
+        // On the very first run (no persisted cache yet) the initial Collect()
+        // SHA-256-hashes the whole Mods folder, which froze the main thread for
+        // ~1.4 s at handshake time. Prewarm moves exactly that hashing to a
+        // ThreadPool worker: it populates the shared FileHashCache (and the
+        // persisted cache file) as a side effect and produces no manifest, so
+        // when/what Collect() returns is completely unchanged — a later
+        // Collect() just finds warm cache entries and becomes stat-only.
+        private static readonly object PrewarmLock = new object();
+        private static Task _prewarmTask;
+
+        /// <summary>
+        /// Starts hashing all manifest-eligible mod files on a background
+        /// thread so the first real <see cref="Collect()"/> doesn't stall the
+        /// main thread. MUST be called from the main thread: mod roots and
+        /// external Workshop sources are resolved synchronously here (they
+        /// read game state), and only pure file I/O + hashing runs on the
+        /// worker. Idempotent while a prewarm is in flight; strictly
+        /// best-effort — any failure just means Collect() hashes on demand.
+        /// </summary>
+        public static void BeginHashCachePrewarm()
+        {
+            List<PrewarmRoot> roots;
+            try
+            {
+                roots = SnapshotPrewarmRoots();
+            }
+            catch (Exception ex)
+            {
+                Log.Warning(Tag, $"Mod hash prewarm skipped (could not resolve mod roots): {ex.Message}");
+                return;
+            }
+            if (roots.Count == 0)
+                return;
+
+            lock (PrewarmLock)
+            {
+                if (_prewarmTask != null && !_prewarmTask.IsCompleted)
+                    return; // already warming
+                _prewarmTask = Task.Run(() => PrewarmHashCache(roots));
+            }
+        }
+
+        /// <summary>
+        /// Blocks until a pending prewarm finishes (bounded). Called by
+        /// Collect() as the synchronous fallback: if a manifest is needed
+        /// before the prewarm completes, we wait for the shared work instead
+        /// of racing it, then proceed exactly as before.
+        /// </summary>
+        private static void WaitForPendingPrewarm()
+        {
+            Task prewarm;
+            lock (PrewarmLock)
+            {
+                prewarm = _prewarmTask;
+            }
+            if (prewarm == null || prewarm.IsCompleted)
+                return;
+
+            try
+            {
+                // Generous bound: strictly shorter than hashing everything here
+                // on a healthy disk, but never hangs Collect() forever if the
+                // worker is wedged (e.g. antivirus holding file locks).
+                prewarm.Wait(TimeSpan.FromSeconds(30));
+            }
+            catch
+            {
+                // Prewarm failures never propagate; Collect() hashes on demand.
+            }
+        }
+
+        internal static bool WaitForPrewarmForTests(int millisecondsTimeout)
+        {
+            Task prewarm;
+            lock (PrewarmLock)
+            {
+                prewarm = _prewarmTask;
+            }
+            if (prewarm == null)
+                return true;
+            try
+            {
+                return prewarm.Wait(millisecondsTimeout);
+            }
+            catch
+            {
+                return true; // faulted counts as finished
+            }
+        }
+
+        private sealed class PrewarmRoot
+        {
+            public string RootFull;
+            public string DestinationFolder; // null for the Mods root itself
+        }
+
+        /// <summary>
+        /// Main-thread snapshot of every root Collect() would hash, mirroring
+        /// Collect()'s own filtering (external sources validated the same way
+        /// as <see cref="AddExternalModSources"/>). No Unity/game APIs are
+        /// touched after this returns.
+        /// </summary>
+        private static List<PrewarmRoot> SnapshotPrewarmRoots()
+        {
+            var roots = new List<PrewarmRoot>();
+            string root = ModsRoot;
+            string rootFull = null;
+            if (!string.IsNullOrWhiteSpace(root) && Directory.Exists(root))
+            {
+                rootFull = Path.GetFullPath(root);
+                roots.Add(new PrewarmRoot { RootFull = rootFull });
+            }
+
+            foreach (var source in ResolveExternalModSourcesSafely(rootFull))
+            {
+                if (source == null || string.IsNullOrWhiteSpace(source.SourceRoot))
+                    continue;
+                if (string.IsNullOrWhiteSpace(source.DestinationFolder))
+                    continue;
+
+                try
+                {
+                    string sourceRootFull = Path.GetFullPath(source.SourceRoot);
+                    if (!Directory.Exists(sourceRootFull))
+                        continue;
+                    if (!string.IsNullOrWhiteSpace(rootFull) && IsSameOrUnder(sourceRootFull, rootFull))
+                        continue;
+
+                    string destinationFolder = NormalizeManifestPath(source.DestinationFolder);
+                    if (destinationFolder.Contains("/") || !IsSafePathSegment(destinationFolder))
+                        continue;
+
+                    roots.Add(new PrewarmRoot
+                    {
+                        RootFull = sourceRootFull,
+                        DestinationFolder = destinationFolder
+                    });
+                }
+                catch
+                {
+                    // Skip unreadable source; Collect() applies the same rules.
+                }
+            }
+            return roots;
+        }
+
+        /// <summary>
+        /// Worker body: pure BCL file enumeration + hashing into the shared,
+        /// lock-guarded FileHashCache. Per-file failures are skipped exactly
+        /// like Collect() skips them; the warmed cache is persisted so even a
+        /// cancelled session pays the first-run hash cost only once.
+        /// </summary>
+        private static void PrewarmHashCache(List<PrewarmRoot> roots)
+        {
+            try
+            {
+                EnsureHashCacheLoaded();
+
+                int hashed = 0;
+                foreach (var prewarmRoot in roots)
+                {
+                    foreach (var path in Directory.GetFiles(prewarmRoot.RootFull, "*", SearchOption.AllDirectories))
+                    {
+                        try
+                        {
+                            string relativePath = GetSafeRelativePath(prewarmRoot.RootFull, path);
+                            if (!string.IsNullOrWhiteSpace(prewarmRoot.DestinationFolder))
+                                relativePath = NormalizeManifestPath(prewarmRoot.DestinationFolder + "/" + relativePath);
+                            if (!IsAllowedManifestPath(relativePath))
+                                continue;
+
+                            ComputeFileHash(path);
+                            hashed++;
+                        }
+                        catch
+                        {
+                            // Best-effort per file; Collect() will log skips.
+                        }
+                    }
+                }
+
+                PersistHashCacheIfDirty();
+                Log.Info(Tag, $"Prewarmed hash cache for {hashed} mod file(s) on a background thread");
+            }
+            catch (Exception ex)
+            {
+                Log.Warning(Tag, $"Mod hash cache prewarm failed (Collect() will hash on demand): {ex.Message}");
+            }
+        }
+
+        // The hash cache is also persisted to disk (BepInEx's cache folder) so
+        // launches after the first skip the ~1.4 s whole-Mods-folder SHA-256
+        // pass entirely — entries are still validated per file by size + mtime,
+        // so results are byte-identical to a fresh hash. Cache I/O is strictly
+        // best-effort: a corrupt, missing, or unwritable cache file only costs
+        // a re-hash and can never fail Collect().
+        private const int HashCacheFileVersion = 1;
+        private const string HashCacheFileName = "TCAMP_ModHashCache.json";
+        private const int MaxHashCacheEntries = 16384;
+        private static string _hashCacheLoadedFrom;
+        private static bool _hashCacheDirty;
+
+        internal static string HashCachePathForTests => GetHashCachePath();
+
+        private sealed class PersistedHashCache
+        {
+            public int Version;
+            public Dictionary<string, FileHashCacheEntry> Entries =
+                new Dictionary<string, FileHashCacheEntry>();
+        }
+
+        private static string GetHashCachePath()
+        {
+            try
+            {
+                string gameRoot = GetGameRoot();
+                if (string.IsNullOrWhiteSpace(gameRoot))
+                    return null;
+                return Path.Combine(Path.Combine(Path.Combine(gameRoot, "BepInEx"), "cache"), HashCacheFileName);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// Merges the persisted hash cache into the in-memory cache once per
+        /// cache location. Invalid files (corrupt JSON, wrong version, bad
+        /// entries) are ignored wholesale or per entry — never thrown.
+        /// </summary>
+        private static void EnsureHashCacheLoaded()
+        {
+            string cachePath = GetHashCachePath();
+            if (string.IsNullOrWhiteSpace(cachePath))
+                return;
+
+            lock (HashCacheLock)
+            {
+                if (string.Equals(_hashCacheLoadedFrom, cachePath, StringComparison.OrdinalIgnoreCase))
+                    return;
+                // Mark attempted even on failure so a corrupt file is not
+                // re-parsed on every Collect().
+                _hashCacheLoadedFrom = cachePath;
+
+                try
+                {
+                    if (!File.Exists(cachePath))
+                        return;
+
+                    var persisted = Newtonsoft.Json.JsonConvert
+                        .DeserializeObject<PersistedHashCache>(File.ReadAllText(cachePath));
+                    if (persisted == null
+                        || persisted.Version != HashCacheFileVersion
+                        || persisted.Entries == null)
+                    {
+                        Log.Warning(Tag, "Ignoring unusable mod hash cache file (wrong version or shape)");
+                        return;
+                    }
+
+                    int loaded = 0;
+                    foreach (var kvp in persisted.Entries)
+                    {
+                        if (loaded >= MaxHashCacheEntries)
+                            break;
+                        if (string.IsNullOrWhiteSpace(kvp.Key))
+                            continue;
+                        var entry = kvp.Value;
+                        if (entry == null || entry.Size < 0 || !IsValidSha256Hex(entry.Sha256))
+                            continue;
+                        if (FileHashCache.ContainsKey(kvp.Key))
+                            continue;
+                        FileHashCache[kvp.Key] = entry;
+                        loaded++;
+                    }
+                    if (loaded > 0)
+                        Log.Info(Tag, $"Loaded {loaded} persisted mod file hash(es) from cache");
+                }
+                catch (Exception ex)
+                {
+                    Log.Warning(Tag, $"Could not load mod hash cache (will re-hash): {ex.Message}");
+                }
+            }
+        }
+
+        /// <summary>
+        /// Writes the in-memory hash cache to disk when new hashes were
+        /// computed since the last save. Failures are logged and retried on
+        /// the next Collect(); they never propagate.
+        /// </summary>
+        private static void PersistHashCacheIfDirty()
+        {
+            string cachePath = GetHashCachePath();
+            if (string.IsNullOrWhiteSpace(cachePath))
+                return;
+
+            PersistedHashCache snapshot;
+            lock (HashCacheLock)
+            {
+                if (!_hashCacheDirty)
+                    return;
+                _hashCacheDirty = false;
+
+                snapshot = new PersistedHashCache { Version = HashCacheFileVersion };
+                foreach (var kvp in FileHashCache)
+                    snapshot.Entries[kvp.Key] = kvp.Value;
+                // Saving implies the on-disk state now matches this location's
+                // in-memory state; don't merge the stale file back over it.
+                _hashCacheLoadedFrom = cachePath;
+            }
+
+            try
+            {
+                string directory = Path.GetDirectoryName(cachePath);
+                if (!string.IsNullOrWhiteSpace(directory))
+                    Directory.CreateDirectory(directory);
+
+                string json = Newtonsoft.Json.JsonConvert.SerializeObject(snapshot);
+                string tempPath = cachePath + ".tmp";
+                File.WriteAllText(tempPath, json);
+                if (File.Exists(cachePath))
+                    File.Delete(cachePath);
+                File.Move(tempPath, cachePath);
+            }
+            catch (Exception ex)
+            {
+                lock (HashCacheLock)
+                {
+                    _hashCacheDirty = true; // retry on the next Collect()
+                }
+                Log.Warning(Tag, $"Could not persist mod hash cache: {ex.Message}");
+            }
+        }
+
+        private static bool IsValidSha256Hex(string value)
+        {
+            if (value == null || value.Length != 64)
+                return false;
+            foreach (char c in value)
+            {
+                bool isHex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+                if (!isHex)
+                    return false;
+            }
+            return true;
+        }
+
         private static string ComputeFileHash(string path)
         {
             var info = new FileInfo(path);
@@ -1192,7 +1564,7 @@ namespace TCAMultiplayer.Compatibility
 
             lock (HashCacheLock)
             {
-                if (FileHashCache.Count > 16384)
+                if (FileHashCache.Count > MaxHashCacheEntries)
                     FileHashCache.Clear();
                 FileHashCache[key] = new FileHashCacheEntry
                 {
@@ -1200,6 +1572,7 @@ namespace TCAMultiplayer.Compatibility
                     WriteTimeTicks = writeTicks,
                     Sha256 = hash
                 };
+                _hashCacheDirty = true;
             }
             return hash;
         }

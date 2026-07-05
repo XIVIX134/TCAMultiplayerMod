@@ -21,7 +21,9 @@ namespace TCAMultiplayer.Patches
         [HarmonyPrefix]
         private static void Prefix(out long __state)
         {
-            __state = PerfProbe.Begin();
+            // Skip the Stopwatch call entirely when profiling is off; the
+            // DisabledProbe sentinel is discarded by PerfProbe.End* methods.
+            __state = PerfProbe.Enabled ? PerfProbe.Begin() : PerfProbe.DisabledProbe;
         }
 
         [HarmonyPostfix]

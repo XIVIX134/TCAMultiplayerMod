@@ -239,6 +239,101 @@ namespace TCAMultiplayer.Tests
         }
 
         [Test]
+        public void HostnameConnect_ResolvesOffMainThread_AndCompletesHandshake()
+        {
+            int port = _nextPort++;
+            var host = new DirectUdpTransport(MakeConfig());
+            var client = new DirectUdpTransport(MakeConfig());
+
+            try
+            {
+                host.StartHost(port);
+
+                // Hostname input takes the async DNS path: Connect() must return
+                // without blocking on resolution, then Update() finishes the connect.
+                var sw = Stopwatch.StartNew();
+                client.Connect("localhost", port);
+                Assert.Less(sw.ElapsedMilliseconds, 2000,
+                    "Connect(hostname) blocked the calling thread on DNS resolution");
+
+                Assert.IsFalse(client.IsConnected, "client cannot be connected before pumping Update()");
+                Assert.IsTrue(PumpUntil(() => client.IsConnected, host, client, 5.0),
+                    "client failed to connect via hostname");
+                Assert.AreEqual(1, host.ConnectedPeers.Count, "host did not register the hostname client");
+            }
+            finally
+            {
+                client.Dispose();
+                host.Dispose();
+            }
+        }
+
+        [Test]
+        public void HostnameConnect_DisconnectDuringResolve_IsSafe()
+        {
+            int port = _nextPort++;
+            var client = new DirectUdpTransport(MakeConfig());
+
+            try
+            {
+                client.Connect("localhost", port);
+                // Tear down immediately — a resolve may still be in flight on the
+                // worker thread. The stale result must be discarded, not applied.
+                client.Disconnect();
+
+                var sw = Stopwatch.StartNew();
+                while (sw.Elapsed.TotalSeconds < 1.0)
+                {
+                    client.Update();
+                    Thread.Sleep(10);
+                }
+
+                Assert.IsFalse(client.IsConnected, "client connected after Disconnect() cancelled the attempt");
+
+                // Transport must remain reusable for a fresh IP-literal connect
+                var host = new DirectUdpTransport(MakeConfig());
+                try
+                {
+                    host.StartHost(port);
+                    client.Connect("127.0.0.1", port);
+                    Assert.IsTrue(PumpUntil(() => client.IsConnected, host, client, 5.0),
+                        "client failed to reconnect after a cancelled hostname resolve");
+                }
+                finally
+                {
+                    host.Dispose();
+                }
+            }
+            finally
+            {
+                client.Dispose();
+            }
+        }
+
+        [Test]
+        public void HostnameConnect_UnresolvableHost_ShutsDownWithStatus()
+        {
+            var client = new DirectUdpTransport(MakeConfig());
+            var statuses = new List<string>();
+            client.OnStatusChanged += s => statuses.Add(s);
+
+            try
+            {
+                // RFC 6761 reserves .invalid — guaranteed NXDOMAIN.
+                client.Connect("host.invalid", 27999);
+
+                Assert.IsTrue(PumpUntil(() => statuses.Exists(
+                        s => s.StartsWith("Could not resolve", StringComparison.Ordinal)),
+                    client, 15.0), "no resolve-failure status was reported");
+                Assert.IsFalse(client.IsConnected, "client claims connected after failed resolve");
+            }
+            finally
+            {
+                client.Dispose();
+            }
+        }
+
+        [Test]
         public void ExplicitHostDisconnect_BypassesGrace()
         {
             int port = _nextPort++;
@@ -599,6 +694,69 @@ namespace TCAMultiplayer.Tests
                     "client did not fall back to loopback after ignoring stale VPN bind");
                 Assert.IsTrue(quality.RouteDescription.Contains("ignored LocalBindAddress 26.166.25.187"),
                     "route diagnostics did not explain the ignored stale bind");
+            }
+            finally
+            {
+                client.Dispose();
+                host.Dispose();
+            }
+        }
+
+        [Test]
+        public void ReceiveBurst_IsBudgetedAcrossFrames_WithoutDroppingOrReordering()
+        {
+            // A burst larger than the per-Update budget (256) must be spread across
+            // frames: the first Update processes at most the budget, the remainder
+            // carries over (in order, nothing dropped) to subsequent Updates.
+            const int burstSize = 300;
+            const int budget = 256;
+
+            int port = _nextPort++;
+            var host = new DirectUdpTransport(MakeQuietConfig());
+            var client = new DirectUdpTransport(MakeQuietConfig());
+            var receivedSeqs = new List<uint>();
+            host.OnDataReceived += (peerId, payload) =>
+            {
+                if (payload != null && payload.Length >= 4)
+                    receivedSeqs.Add((uint)(payload[0] | (payload[1] << 8) | (payload[2] << 16) | (payload[3] << 24)));
+            };
+
+            try
+            {
+                host.StartHost(port);
+                client.Connect("127.0.0.1", port);
+                Assert.IsTrue(PumpUntil(() => client.IsConnected, host, client, 5.0), "client failed to connect");
+
+                // Send the whole burst while the host is NOT pumping Update, so the
+                // receive thread queues everything before the first budgeted drain.
+                for (uint seq = 0; seq < burstSize; seq++)
+                {
+                    var payload = new byte[8];
+                    payload[0] = (byte)seq;
+                    payload[1] = (byte)(seq >> 8);
+                    payload[2] = (byte)(seq >> 16);
+                    payload[3] = (byte)(seq >> 24);
+                    client.Send(1, payload, reliable: false);
+                }
+
+                // Give the loopback datagrams time to land in the host's receive queue.
+                Thread.Sleep(500);
+
+                // First frame: budget caps processing; the rest must remain queued.
+                host.Update();
+                int firstFrameCount = receivedSeqs.Count;
+                Assert.LessOrEqual(firstFrameCount, budget,
+                    $"first Update processed {firstFrameCount} packets, exceeding the {budget}-packet budget");
+                Assert.AreEqual(budget, firstFrameCount,
+                    "first Update did not fill the budget — burst was not queued before the drain");
+
+                // Subsequent frames: the carried-over backlog drains with no drops.
+                Assert.IsTrue(PumpUntil(() => receivedSeqs.Count >= burstSize, host, client, 5.0),
+                    $"backlog never fully drained: {receivedSeqs.Count}/{burstSize} packets delivered");
+                Assert.AreEqual(burstSize, receivedSeqs.Count, "burst packets were dropped or duplicated");
+
+                for (int i = 0; i < receivedSeqs.Count; i++)
+                    Assert.AreEqual((uint)i, receivedSeqs[i], $"packet order broken at index {i}");
             }
             finally
             {

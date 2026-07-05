@@ -45,6 +45,16 @@ namespace TCAMultiplayer.Transport
         private const int CH_UNRELIABLE = 0;
         private const int CH_RELIABLE   = 1;
 
+        /// <summary>
+        /// Max packets read per channel per <see cref="Update"/> call. Steady-state traffic
+        /// is far below this, so the budget only engages during bursts, spreading the cost
+        /// across frames instead of hitching a single frame. Unread packets remain queued
+        /// inside Steam's per-channel P2P buffers (FIFO — nothing is dropped, ordering is
+        /// preserved) and are polled on subsequent frames. The budget is per channel so a
+        /// burst on the unreliable channel can never starve the reliable channel.
+        /// </summary>
+        private const int MaxPacketsPerChannelPerUpdate = 256;
+
         // ── Protocol markers ─────────────────────────────────────────
         // Single-byte markers used to identify special packets in PollIncomingPackets.
         // These are distinct from application data to avoid accidental collisions.
@@ -324,13 +334,17 @@ namespace TCAMultiplayer.Transport
 
         private void PollIncomingPackets(int channel)
         {
-            // Read all available packets on this channel.
-            // SteamNetworking.IsP2PPacketAvailable returns the count of
-            // queued packets; we drain them all to avoid queue buildup.
-            while (SteamNetworking.IsP2PPacketAvailable(channel))
+            // Read available packets on this channel, up to the per-frame budget.
+            // Anything beyond the budget stays queued inside Steam's P2P buffer
+            // (in order, nothing dropped) and is polled on subsequent frames so
+            // bursts degrade smoothly instead of hitching one frame.
+            int processed = 0;
+            while (processed < MaxPacketsPerChannelPerUpdate
+                   && SteamNetworking.IsP2PPacketAvailable(channel))
             {
                 var packet = SteamNetworking.ReadP2PPacket(channel);
                 if (packet == null) break;
+                processed++;
 
                 P2Packet p = packet.Value;
                 ulong senderSteamId = p.SteamId.Value;

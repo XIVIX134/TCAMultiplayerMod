@@ -48,7 +48,9 @@ namespace TCAMultiplayer.Tests
                     var state = new AircraftStatePacket
                     {
                         PlayerId = 2,
-                        SequenceNumber = 42,
+                        // Within the aircraft-type send window (seq < 20) so the
+                        // compact format carries the type string end-to-end.
+                        SequenceNumber = 7,
                         AircraftType = "AV8B",
                         RotW = 1f,
                         Timestamp = 12.5f
@@ -62,7 +64,7 @@ namespace TCAMultiplayer.Tests
 
                     Assert.AreEqual(0, firstClientReceives);
                     Assert.AreEqual(2UL, relayed.PlayerId);
-                    Assert.AreEqual(42u, relayed.SequenceNumber);
+                    Assert.AreEqual(7u, relayed.SequenceNumber);
                     Assert.AreEqual("AV8B", relayed.AircraftType);
                     Assert.AreEqual(12.5f, relayed.Timestamp, 0.001f);
                 }
@@ -154,6 +156,278 @@ namespace TCAMultiplayer.Tests
                     Assert.AreEqual(2UL, relayed.LockerId);
                     Assert.AreEqual(3UL, relayed.TargetId);
                     Assert.IsFalse(relayed.IsLocked);
+                }
+            }
+        }
+
+        [Test]
+        public void HostRelay_RejectsTruncatedAircraftStateFrame()
+        {
+            var network = new FakeNetworkHarness();
+            var hostTransport = network.CreateHost(1);
+            var firstClientTransport = network.CreateClient(2);
+            var secondClientTransport = network.CreateClient(3);
+
+            using (var hostConnection = new ConnectionManager(hostTransport, new TransportConfig { MaxConnections = 7 }))
+            using (var firstClientConnection = new ConnectionManager(firstClientTransport))
+            using (var secondClientConnection = new ConnectionManager(secondClientTransport))
+            {
+                hostConnection.HostSession("Host", 7777);
+                firstClientConnection.JoinSession("127.0.0.1", 7777);
+                secondClientConnection.JoinSession("127.0.0.1", 7777);
+                Pump(network, hostConnection, firstClientConnection, secondClientConnection);
+
+                using (new HostPacketRelay(hostConnection.Session, hostConnection, hostConnection.Router))
+                {
+                    int relayedCount = 0;
+                    secondClientConnection.Router.Register(PacketType.AircraftState, (_, __) => relayedCount++);
+
+                    // Type byte plus a payload too short to contain the sender
+                    // identity ulong — must fail closed and never be relayed.
+                    var truncatedFrame = new byte[] { (byte)PacketType.AircraftState, 0x01, 0x02, 0x03 };
+
+                    firstClientConnection.BroadcastUnreliable(truncatedFrame);
+                    Pump(network, hostConnection, firstClientConnection, secondClientConnection);
+
+                    Assert.AreEqual(0, relayedCount);
+                }
+            }
+        }
+
+        [Test]
+        public void HostRelay_RelaysMissilePositionSync_WhenShooterMatchesSender()
+        {
+            var network = new FakeNetworkHarness();
+            var hostTransport = network.CreateHost(1);
+            var firstClientTransport = network.CreateClient(2);
+            var secondClientTransport = network.CreateClient(3);
+
+            using (var hostConnection = new ConnectionManager(hostTransport, new TransportConfig { MaxConnections = 7 }))
+            using (var firstClientConnection = new ConnectionManager(firstClientTransport))
+            using (var secondClientConnection = new ConnectionManager(secondClientTransport))
+            {
+                hostConnection.HostSession("Host", 7777);
+                firstClientConnection.JoinSession("127.0.0.1", 7777);
+                secondClientConnection.JoinSession("127.0.0.1", 7777);
+                Pump(network, hostConnection, firstClientConnection, secondClientConnection);
+
+                using (new HostPacketRelay(hostConnection.Session, hostConnection, hostConnection.Router))
+                {
+                    MissilePositionSyncPacket relayed = default;
+                    int relayedCount = 0;
+                    secondClientConnection.Router.Register(PacketType.MissilePositionSync, (_, raw) =>
+                    {
+                        relayedCount++;
+                        var (_, payload) = PacketSerializer.Deserialize(raw);
+                        relayed = PacketSerializer.DeserializeMissilePositionSync(payload);
+                    });
+
+                    var packet = new MissilePositionSyncPacket
+                    {
+                        MissileInstanceId = 7,
+                        PosX = 100.0,
+                        PosY = 200.0,
+                        PosZ = 300.0,
+                        VelX = 1f,
+                        VelY = 2f,
+                        VelZ = 3f,
+                        IsActive = true,
+                        MotorActive = true,
+                        ShooterId = 2
+                    };
+                    var frame = PacketSerializer.Serialize(
+                        PacketType.MissilePositionSync,
+                        PacketSerializer.SerializeMissilePositionSync(packet));
+
+                    firstClientConnection.BroadcastUnreliable(frame);
+                    Pump(network, hostConnection, firstClientConnection, secondClientConnection);
+
+                    Assert.AreEqual(1, relayedCount);
+                    Assert.AreEqual(2UL, relayed.ShooterId);
+                    Assert.AreEqual(7, relayed.MissileInstanceId);
+                }
+            }
+        }
+
+        [Test]
+        public void HostRelay_RejectsMissilePositionSync_WithSpoofedShooterId()
+        {
+            var network = new FakeNetworkHarness();
+            var hostTransport = network.CreateHost(1);
+            var firstClientTransport = network.CreateClient(2);
+            var secondClientTransport = network.CreateClient(3);
+
+            using (var hostConnection = new ConnectionManager(hostTransport, new TransportConfig { MaxConnections = 7 }))
+            using (var firstClientConnection = new ConnectionManager(firstClientTransport))
+            using (var secondClientConnection = new ConnectionManager(secondClientTransport))
+            {
+                hostConnection.HostSession("Host", 7777);
+                firstClientConnection.JoinSession("127.0.0.1", 7777);
+                secondClientConnection.JoinSession("127.0.0.1", 7777);
+                Pump(network, hostConnection, firstClientConnection, secondClientConnection);
+
+                using (new HostPacketRelay(hostConnection.Session, hostConnection, hostConnection.Router))
+                {
+                    int relayedCount = 0;
+                    secondClientConnection.Router.Register(PacketType.MissilePositionSync, (_, __) => relayedCount++);
+
+                    // Sender is peer 2, but the packet claims peer 3 fired it.
+                    var packet = new MissilePositionSyncPacket
+                    {
+                        MissileInstanceId = 7,
+                        IsActive = true,
+                        ShooterId = 3
+                    };
+                    var frame = PacketSerializer.Serialize(
+                        PacketType.MissilePositionSync,
+                        PacketSerializer.SerializeMissilePositionSync(packet));
+
+                    firstClientConnection.BroadcastUnreliable(frame);
+                    Pump(network, hostConnection, firstClientConnection, secondClientConnection);
+
+                    Assert.AreEqual(0, relayedCount);
+                }
+            }
+        }
+
+        [Test]
+        public void HostRelay_RelaysDamageDealt_WhenAttackerMatchesSender()
+        {
+            var network = new FakeNetworkHarness();
+            var hostTransport = network.CreateHost(1);
+            var firstClientTransport = network.CreateClient(2);
+            var secondClientTransport = network.CreateClient(3);
+
+            using (var hostConnection = new ConnectionManager(hostTransport, new TransportConfig { MaxConnections = 7 }))
+            using (var firstClientConnection = new ConnectionManager(firstClientTransport))
+            using (var secondClientConnection = new ConnectionManager(secondClientTransport))
+            {
+                hostConnection.HostSession("Host", 7777);
+                firstClientConnection.JoinSession("127.0.0.1", 7777);
+                secondClientConnection.JoinSession("127.0.0.1", 7777);
+                Pump(network, hostConnection, firstClientConnection, secondClientConnection);
+
+                using (new HostPacketRelay(hostConnection.Session, hostConnection, hostConnection.Router))
+                {
+                    int relayedCount = 0;
+                    DamagePacket relayed = default;
+                    secondClientConnection.Router.Register(PacketType.DamageDealt, (_, raw) =>
+                    {
+                        relayedCount++;
+                        var (_, payload) = PacketSerializer.Deserialize(raw);
+                        relayed = PacketSerializer.DeserializeDamage(payload);
+                    });
+
+                    // Sender is peer 2 and the packet claims peer 2 dealt the damage:
+                    // the AttackerId at payload offset 8 must match and be relayed.
+                    var packet = new DamagePacket
+                    {
+                        VictimId = 3,
+                        AttackerId = 2,
+                        Damage = 25,
+                        Penetration = 10,
+                        DamageType = DamageApplicationType.Impact,
+                        HitPosX = 100.0,
+                        HitPosY = 200.0,
+                        HitPosZ = 300.0,
+                        WeaponName = "M61"
+                    };
+                    var frame = PacketSerializer.Serialize(
+                        PacketType.DamageDealt,
+                        PacketSerializer.SerializeDamage(packet));
+
+                    firstClientConnection.BroadcastUnreliable(frame);
+                    Pump(network, hostConnection, firstClientConnection, secondClientConnection);
+
+                    Assert.AreEqual(1, relayedCount);
+                    Assert.AreEqual(3UL, relayed.VictimId);
+                    Assert.AreEqual(2UL, relayed.AttackerId);
+                    Assert.AreEqual(25, relayed.Damage);
+                    Assert.AreEqual("M61", relayed.WeaponName);
+                }
+            }
+        }
+
+        [Test]
+        public void HostRelay_RejectsDamageDealt_WithSpoofedAttackerId()
+        {
+            var network = new FakeNetworkHarness();
+            var hostTransport = network.CreateHost(1);
+            var firstClientTransport = network.CreateClient(2);
+            var secondClientTransport = network.CreateClient(3);
+
+            using (var hostConnection = new ConnectionManager(hostTransport, new TransportConfig { MaxConnections = 7 }))
+            using (var firstClientConnection = new ConnectionManager(firstClientTransport))
+            using (var secondClientConnection = new ConnectionManager(secondClientTransport))
+            {
+                hostConnection.HostSession("Host", 7777);
+                firstClientConnection.JoinSession("127.0.0.1", 7777);
+                secondClientConnection.JoinSession("127.0.0.1", 7777);
+                Pump(network, hostConnection, firstClientConnection, secondClientConnection);
+
+                using (new HostPacketRelay(hostConnection.Session, hostConnection, hostConnection.Router))
+                {
+                    int relayedCount = 0;
+                    secondClientConnection.Router.Register(PacketType.DamageDealt, (_, __) => relayedCount++);
+
+                    // Sender is peer 2, but the packet claims peer 3 dealt the
+                    // damage. Note VictimId (payload offset 0) is the sender's
+                    // id — the relay must check AttackerId at offset 8 instead.
+                    var packet = new DamagePacket
+                    {
+                        VictimId = 2,
+                        AttackerId = 3,
+                        Damage = 25,
+                        DamageType = DamageApplicationType.Impact,
+                        WeaponName = "M61"
+                    };
+                    var frame = PacketSerializer.Serialize(
+                        PacketType.DamageDealt,
+                        PacketSerializer.SerializeDamage(packet));
+
+                    firstClientConnection.BroadcastUnreliable(frame);
+                    Pump(network, hostConnection, firstClientConnection, secondClientConnection);
+
+                    Assert.AreEqual(0, relayedCount);
+                }
+            }
+        }
+
+        [Test]
+        public void HostRelay_RejectsRuntDamageDealtFrame_EvenWithMatchingAttackerId()
+        {
+            var network = new FakeNetworkHarness();
+            var hostTransport = network.CreateHost(1);
+            var firstClientTransport = network.CreateClient(2);
+            var secondClientTransport = network.CreateClient(3);
+
+            using (var hostConnection = new ConnectionManager(hostTransport, new TransportConfig { MaxConnections = 7 }))
+            using (var firstClientConnection = new ConnectionManager(firstClientTransport))
+            using (var secondClientConnection = new ConnectionManager(secondClientTransport))
+            {
+                hostConnection.HostSession("Host", 7777);
+                firstClientConnection.JoinSession("127.0.0.1", 7777);
+                secondClientConnection.JoinSession("127.0.0.1", 7777);
+                Pump(network, hostConnection, firstClientConnection, secondClientConnection);
+
+                using (new HostPacketRelay(hostConnection.Session, hostConnection, hostConnection.Router))
+                {
+                    int relayedCount = 0;
+                    secondClientConnection.Router.Register(PacketType.DamageDealt, (_, __) => relayedCount++);
+
+                    // Runt frame: carries a readable, matching AttackerId at
+                    // payload offset 8, but is far shorter than the smallest
+                    // valid DamagePacket — the minimum-length gate must stop
+                    // it from being fanned out.
+                    var runtFrame = new byte[1 + 16];
+                    runtFrame[0] = (byte)PacketType.DamageDealt;
+                    System.BitConverter.GetBytes(3UL).CopyTo(runtFrame, 1); // VictimId
+                    System.BitConverter.GetBytes(2UL).CopyTo(runtFrame, 9); // AttackerId == sender
+
+                    firstClientConnection.BroadcastUnreliable(runtFrame);
+                    Pump(network, hostConnection, firstClientConnection, secondClientConnection);
+
+                    Assert.AreEqual(0, relayedCount);
                 }
             }
         }

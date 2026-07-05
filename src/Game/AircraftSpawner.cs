@@ -413,7 +413,6 @@ namespace TCAMultiplayer.Game
             ConfigureTargeting(peerId, aircraft);
             ConfigureDamageable(go);
             DisableGameplayComponents(go);
-            DisableRemoteMotionAndVisibilityComponents(go);
             DisableCockpitCam(go);
             ConfigureAnimators(go);
 
@@ -440,7 +439,6 @@ namespace TCAMultiplayer.Game
             ConfigureTargetingForFaction(aircraft, ResolveCampaignFaction(factionName, _pendingCampaignCoalition));
             ConfigureDamageable(go);
             DisableGameplayComponents(go);
-            DisableRemoteMotionAndVisibilityComponents(go);
             DisableCockpitCam(go);
             ConfigureAnimators(go);
 
@@ -596,6 +594,13 @@ namespace TCAMultiplayer.Game
         /// Note: UniPilot is a plain C# class (not MonoBehaviour), so it won't appear
         /// here. It becomes inert because UniFlight and FlightInput are disabled,
         /// and the rigidbody is kinematic.
+        ///
+        /// This single pass also handles the remote visual/motion helpers
+        /// (SmartScaling) that used to live in a second, back-to-back
+        /// GetComponentsInChildren&lt;MonoBehaviour&gt;(true) sweep over the same
+        /// hierarchy — merged here (Phase 5.1) to halve the spawn-time sweep
+        /// cost. SmartScaling matches neither the keep nor the disable rules
+        /// below, so folding it in is behavior-preserving.
         /// </summary>
         private static void DisableGameplayComponents(GameObject go)
         {
@@ -629,6 +634,13 @@ namespace TCAMultiplayer.Game
                 "StoresManagement"
             };
 
+            // Gear components (FreeWheel/GearTouchdown) stay ENABLED — FreeWheel owns
+            // the gear retract/extend animation (lerps retractPercent + drives the
+            // Animator). Its wheel physics forces only apply when grounded, on a body
+            // whose pose is re-asserted every FixedUpdate anyway.
+            int disabledSmartScaling = 0;
+            bool disableSmartScaling = ModConfig.DisableRemoteSmartScaling?.Value ?? true;
+
             var allComponents = go.GetComponentsInChildren<MonoBehaviour>(true);
             int disabledCount = 0;
 
@@ -637,6 +649,19 @@ namespace TCAMultiplayer.Game
                 if (comp == null) continue;
 
                 string typeName = comp.GetType().Name;
+
+                // Remote visual/motion helper rule (formerly its own sweep).
+                // SmartScaling is never touched by the keep/disable rules below,
+                // so handling it first and skipping the rest changes nothing.
+                if (typeName == "SmartScaling")
+                {
+                    if (disableSmartScaling && comp.enabled)
+                    {
+                        comp.enabled = false;
+                        disabledSmartScaling++;
+                    }
+                    continue;
+                }
 
                 // Never disable components we need for combat
                 bool shouldKeep = false;
@@ -679,30 +704,6 @@ namespace TCAMultiplayer.Game
             }
 
             Log.Debug(Tag, $"Disabled {disabledCount} gameplay components");
-        }
-
-        private static void DisableRemoteMotionAndVisibilityComponents(GameObject go)
-        {
-            // Gear components (FreeWheel/GearTouchdown) stay ENABLED — FreeWheel owns
-            // the gear retract/extend animation (lerps retractPercent + drives the
-            // Animator). Its wheel physics forces only apply when grounded, on a body
-            // whose pose is re-asserted every FixedUpdate anyway.
-            int disabledSmartScaling = 0;
-            bool disableSmartScaling = ModConfig.DisableRemoteSmartScaling?.Value ?? true;
-
-            foreach (var comp in go.GetComponentsInChildren<MonoBehaviour>(true))
-            {
-                if (comp == null)
-                    continue;
-
-                string typeName = comp.GetType().Name;
-                if (disableSmartScaling && typeName == "SmartScaling" && comp.enabled)
-                {
-                    comp.enabled = false;
-                    disabledSmartScaling++;
-                }
-            }
-
             Log.Info(Tag, $"Disabled remote native visual/motion helpers: " +
                           $"smartScaling={disabledSmartScaling}");
         }

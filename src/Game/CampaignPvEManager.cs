@@ -28,6 +28,12 @@ namespace TCAMultiplayer.Game
     {
         private const string Tag = "CAMPAIGN-PVE";
         private const float SnapshotInterval = 1.0f;
+        // Dirty-gate safety net: even when the snapshot content is unchanged,
+        // resend at least this often. Matches the client's TimeSyncInterval so
+        // the time-of-day sync cadence (clients rate-limit applying
+        // CurrentTimeSeconds to every 5s) is preserved, and bounds how long any
+        // hashing mistake or missed mutation could leave clients stale.
+        private const float ForcedSnapshotInterval = 5.0f;
         private const float MenuUpdateInterval = 0.25f; // arena menu text refresh rate (was every frame)
         private const float TimeSyncInterval = 5.0f; // only sync time every 5s to avoid jitter
         private float _lastMenuUpdateTime;
@@ -44,6 +50,12 @@ namespace TCAMultiplayer.Game
         private bool _arenaSceneLoaded;
         private float _lastSnapshotTime;
         private uint _snapshotSequence;
+        // Host-side dirty gate (perf plan 3.6): hash of the last snapshot's
+        // content (Sequence and CurrentTimeSeconds excluded) so unchanged 1 Hz
+        // snapshots skip the reliable broadcast entirely.
+        private int _lastSentSnapshotHash;
+        private bool _hasSentSnapshotHash;
+        private float _lastSnapshotSentTime;
         // Client-side: last applied snapshot sequence. The reliable channel is
         // NOT ordered (dedup only), so a retransmit-delayed older snapshot can
         // arrive after a newer one and must not regress state.
@@ -102,7 +114,7 @@ namespace TCAMultiplayer.Game
                 Log.Info(Tag, $"Campaign pilot lost; {_runtime.PilotsAvailable} remaining");
             }
 
-            BroadcastSnapshot();
+            BroadcastSnapshot(force: true);
         }
         public event Action<bool> OnMissionCompleted;
         public CampaignEntityStateManager EntityStateManager
@@ -171,9 +183,22 @@ namespace TCAMultiplayer.Game
                 return false;
             }
 
+            // Apply the best-known campaign clock BEFORE any broadcast or spawn
+            // can sample it. The host must do this ahead of BroadcastMissionStart
+            // and the initial forced snapshot: at this point the environment still
+            // holds the lobby-preset time from ApplySessionEnvironment (the real
+            // mission clock is only applied by Plugin.ApplyCampaignTimeOfDay AFTER
+            // this method returns), so without this the host stamps the wrong
+            // CurrentTimeSeconds into both packets — clients spawn at that wrong
+            // time and visibly jump when the next forced snapshot (up to
+            // ForcedSnapshotInterval later) carries the corrected clock. Clients
+            // get their local campaign fallback (or the host's authoritative time,
+            // if CampaignMissionStart already arrived) immediately as well.
+            ApplyBestKnownMissionTime();
+
             InitializeArenaRuntime(_missionParams);
             BroadcastMissionStart(descriptor);
-            BroadcastSnapshot();
+            BroadcastSnapshot(force: true);
             Log.Info(Tag, $"Campaign PvE initialized: {descriptor.CampaignDisplayName} / {descriptor.MissionDisplayName}");
             return true;
         }
@@ -519,7 +544,7 @@ namespace TCAMultiplayer.Game
             // do NOT invoke it again here or subscribers (results screen / lobby
             // return) fire twice.
             BroadcastMissionComplete(successOverride: false, reasonOverride: failReason);
-            BroadcastSnapshot();
+            BroadcastSnapshot(force: true);
             Log.Info(Tag, "Campaign PvE mission failed: all friendly players are dead");
         }
 
@@ -895,13 +920,103 @@ namespace TCAMultiplayer.Game
                 }));
         }
 
-        private void BroadcastSnapshot()
+        private void BroadcastSnapshot(bool force = false)
         {
             if (!_session.IsHost || _runtime == null)
                 return;
 
             _lastSnapshotTime = Time.time;
-            BroadcastReliable(PacketType.CampaignRuntimeSnapshot, PacketSerializer.SerializeCampaignRuntimeSnapshot(BuildSnapshot()));
+            var snapshot = BuildSnapshot();
+
+            // Dirty gate: skip the reliable broadcast when nothing the clients
+            // consume has changed. CurrentTimeSeconds is deliberately excluded
+            // from the hash (it advances continuously when TimePasses); the
+            // ForcedSnapshotInterval resend below matches the client's
+            // TimeSyncInterval, so time-of-day sync cadence is unchanged. A
+            // hash collision or missed mutation can therefore never leave
+            // clients stale for more than ForcedSnapshotInterval.
+            int contentHash = ComputeSnapshotContentHash(snapshot);
+            if (!force
+                && _hasSentSnapshotHash
+                && contentHash == _lastSentSnapshotHash
+                && Time.time - _lastSnapshotSentTime < ForcedSnapshotInterval)
+                return;
+
+            _lastSentSnapshotHash = contentHash;
+            _hasSentSnapshotHash = true;
+            _lastSnapshotSentTime = Time.time;
+
+            // Sequence is assigned only when a snapshot is actually sent, so the
+            // wire content of sent packets is byte-identical to the pre-gate
+            // behavior (still monotonically increasing, no gaps).
+            snapshot.Sequence = ++_snapshotSequence;
+            BroadcastReliable(PacketType.CampaignRuntimeSnapshot, PacketSerializer.SerializeCampaignRuntimeSnapshot(snapshot));
+        }
+
+        /// <summary>
+        /// FNV-1a style hash over the snapshot fields the clients consume.
+        /// Sequence and CurrentTimeSeconds are excluded on purpose: the former
+        /// only exists for ordering, the latter changes every tick when the
+        /// mission clock runs (see the dirty-gate comment in BroadcastSnapshot).
+        /// </summary>
+        private static int ComputeSnapshotContentHash(in CampaignRuntimeSnapshotPacket snapshot)
+        {
+            unchecked
+            {
+                int h = (int)2166136261;
+                h = HashValue(h, snapshot.TicketsBlue);
+                h = HashValue(h, snapshot.TicketsRed);
+                h = HashValue(h, snapshot.PilotsAvailable);
+                h = HashValue(h, snapshot.IsMissionComplete ? 1 : 0);
+                h = HashValue(h, snapshot.CompletionReason);
+
+                var objectives = snapshot.Objectives;
+                h = HashValue(h, objectives?.Length ?? -1);
+                if (objectives != null)
+                {
+                    foreach (var objective in objectives)
+                    {
+                        h = HashString(h, objective.ObjectiveName);
+                        h = HashValue(h, (objective.Completed ? 2 : 0) | (objective.Failed ? 1 : 0));
+                    }
+                }
+
+                var targets = snapshot.StrategicTargets;
+                h = HashValue(h, targets?.Length ?? -1);
+                if (targets != null)
+                {
+                    foreach (var target in targets)
+                    {
+                        h = HashString(h, target.TargetName);
+                        h = HashString(h, target.FactionName);
+                        h = HashValue(h, target.Coalition);
+                        h = HashValue(h, target.Strength.GetHashCode());
+                        h = HashValue(h, target.StrengthMax.GetHashCode());
+                        h = HashValue(h, target.Supply);
+                        h = HashValue(h, (target.IsDisabled ? 2 : 0) | (target.IsBeingCaptured ? 1 : 0));
+                    }
+                }
+
+                return h;
+            }
+        }
+
+        private static int HashValue(int hash, int value)
+        {
+            unchecked
+            {
+                return (hash ^ value) * 16777619;
+            }
+        }
+
+        private static int HashString(int hash, string value)
+        {
+            if (value == null)
+                return HashValue(hash, -1);
+            hash = HashValue(hash, value.Length);
+            for (int i = 0; i < value.Length; i++)
+                hash = HashValue(hash, value[i]);
+            return hash;
         }
 
         private CampaignRuntimeSnapshotPacket BuildSnapshot()
@@ -948,7 +1063,8 @@ namespace TCAMultiplayer.Game
 
             return new CampaignRuntimeSnapshotPacket
             {
-                Sequence = ++_snapshotSequence,
+                // Sequence is assigned in BroadcastSnapshot only when the
+                // snapshot actually goes out (dirty gate may skip this build).
                 TicketsBlue = _runtime.TicketsBlue,
                 TicketsRed = _runtime.TicketsRed,
                 PilotsAvailable = _runtime.PilotsAvailable,
@@ -1123,8 +1239,13 @@ namespace TCAMultiplayer.Game
         // diagnostic for divergent campaign data rather than a hard failure.
         private void ValidateMissionAgainstSelection(CampaignMissionStartPacket packet)
         {
-            // Store host's current time for initial time-of-day sync
+            // Store host's current time for initial time-of-day sync, and apply
+            // it right away when the environment is already up: waiting for the
+            // next snapshot can leave the client on the wrong clock for several
+            // seconds (the dirty gate holds unchanged snapshots for up to
+            // ForcedSnapshotInterval).
             _hostCurrentTimeSeconds = packet.CurrentTimeSeconds;
+            TryApplyAuthoritativeTime(packet.CurrentTimeSeconds, "mission start");
 
             var selection = _session.CampaignMission;
             if (!string.Equals(selection.CampaignName, packet.CampaignName, StringComparison.Ordinal)
@@ -1333,6 +1454,12 @@ namespace TCAMultiplayer.Game
                 foreach (var target in packet.StrategicTargets)
                     ApplyStrategicTargetState(target);
 
+            // Track the freshest authoritative clock so any later fallback apply
+            // (ApplyBestKnownMissionTime / Plugin.ApplyCampaignTimeOfDay) uses it
+            // instead of the mission's designed start hour.
+            if (packet.CurrentTimeSeconds > 0f)
+                _hostCurrentTimeSeconds = packet.CurrentTimeSeconds;
+
             // Sync time-of-day when TimePasses is enabled to prevent drift from
             // staggered mission loads. Rate-limited to avoid jitter from packet timing.
             // On first sync, enable timescale so time advances from the synced value.
@@ -1411,7 +1538,11 @@ namespace TCAMultiplayer.Game
             if (!StrategicTarget2.AllLoadedTargetsByMapName.TryGetValue(state.TargetName, out var target))
                 return;
 
-            if (!string.IsNullOrWhiteSpace(state.FactionName))
+            // Skip the native faction re-apply when unchanged (perf plan 3.6):
+            // SetFaction does a faction lookup and visual refresh per call, and
+            // snapshots re-send every target's state.
+            if (!string.IsNullOrWhiteSpace(state.FactionName)
+                && !string.Equals(target.Faction?.Name, state.FactionName, StringComparison.Ordinal))
                 target.SetFaction(state.FactionName);
             target.Strength = state.Strength;
             target.StrengthMax = state.StrengthMax;
@@ -1421,11 +1552,16 @@ namespace TCAMultiplayer.Game
 
             // IsTargetDestroyed has a private setter natively; clients never run the
             // critical-building destruction that flips it, so mirror it from the host.
-            try
+            // Skip the Traverse reflection write when the value already matches
+            // (perf plan 3.6) — it allocates a Traverse chain per target per snapshot.
+            if (target.IsTargetDestroyed != state.IsDisabled)
             {
-                HarmonyLib.Traverse.Create(target).Property("IsTargetDestroyed").SetValue(state.IsDisabled);
+                try
+                {
+                    HarmonyLib.Traverse.Create(target).Property("IsTargetDestroyed").SetValue(state.IsDisabled);
+                }
+                catch { }
             }
-            catch { }
         }
 
         // Mirror host objective completion/failure into the client runtime's
@@ -1538,26 +1674,67 @@ namespace TCAMultiplayer.Game
             }
             catch (Exception ex)
             {
-                Log.Warning(Tag, $"Campaign event teardown skipped: {ex.Message}");
+                Log.Warning(Tag, $"Campaign event teardown skipped: {ex}");
+            }
+
+            // Each teardown step below is guarded independently so a single
+            // failing native/UI object (e.g. a destroyed Unity component)
+            // cannot skip the remaining cleanup. Unity objects are checked with
+            // explicit `!= null` (Unity's overloaded operator treats destroyed
+            // objects as null, which `?.` does not).
+            try
+            {
+                var arenaGame = ArenaGame.Instance;
+                if (arenaGame != null && arenaGame.AttritionDisplay != null)
+                    arenaGame.AttritionDisplay.Shutdown();
+            }
+            catch (Exception ex)
+            {
+                Log.Warning(Tag, $"Campaign attrition display shutdown failed: {ex}");
             }
 
             try
             {
-                ArenaGame.Instance?.AttritionDisplay?.Shutdown();
                 _runtime?.FinishRunning();
+            }
+            catch (Exception ex)
+            {
+                Log.Warning(Tag, $"Campaign runtime finish failed: {ex}");
+            }
+
+            try
+            {
                 StrategicTarget2.StopArenaLogic();
+            }
+            catch (Exception ex)
+            {
+                Log.Warning(Tag, $"Campaign strategic target stop failed: {ex}");
+            }
+
+            try
+            {
                 StrategicTarget2.DisableAllTargets();
-                if (ArenaGame.Instance != null)
+            }
+            catch (Exception ex)
+            {
+                Log.Warning(Tag, $"Campaign strategic target disable failed: {ex}");
+            }
+
+            try
+            {
+                var arenaGame = ArenaGame.Instance;
+                if (arenaGame != null)
                 {
                     SetArenaGameProperty("Runtime", null);
                     SetArenaGameProperty("IsArenaRunning", false);
                     SetArenaGameProperty("IsArenaSortieRunning", false);
-                    ArenaGame.Instance.MenuUI?.Show(false);
+                    if (arenaGame.MenuUI != null)
+                        arenaGame.MenuUI.Show(false);
                 }
             }
             catch (Exception ex)
             {
-                Log.Warning(Tag, $"Campaign runtime teardown failed: {ex.Message}");
+                Log.Warning(Tag, $"Campaign arena state reset failed: {ex}");
             }
 
             _runtime = null;
@@ -1565,7 +1742,73 @@ namespace TCAMultiplayer.Game
             _missionCompleteBroadcasted = false;
             _lastAppliedSnapshotSequence = 0;
             _hasAppliedSnapshot = false;
+            _lastSentSnapshotHash = 0;
+            _hasSentSnapshotHash = false;
+            _lastSnapshotSentTime = 0f;
+            // Re-arm the client's immediate first time sync for the next mission
+            // (retry/new mission re-runs InitializeArenaRuntime through here).
+            // _hostCurrentTimeSeconds is intentionally NOT cleared: the next
+            // mission's CampaignMissionStart may already have arrived while this
+            // client was still loading, and a stale value is still a closer
+            // fallback than the designed start hour until fresh packets land.
+            _lastTimeSyncTime = 0f;
             _entityStateManager?.Reset();
+        }
+
+        /// <summary>
+        /// Apply the best-known campaign clock to the environment immediately:
+        /// the host's authoritative time when we already have it (client received
+        /// CampaignMissionStart before the arena finished initializing), otherwise
+        /// the mission's designed StartTimeHours as a local fallback. Timescale is
+        /// deliberately left alone — Plugin.ApplyCampaignTimeOfDay owns it.
+        /// </summary>
+        private void ApplyBestKnownMissionTime()
+        {
+            try
+            {
+                var env = Falcon.World.Environment.Instance;
+                if (env == null)
+                    return;
+
+                bool useHostTime = !_session.IsHost && _hostCurrentTimeSeconds > 0f;
+                float seconds = useHostTime
+                    ? _hostCurrentTimeSeconds
+                    : _missionStartTimeHours * 3600f;
+                env.SetTimeOfDaySeconds(seconds);
+                Log.Info(Tag, $"Applied best-known campaign time {seconds:F0}s "
+                    + (useHostTime ? "(host authoritative)" : $"(mission start {_missionStartTimeHours:0.0}h fallback)"));
+            }
+            catch (Exception ex)
+            {
+                Log.Warning(Tag, $"Failed to apply campaign mission time: {ex.Message}");
+            }
+        }
+
+        /// <summary>
+        /// Client-side immediate authoritative time apply. Used when the host's
+        /// clock arrives out-of-band (CampaignMissionStart) so clients don't wait
+        /// for the next runtime snapshot — the dirty gate can legitimately hold an
+        /// unchanged snapshot for up to ForcedSnapshotInterval. No-op while the
+        /// arena/flight environment isn't up yet; in that case the value is kept
+        /// in _hostCurrentTimeSeconds and applied by ApplyBestKnownMissionTime.
+        /// </summary>
+        private void TryApplyAuthoritativeTime(float currentTimeSeconds, string source)
+        {
+            if (_session.IsHost || currentTimeSeconds <= 0f)
+                return;
+
+            try
+            {
+                var env = Falcon.World.Environment.Instance;
+                if (env == null)
+                    return;
+                env.SetTimeOfDaySeconds(currentTimeSeconds);
+                // Count as a completed sync so the snapshot path's rate limiter
+                // doesn't immediately re-apply and cause a double jump.
+                _lastTimeSyncTime = UnityEngine.Time.time;
+                Log.Debug(Tag, $"Applied authoritative campaign time {currentTimeSeconds:F1}s from {source}");
+            }
+            catch { }
         }
 
         private static float GetCurrentTimeSeconds()
@@ -1618,7 +1861,7 @@ namespace TCAMultiplayer.Game
             }
             catch (Exception ex)
             {
-                Log.Warning(Tag, $"Failed to unload Arena scene: {ex.Message}");
+                Log.Warning(Tag, $"Failed to unload Arena scene: {ex}");
             }
         }
     }

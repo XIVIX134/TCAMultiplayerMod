@@ -263,6 +263,180 @@ namespace TCAMultiplayer.Tests
         }
 
         [Test]
+        public void Collect_PersistsHashCache_AndReusesItAcrossLaunches()
+        {
+            string root = CreateGameRootWithModFile(out string modFilePath, "{ \"Name\": \"Unit A\" }");
+
+            ModFileManifest.ExternalModSourceResolver = _ => Enumerable.Empty<ModFileManifest.ExternalModSource>();
+            ModFileManifest.GameRootResolver = () => root;
+
+            var first = ModFileManifest.Collect();
+            string firstHash = GetHash(first, "1111111111/Data/Units.json");
+
+            string cachePath = ModFileManifest.HashCachePathForTests;
+            Assert.IsTrue(File.Exists(cachePath), "hash cache file should be written after Collect()");
+
+            // Simulate a fresh launch: the in-memory cache is gone, only the
+            // disk cache remains. Tamper with the file bytes while keeping the
+            // same size and mtime — if the second Collect() returns the OLD
+            // hash, it must have come from the persisted cache, not re-hashing.
+            var originalWriteTime = File.GetLastWriteTimeUtc(modFilePath);
+            File.WriteAllText(modFilePath, "{ \"Name\": \"Unit B\" }");
+            File.SetLastWriteTimeUtc(modFilePath, originalWriteTime);
+
+            ModFileManifest.ResetResolversForTests();
+            ModFileManifest.ExternalModSourceResolver = _ => Enumerable.Empty<ModFileManifest.ExternalModSource>();
+            ModFileManifest.GameRootResolver = () => root;
+
+            var second = ModFileManifest.Collect();
+            Assert.AreEqual(firstHash, GetHash(second, "1111111111/Data/Units.json"),
+                "second launch should serve the hash from the persisted cache without re-hashing");
+        }
+
+        [Test]
+        public void Collect_ChangedFile_InvalidatesPersistedCacheEntry()
+        {
+            string root = CreateGameRootWithModFile(out string modFilePath, "{ \"Name\": \"Unit A\" }");
+
+            ModFileManifest.ExternalModSourceResolver = _ => Enumerable.Empty<ModFileManifest.ExternalModSource>();
+            ModFileManifest.GameRootResolver = () => root;
+
+            var first = ModFileManifest.Collect();
+            string firstHash = GetHash(first, "1111111111/Data/Units.json");
+
+            // A real edit (new mtime) must beat the persisted cache entry.
+            File.WriteAllText(modFilePath, "{ \"Name\": \"Unit B, edited\" }");
+            File.SetLastWriteTimeUtc(modFilePath, DateTime.UtcNow.AddMinutes(1));
+
+            ModFileManifest.ResetResolversForTests();
+            ModFileManifest.ExternalModSourceResolver = _ => Enumerable.Empty<ModFileManifest.ExternalModSource>();
+            ModFileManifest.GameRootResolver = () => root;
+
+            var second = ModFileManifest.Collect();
+            Assert.AreNotEqual(firstHash, GetHash(second, "1111111111/Data/Units.json"),
+                "changed file must be re-hashed even with a persisted cache present");
+        }
+
+        [Test]
+        public void Collect_CorruptHashCache_FallsBackToHashing()
+        {
+            string root = CreateGameRootWithModFile(out _, "{ \"Name\": \"Unit A\" }");
+
+            ModFileManifest.ExternalModSourceResolver = _ => Enumerable.Empty<ModFileManifest.ExternalModSource>();
+            ModFileManifest.GameRootResolver = () => root;
+
+            var first = ModFileManifest.Collect();
+            string cachePath = ModFileManifest.HashCachePathForTests;
+            Assert.IsTrue(File.Exists(cachePath));
+            File.WriteAllText(cachePath, "not json {{{{ \0 garbage");
+
+            ModFileManifest.ResetResolversForTests();
+            ModFileManifest.ExternalModSourceResolver = _ => Enumerable.Empty<ModFileManifest.ExternalModSource>();
+            ModFileManifest.GameRootResolver = () => root;
+
+            var second = ModFileManifest.Collect();
+            Assert.AreEqual(first.ManifestHash, second.ManifestHash,
+                "corrupt cache must fall back to hashing with identical results");
+        }
+
+        private string CreateGameRootWithModFile(out string modFilePath, string contents)
+        {
+            _tempRoot = Path.Combine(Path.GetTempPath(), "TCAMP_ModSync_" + Guid.NewGuid().ToString("N"));
+            string root = Path.Combine(_tempRoot, "Game");
+            Directory.CreateDirectory(Path.Combine(root, "Mods", "1111111111", "Data"));
+            File.WriteAllText(Path.Combine(root, "Mods", "1111111111", "Mod.json"),
+                "{ \"Name\": \"Cached Mod\", \"Description\": \"Cache test\", \"Id\": 1111111111, \"Assets\": [] }");
+            modFilePath = Path.Combine(root, "Mods", "1111111111", "Data", "Units.json");
+            File.WriteAllText(modFilePath, contents);
+            return root;
+        }
+
+        private static string GetHash(ModFileManifest manifest, string path)
+        {
+            var entry = manifest.Files.FirstOrDefault(f => f.Path == path);
+            Assert.IsNotNull(entry, $"manifest should contain {path}");
+            return entry.Sha256;
+        }
+
+        [Test]
+        public void BeginHashCachePrewarm_WarmsCacheSoCollectSkipsHashing()
+        {
+            string root = CreateGameRootWithModFile(out string modFilePath, "{ \"Name\": \"Unit A\" }");
+            string workshopRoot = Path.Combine(_tempRoot, "SteamWorkshop", "3433472232");
+            Directory.CreateDirectory(workshopRoot);
+            string workshopFilePath = Path.Combine(workshopRoot, "Mod.json");
+            File.WriteAllText(workshopFilePath,
+                "{ \"Name\": \"Workshop Mod\", \"Description\": \"WS\", \"Id\": 3433472232, \"Assets\": [] }");
+
+            ModFileManifest.GameRootResolver = () => root;
+            ModFileManifest.ExternalModSourceResolver = _ => new[]
+            {
+                new ModFileManifest.ExternalModSource
+                {
+                    SourceRoot = workshopRoot,
+                    DestinationFolder = "3433472232",
+                    ModName = "Workshop Mod"
+                }
+            };
+
+            ModFileManifest.BeginHashCachePrewarm();
+            Assert.IsTrue(ModFileManifest.WaitForPrewarmForTests(10000),
+                "prewarm should complete promptly for a tiny mods folder");
+            Assert.IsTrue(File.Exists(ModFileManifest.HashCachePathForTests),
+                "prewarm should persist the warmed hash cache");
+
+            // Tamper with both files while keeping size and mtime identical —
+            // if Collect() returns the ORIGINAL hashes, it must have served
+            // them from the prewarmed cache instead of re-hashing.
+            string expectedModHash = Sha256Hex("{ \"Name\": \"Unit A\" }");
+            var modWriteTime = File.GetLastWriteTimeUtc(modFilePath);
+            File.WriteAllText(modFilePath, "{ \"Name\": \"Unit B\" }");
+            File.SetLastWriteTimeUtc(modFilePath, modWriteTime);
+
+            var manifest = ModFileManifest.Collect();
+
+            Assert.AreEqual(expectedModHash, GetHash(manifest, "1111111111/Data/Units.json"),
+                "Collect() should serve the prewarmed hash without re-hashing");
+            Assert.IsNotNull(manifest.Files.FirstOrDefault(f => f.Path == "3433472232/Mod.json"),
+                "prewarm must not change which files Collect() reports");
+        }
+
+        [Test]
+        public void Collect_WithPrewarmInFlight_MatchesPlainCollect()
+        {
+            string root = CreateGameRootWithModFile(out _, "{ \"Name\": \"Unit A\" }");
+
+            ModFileManifest.ExternalModSourceResolver = _ => Enumerable.Empty<ModFileManifest.ExternalModSource>();
+            ModFileManifest.GameRootResolver = () => root;
+            var baseline = ModFileManifest.Collect();
+            string cachePath = ModFileManifest.HashCachePathForTests;
+
+            // Genuine cold start: wipe both the in-memory and persisted cache,
+            // then race Collect() against a just-started prewarm. Collect()
+            // must wait for (or redo) the work and produce identical results.
+            ModFileManifest.ResetResolversForTests();
+            if (File.Exists(cachePath))
+                File.Delete(cachePath);
+            ModFileManifest.ExternalModSourceResolver = _ => Enumerable.Empty<ModFileManifest.ExternalModSource>();
+            ModFileManifest.GameRootResolver = () => root;
+
+            ModFileManifest.BeginHashCachePrewarm();
+            var manifest = ModFileManifest.Collect();
+
+            Assert.AreEqual(baseline.ManifestHash, manifest.ManifestHash,
+                "Collect() during an in-flight prewarm must match a plain Collect()");
+        }
+
+        private static string Sha256Hex(string contents)
+        {
+            using (var sha = System.Security.Cryptography.SHA256.Create())
+            {
+                byte[] hash = sha.ComputeHash(System.Text.Encoding.UTF8.GetBytes(contents));
+                return string.Concat(hash.Select(b => b.ToString("x2")));
+            }
+        }
+
+        [Test]
         public void ApplySyncPackage_DisablesExtraExternalWorkshopMod()
         {
             _tempRoot = Path.Combine(Path.GetTempPath(), "TCAMP_ModSync_" + Guid.NewGuid().ToString("N"));

@@ -27,6 +27,15 @@ namespace TCAMultiplayer.Core
         /// </summary>
         public static bool Enabled = false;
 
+        /// <summary>
+        /// Sentinel passed to End* by call sites that skipped Begin() because
+        /// the probe was disabled. End* methods discard it, so a probe that is
+        /// toggled on between Begin and End can never turn the sentinel into a
+        /// bogus multi-second sample. (Stopwatch.GetTimestamp() returning
+        /// exactly 0 is practically impossible; worst case one sample drops.)
+        /// </summary>
+        public const long DisabledProbe = 0L;
+
         private static readonly double TicksToMs = 1000.0 / System.Diagnostics.Stopwatch.Frequency;
 
         // ── window accumulators (reset every report) ─────────────────
@@ -96,7 +105,7 @@ namespace TCAMultiplayer.Core
 
         public static void EndPacket(byte packetType, long since)
         {
-            if (!Enabled) return;
+            if (!Enabled || since == DisabledProbe) return;
             RollIfNewFrame();
             double ms = MsSince(since);
             _winPktMs[packetType] += ms;
@@ -107,7 +116,7 @@ namespace TCAMultiplayer.Core
 
         public static void EndPuppetVehicle(long since)
         {
-            if (!Enabled) return;
+            if (!Enabled || since == DisabledProbe) return;
             RollIfNewFrame();
             double ms = MsSince(since);
             _winPuppetVehMs += ms;
@@ -117,7 +126,7 @@ namespace TCAMultiplayer.Core
 
         public static void EndPuppetAircraft(long since)
         {
-            if (!Enabled) return;
+            if (!Enabled || since == DisabledProbe) return;
             RollIfNewFrame();
             double ms = MsSince(since);
             _winPuppetAirMs += ms;
@@ -127,7 +136,7 @@ namespace TCAMultiplayer.Core
 
         public static void EndBulletSim(long since)
         {
-            if (!Enabled) return;
+            if (!Enabled || since == DisabledProbe) return;
             RollIfNewFrame();
             double ms = MsSince(since);
             _winBulletSimMs += ms;

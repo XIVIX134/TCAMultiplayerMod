@@ -124,10 +124,10 @@ namespace TCAMultiplayer.Core
             HostTeamCount           = config.Bind("Host", "TeamCount", 2, "Number of teams for Team Dogfight. Valid range: 2-4.");
             HostSteamLobbyType      = config.Bind("Host", "SteamLobbyType", "Public", "Steam lobby visibility: Public or FriendsOnly");
             HostCheckMods            = config.Bind("Host", "CheckMods", true, "Verify clients have matching mods before they can ready up.");
-            DeepProfiler             = config.Bind("Diagnostics", "DeepProfiler", true, "Deep [PERF] profiler: per-packet-type handler timing, FixedUpdate/puppet/bullet-sim load, sim-vs-render frame segments, and HITCH attribution lines for frames over 150 ms.");
+            DeepProfiler             = config.Bind("Diagnostics", "DeepProfiler", false, "Deep [PERF] profiler: per-packet-type handler timing, FixedUpdate/puppet/bullet-sim load, sim-vs-render frame segments, and HITCH attribution lines for frames over 150 ms.");
 
             // Logging verbosity
-            VerboseAll            = config.Bind("Logging", "VerboseAll", true, "Enable verbose logs across the mod.");
+            VerboseAll            = config.Bind("Logging", "VerboseAll", false, "Enable verbose logs across the mod.");
             VerboseNetworking     = config.Bind("Logging", "VerboseNetworking", true, "Extra logs for network state handling.");
             VerboseTransport      = config.Bind("Logging", "VerboseTransport", true, "Extra logs for transport send/receive.");
             VerbosePackets        = config.Bind("Logging", "VerbosePackets", true, "Extra logs for packet send/receive details.");

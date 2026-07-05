@@ -39,6 +39,9 @@ namespace TCAMultiplayer
         {
             Log.Init(Logger);
             ModConfig.Bind(Config);
+            // Debug logging stays on by default (VerboseAll defaults true);
+            // only an explicit VerboseAll=false in the config disables it.
+            Log.DebugEnabled = ModConfig.VerboseAll?.Value ?? true;
             Log.Info(Tag, $"TCAMP v{PluginMetadata.Version} initializing...");
 
             _harmony = new Harmony("com.tcamp.mod");
@@ -353,10 +356,23 @@ namespace TCAMultiplayer
                 sb.Append($" {kv.Key}={kv.Value / frames:0.00}");
             Log.Info("PERF", sb.ToString());
 
-            // Object counts (expensive FindObjectsByType — only here, every ~2s).
-            long c0 = System.Diagnostics.Stopwatch.GetTimestamp();
-            string counts = _campaignEntities?.GetDebugObjectCounts() ?? "(no campaign entity mgr)";
-            double findMs = (System.Diagnostics.Stopwatch.GetTimestamp() - c0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+            // Object counts (expensive FindObjectsByType — only when the deep
+            // profiler is armed; DeepProfiler defaults ON, so default-visible
+            // diagnostics are unchanged).
+            string counts;
+            string scanText;
+            if (PerfProbe.Enabled)
+            {
+                long c0 = System.Diagnostics.Stopwatch.GetTimestamp();
+                counts = _campaignEntities?.GetDebugObjectCounts() ?? "(no campaign entity mgr)";
+                double findMs = (System.Diagnostics.Stopwatch.GetTimestamp() - c0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+                scanText = $"{findMs:0.0}ms";
+            }
+            else
+            {
+                counts = "(census off: DeepProfiler disabled)";
+                scanText = "skipped";
+            }
             int remotePeers = _remoteManager?.PeerCount ?? -1;
             long heapBytes = GC.GetTotalMemory(false);
             int gc0 = GC.CollectionCount(0);
@@ -365,7 +381,7 @@ namespace TCAMultiplayer
             // Deltas per window are what matter: dGC2 > 0 every window means
             // full collections are stalling frames; heap delta approximates
             // the allocation rate between collections.
-            Log.Info("PERF", $"objects: {counts} remotePeers={remotePeers} | scan={findMs:0.0}ms | "
+            Log.Info("PERF", $"objects: {counts} remotePeers={remotePeers} | scan={scanText} | "
                 + $"GC0={gc0}(+{gc0 - _prevGc0}) GC1={gc1}(+{gc1 - _prevGc1}) GC2={gc2}(+{gc2 - _prevGc2}) "
                 + $"heap={heapBytes / (1024 * 1024)}MB ({(heapBytes - _prevHeapBytes) / (1024 * 1024):+0;-0;0}MB)");
             _prevGc0 = gc0; _prevGc1 = gc1; _prevGc2 = gc2;
@@ -1001,9 +1017,13 @@ namespace TCAMultiplayer
                               $"(native={localAircraft.LandingGear?.IsGearLowered.ToString() ?? "<null>"})");
             }
 
-            var payload = PacketSerializer.SerializeAircraftState(statePacket);
-            var frame = PacketSerializer.Serialize(PacketType.AircraftState, payload);
-            _connection?.Transport?.Broadcast(frame, reliable: false);
+            // Single-buffer frame path: [PacketType][payload] is serialized once
+            // into a pooled writer with front headroom, and the transport stamps
+            // its wire header in place instead of copying payload+frame arrays.
+            // Wire bytes are identical to the old Serialize + Broadcast path.
+            var writer = PacketSerializer.SerializeAircraftStateFrame(statePacket);
+            _connection?.BroadcastUnreliableFrame(writer.FrameBuffer, writer.DataOffset, writer.DataLength);
+            writer.Release();
         }
 
         private bool _lastSentGearDown = true;
@@ -1164,36 +1184,34 @@ namespace TCAMultiplayer
             GamePausePatch.IsMultiplayerSession = () => session.StateMachine.CurrentState != GameState.Disconnected;
             EnvironmentPatch.IsMultiplayerSession = () => session.StateMachine.CurrentState != GameState.Disconnected;
             EnvironmentPatch.GetDeterministicSeed = () => 42;
+            // Perf (Phase 2.4): the native FireControl polls these delegates every
+            // Update tick per gun-equipped aircraft. The component-tree walks
+            // (UniAircraft parent, Target child, RemoteAircraftController) are
+            // cached per FireControl instance ID; the remote/firing *decisions*
+            // (IsRemoteTarget / IsRemoteFiring / controller.IsFiring) stay
+            // per-call so behavior is unchanged.
+            _fireControlCache.Clear();
             FireControlPatch.IsRemote = fc =>
             {
                 if (fc == null) return false;
-                var aircraft = fc.GetComponentInParent<Falcon.UniversalAircraft.UniAircraft>();
-                var target = aircraft != null
-                    ? aircraft.GetComponentInChildren<Falcon.Targeting.Target>()
-                    : fc.GetComponentInParent<Falcon.Targeting.Target>();
-                if (_remoteManager != null && target != null && _remoteManager.IsRemoteTarget(target))
+                var entry = GetFireControlCacheEntry(fc);
+                if (_remoteManager != null && entry.Target != null && _remoteManager.IsRemoteTarget(entry.Target))
                     return true;
                 // Campaign AI aircraft are host-driven puppets on clients; they carry
                 // a RemoteAircraftController, which the host's native AI brain does not.
                 return !session.IsHost
-                    && aircraft != null
-                    && aircraft.GetComponent<TCAMultiplayer.Sync.RemoteAircraftController>() != null;
+                    && entry.Aircraft != null
+                    && entry.Controller != null;
             };
             FireControlPatch.GetRemoteFiring = fc =>
             {
                 if (fc == null) return false;
-                var aircraft = fc.GetComponentInParent<Falcon.UniversalAircraft.UniAircraft>();
-                var target = aircraft != null
-                    ? aircraft.GetComponentInChildren<Falcon.Targeting.Target>()
-                    : fc.GetComponentInParent<Falcon.Targeting.Target>();
-                if (_gunSync != null && _remoteManager != null && target != null && _remoteManager.IsRemoteTarget(target))
-                    return _gunSync.IsRemoteFiring(target);
+                var entry = GetFireControlCacheEntry(fc);
+                if (_gunSync != null && _remoteManager != null && entry.Target != null && _remoteManager.IsRemoteTarget(entry.Target))
+                    return _gunSync.IsRemoteFiring(entry.Target);
                 // Campaign AI clones drive their gun from the synced firing flag
                 // (CampaignEntityStatePacket flag 0x08) tracked by their controller.
-                var controller = aircraft != null
-                    ? aircraft.GetComponent<TCAMultiplayer.Sync.RemoteAircraftController>()
-                    : null;
-                return controller != null && controller.IsFiring;
+                return entry.Controller != null && entry.Controller.IsFiring;
             };
             FireControlPatch.ConfigureRemoteGun = fc => _gunSync?.ConfigureRemoteGunSafety(fc);
 
@@ -1214,6 +1232,88 @@ namespace TCAMultiplayer
             _respawnManager.CampaignRespawnAllowed = () => _campaignPvE?.CanRespawn ?? false;
 
             Log.Info(Tag, "Session systems wired up");
+        }
+
+        // ── FireControl remote-status cache (perf, Phase 2.4) ────────────
+        // Caches the GetComponentInParent/GetComponentInChildren walks done by
+        // the FireControlPatch delegates, keyed by FireControl instance ID.
+        // Self-heals when a cached component is destroyed (Unity fake-null),
+        // when a different live FireControl appears behind the same ID, or —
+        // on a 1 s retry timer — when a slot that resolved to null earlier
+        // (e.g. a RemoteAircraftController attached to a campaign clone after
+        // its first FireControl tick) may have appeared since.
+        // Cleared on session wiring and teardown alongside the patch delegates.
+
+        private sealed class FireControlCacheEntry
+        {
+            public Falcon.Vehicles.FireControl FireControl;
+            public Falcon.UniversalAircraft.UniAircraft Aircraft;
+            public Falcon.Targeting.Target Target;
+            public TCAMultiplayer.Sync.RemoteAircraftController Controller;
+            public float NextNullSlotRetryTime;
+        }
+
+        private const float FireControlNullSlotRetrySeconds = 1f;
+        private const int FireControlCacheMaxEntries = 512;
+        private readonly Dictionary<int, FireControlCacheEntry> _fireControlCache
+            = new Dictionary<int, FireControlCacheEntry>();
+
+        private FireControlCacheEntry GetFireControlCacheEntry(Falcon.Vehicles.FireControl fc)
+        {
+            int id = fc.GetInstanceID();
+            if (_fireControlCache.TryGetValue(id, out var entry))
+            {
+                if (IsFireControlEntryStale(entry, fc))
+                    RefreshFireControlEntry(entry, fc);
+                return entry;
+            }
+
+            // Safety valve against unbounded growth across long sessions with
+            // many spawn/despawn cycles; entries self-rebuild on next tick.
+            if (_fireControlCache.Count >= FireControlCacheMaxEntries)
+                _fireControlCache.Clear();
+
+            entry = new FireControlCacheEntry();
+            RefreshFireControlEntry(entry, fc);
+            _fireControlCache[id] = entry;
+            return entry;
+        }
+
+        private static bool IsFireControlEntryStale(FireControlCacheEntry entry, Falcon.Vehicles.FireControl fc)
+        {
+            // Different live instance behind the same ID (paranoia vs. ID reuse).
+            if (!ReferenceEquals(entry.FireControl, fc))
+                return true;
+            // A cached component was destroyed (despawn/respawn) — Unity fake-null.
+            if (IsDestroyedUnityObject(entry.Aircraft)
+                || IsDestroyedUnityObject(entry.Target)
+                || IsDestroyedUnityObject(entry.Controller))
+                return true;
+            // A slot never resolved; retry on a slow timer so late-attached
+            // components are still picked up like the old per-call walk did.
+            if ((entry.Aircraft is null || entry.Target is null || entry.Controller is null)
+                && Time.unscaledTime >= entry.NextNullSlotRetryTime)
+                return true;
+            return false;
+        }
+
+        /// <summary>True only for a Unity object that was destroyed after caching
+        /// (managed reference alive, native object gone — the fake-null case).</summary>
+        private static bool IsDestroyedUnityObject(UnityEngine.Object obj)
+            => !ReferenceEquals(obj, null) && obj == null;
+
+        private static void RefreshFireControlEntry(FireControlCacheEntry entry, Falcon.Vehicles.FireControl fc)
+        {
+            // Mirrors the original FireControlPatch delegate lookups exactly.
+            entry.FireControl = fc;
+            entry.Aircraft = fc.GetComponentInParent<Falcon.UniversalAircraft.UniAircraft>();
+            entry.Target = entry.Aircraft != null
+                ? entry.Aircraft.GetComponentInChildren<Falcon.Targeting.Target>()
+                : fc.GetComponentInParent<Falcon.Targeting.Target>();
+            entry.Controller = entry.Aircraft != null
+                ? entry.Aircraft.GetComponent<TCAMultiplayer.Sync.RemoteAircraftController>()
+                : null;
+            entry.NextNullSlotRetryTime = Time.unscaledTime + FireControlNullSlotRetrySeconds;
         }
 
         private void CloseMultiplayerMenuForGameplay()
@@ -2011,6 +2111,7 @@ namespace TCAMultiplayer
 
             Log.Info(Tag, $"Peer {peerId} ended their sortie — removing clone");
             _remoteManager?.MarkPeerDead(peerId);
+            _radarSync?.HandlePeerDeath(peerId);
             _activeSession.EndPlayerLife(peerId);
         }
 
@@ -2061,6 +2162,11 @@ namespace TCAMultiplayer
         private void HandlePeerRespawned(ulong peerId, string aircraftType)
         {
             _scoreTracker?.MarkPlayerRespawned(peerId);
+
+            // A respawn replaces the peer's clone: purge radar/lock state tied to
+            // the previous life so stale pending locks can't reapply to the new one.
+            if (_activeSession != null && peerId != _activeSession.LocalPeerId)
+                _radarSync?.HandlePeerDeath(peerId);
 
             // Only handle local player respawns here; remote respawns handled by RespawnManager
             if (_activeSession == null || peerId != _activeSession.LocalPeerId) return;
@@ -2305,6 +2411,9 @@ namespace TCAMultiplayer
             if (packet.VictimId != _activeSession.LocalPeerId)
             {
                 _gunSync?.SetPeerFiring(packet.VictimId, false);
+                // Dead peer: drop their remote radar, stale pending locks, and
+                // warn-throttle state until their next respawn.
+                _radarSync?.HandlePeerDeath(packet.VictimId);
             }
 
             HandleCampaignPlayerDeath(packet.VictimId, packet.DeathSequence);
@@ -2316,6 +2425,7 @@ namespace TCAMultiplayer
             if (packet.VictimId != _activeSession.LocalPeerId)
             {
                 _gunSync?.SetPeerFiring(packet.VictimId, false);
+                _radarSync?.HandlePeerDeath(packet.VictimId);
             }
 
             HandleCampaignPlayerDeath(packet.VictimId, packet.DeathSequence);
@@ -2439,14 +2549,16 @@ namespace TCAMultiplayer
                         && state != GameState.InGame
                         && state != GameState.Respawning)
                     {
-                        Log.Debug(Tag, $"Ignored AircraftState: state={state}, fromPeer={fromPeerId}");
+                        if (Log.DebugEnabled)
+                            Log.Debug(Tag, $"Ignored AircraftState: state={state}, fromPeer={fromPeerId}");
                         return;
                     }
                 }
             }
 
             if (ownerPeerId == _activeSession?.LocalPeerId) return;
-            Log.Debug(Tag, $"Received AircraftState from peer {ownerPeerId} (via {fromPeerId}), seq={packet.SequenceNumber}, type={packet.AircraftType}");
+            if (Log.DebugEnabled)
+                Log.Debug(Tag, $"Received AircraftState from peer {ownerPeerId} (via {fromPeerId}), seq={packet.SequenceNumber}, type={packet.AircraftType}");
             _remoteManager?.HandleStatePacket(ownerPeerId, packet);
 
         }
@@ -2672,6 +2784,7 @@ namespace TCAMultiplayer
             FireControlPatch.IsRemote = null;
             FireControlPatch.GetRemoteFiring = null;
             FireControlPatch.ConfigureRemoteGun = null;
+            _fireControlCache.Clear();
             ArenaMissionRuntimePatch.SuppressNativePilotLoss = null;
 
             _activeSession = null;

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq.Expressions;
 using System.Reflection;
 using UnityEngine;
 using Falcon.UniversalAircraft;
@@ -14,8 +15,11 @@ namespace TCAMultiplayer.Sync
     /// Reads the local player's aircraft state and produces an <see cref="AircraftStatePacket"/>.
     /// Uses direct API access where compile-time verified; minimal reflection otherwise.
     ///
-    /// Reflection budget: ~15 GetValue calls per frame typical, ~22 worst case. Target ≤25.
+    /// Reflection budget: ~15 member reads per frame typical, ~22 worst case. Target ≤25.
     /// Legacy FlightGamePatches used 148 reflection calls — this is a 6-10× reduction.
+    /// PERF (Phase 2.2): all float member reads go through compiled Func&lt;object,float&gt;
+    /// getters (see CreateFloatGetter) — no GetValue boxing on the hot path; only the
+    /// boolean/sub-object reads still use raw reflection.
     ///
     /// Direct API (no reflection):
     ///   transform.position/rotation, Rigidbody.velocity/angularVelocity,
@@ -37,29 +41,33 @@ namespace TCAMultiplayer.Sync
         // REFLECTION REQUIRED: FlightControls/FlightInput are internal fields on UniAircraft/UniPilot
         private FieldInfo _flightControlsField;
         private FieldInfo _flightInputField;
-        private PropertyInfo _pitchProp;
-        private PropertyInfo _rollProp;
-        private PropertyInfo _yawProp;
-        private FieldInfo _pitchField;
-        private FieldInfo _rollField;
-        private FieldInfo _yawField;
-        // REFLECTION REQUIRED: FlightInput.Throttle/Afterburner are not compile-time accessible
-        private FieldInfo _throttleField;
-        private FieldInfo _afterburnerField;
         private PropertyInfo _isAfterburningProp;
 
         // REFLECTION REQUIRED: StickAndRudder sub-object for raw input fallback
         private FieldInfo _stickAndRudderField;
-        private PropertyInfo _sarPitchProp;
-        private PropertyInfo _sarRollProp;
-        private PropertyInfo _sarYawProp;
-        private FieldInfo _sarPitchField;
-        private FieldInfo _sarRollField;
-        private FieldInfo _sarYawField;
 
-        // REFLECTION REQUIRED: UniEngine.Throttle/Afterburner field accessibility unverified
-        private FieldInfo _engineThrottleField;
-        private FieldInfo _engineAfterburnerField;
+        // PERF (Phase 2.2): compiled Func<object,float> getters replace the
+        // Convert.ToSingle(member.GetValue(...)) reads on the send-rate hot path
+        // (~15-22 boxed reads per ReadState ≈ 1,000+ boxes/s at 60 Hz → ~0).
+        // Each getter is compiled from the resolved MemberInfo METADATA ONLY
+        // (cast to member.DeclaringType, instance passed per call) — it is never
+        // bound to an object instance, and is (re)built inside InitializeReflection
+        // at exactly the points where the raw MemberInfo caches used to be
+        // assigned, so aircraft-change invalidation semantics are unchanged.
+        // A null getter means the member wasn't found — read skipped, exactly
+        // like the old "if (memberInfo != null)" gates.
+        private Func<object, float> _getInputThrottle;      // FlightInput.Throttle (field)
+        private Func<object, float> _getInputAfterburner;   // FlightInput.Afterburner (field)
+        private Func<object, float> _getPitch;              // FlightInput pitch (prop-else-field)
+        private Func<object, float> _getRoll;               // FlightInput roll (prop-else-field)
+        private Func<object, float> _getYaw;                // FlightInput yaw/rudder (prop-else-field)
+        private Func<object, float> _getSarPitch;           // StickAndRudder pitch (prop-else-field)
+        private Func<object, float> _getSarRoll;            // StickAndRudder roll (prop-else-field)
+        private Func<object, float> _getSarYaw;             // StickAndRudder yaw (prop-else-field)
+        private Func<object, float> _getEngineThrottle;     // UniEngine.Throttle (field)
+        private Func<object, float> _getEngineAfterburner;  // UniEngine.Afterburner (field)
+        private Func<object, float> _getSpeedKIAS;          // FlightStats.IndicatedAirspeedKnots (prop-else-field)
+        private Func<object, float> _getBrakeState;         // UniAircraft.BrakeState (prop-else-field)
 
         // REFLECTION REQUIRED: LandingGear is not in the verified public API
         private FieldInfo _landingGearField;
@@ -67,15 +75,9 @@ namespace TCAMultiplayer.Sync
         private PropertyInfo _gearIsDownProp;
         private PropertyInfo _weightOnWheelsProp;
 
-        // REFLECTION REQUIRED: FlightStats/SpeedKIAS not compile-time verified
+        // REFLECTION REQUIRED: FlightStats not compile-time verified
         private PropertyInfo _flightStatsProp;
         private FieldInfo _flightStatsField;
-        private PropertyInfo _speedKIASProp;
-        private FieldInfo _speedKIASField;
-
-        // REFLECTION REQUIRED: BrakeState accessibility unknown
-        private PropertyInfo _brakeStateProp;
-        private FieldInfo _brakeStateField;
 
         // REFLECTION REQUIRED: WeaponControls for flare/chaff firing state
         private FieldInfo _weaponControlsField;
@@ -96,11 +98,29 @@ namespace TCAMultiplayer.Sync
         private object _cachedLandingGear;
         private object _cachedFlightStats;
         private Gun2 _cachedGun;
+        // DIRECT API: cached to avoid GetComponent<Rigidbody>() on every ReadState call
+        // (send-rate hot path, e.g. 128Hz). Invalidated on aircraft instance change.
+        private Rigidbody _cachedRigidbody;
         private int _cachedAircraftInstanceId;
+
+        // PERF: StateReader delegates hoisted to fields — a method-group conversion
+        // in the TryRead(...) call sites would allocate a fresh delegate per call
+        // (5 allocs per ReadState = ~300/s at 60 Hz). Created once per instance.
+        private readonly StateReader _readThrottleAndAfterburner;
+        private readonly StateReader _readControlInputs;
+        private readonly StateReader _readSpeedAndBrake;
+        private readonly StateReader _readNozzleAngle;
+        private readonly StateReader _readFlags;
 
         public LocalAircraftStateReader(FloatingOriginService originService)
         {
             _originService = originService ?? throw new ArgumentNullException(nameof(originService));
+
+            _readThrottleAndAfterburner = ReadThrottleAndAfterburner;
+            _readControlInputs = ReadControlInputs;
+            _readSpeedAndBrake = ReadSpeedAndBrake;
+            _readNozzleAngle = ReadNozzleAngle;
+            _readFlags = ReadFlags;
         }
 
         /// <summary>
@@ -131,7 +151,15 @@ namespace TCAMultiplayer.Sync
                 _cachedAircraftInstanceId = instanceId;
             }
 
-            var rb = aircraft.GetComponent<Rigidbody>();
+            // Use the cached Rigidbody; refetch if missing/destroyed (Unity's overloaded
+            // == treats a destroyed component as null, so this also self-heals).
+            var rb = _cachedRigidbody;
+            if (rb == null)
+            {
+                rb = aircraft.GetComponent<Rigidbody>();
+                _cachedRigidbody = rb;
+            }
+
             var packet = new AircraftStatePacket();
             packet.PlayerId = localPeerId;
             packet.AircraftType = aircraft.Data?.Name ?? "";
@@ -168,11 +196,11 @@ namespace TCAMultiplayer.Sync
             // out the others. (A shared try/catch here once caused remote landing gear to
             // oscillate: any throw before ReadFlags left the flags byte at its default 0
             // = "gear up", so packets alternated between real and default flag values.)
-            TryRead(ReadThrottleAndAfterburner, aircraft, ref packet, "throttle");
-            TryRead(ReadControlInputs, aircraft, ref packet, "controls");
-            TryRead(ReadSpeedAndBrake, aircraft, ref packet, "speed");
-            TryRead(ReadNozzleAngle, aircraft, ref packet, "nozzle");
-            TryRead(ReadFlags, aircraft, ref packet, "flags");
+            TryRead(_readThrottleAndAfterburner, aircraft, ref packet, "throttle");
+            TryRead(_readControlInputs, aircraft, ref packet, "controls");
+            TryRead(_readSpeedAndBrake, aircraft, ref packet, "speed");
+            TryRead(_readNozzleAngle, aircraft, ref packet, "nozzle");
+            TryRead(_readFlags, aircraft, ref packet, "flags");
 
             return packet;
         }
@@ -185,6 +213,7 @@ namespace TCAMultiplayer.Sync
             _cachedLandingGear = null;
             _cachedFlightStats = null;
             _cachedGun = null;
+            _cachedRigidbody = null;
         }
 
         private delegate void StateReader(UniAircraft aircraft, ref AircraftStatePacket packet);
@@ -228,8 +257,9 @@ namespace TCAMultiplayer.Sync
             if (flightInput != null)
             {
                 // REFLECTION REQUIRED: FlightInput.Throttle is not compile-time accessible
-                if (_throttleField != null)
-                    packet.Throttle = Convert.ToSingle(_throttleField.GetValue(flightInput));
+                // (compiled getter — no boxing)
+                if (_getInputThrottle != null)
+                    packet.Throttle = _getInputThrottle(flightInput);
 
                 if (hasAfterburner)
                 {
@@ -237,8 +267,8 @@ namespace TCAMultiplayer.Sync
                     if (_isAfterburningProp != null)
                         packet.Afterburner = Convert.ToBoolean(_isAfterburningProp.GetValue(flightInput));
 
-                    if (!packet.Afterburner && _afterburnerField != null)
-                        packet.Afterburner = Convert.ToSingle(_afterburnerField.GetValue(flightInput)) > 0f;
+                    if (!packet.Afterburner && _getInputAfterburner != null)
+                        packet.Afterburner = _getInputAfterburner(flightInput) > 0f;
                 }
             }
 
@@ -250,13 +280,14 @@ namespace TCAMultiplayer.Sync
                 if (engine != null)
                 {
                     // REFLECTION REQUIRED: UniEngine.Throttle field not compile-time verified
-                    if (packet.Throttle == 0f && _engineThrottleField != null)
-                        packet.Throttle = Convert.ToSingle(_engineThrottleField.GetValue(engine));
+                    // (compiled getter — no boxing)
+                    if (packet.Throttle == 0f && _getEngineThrottle != null)
+                        packet.Throttle = _getEngineThrottle(engine);
 
                     // REFLECTION REQUIRED: UniEngine.Afterburner field not compile-time verified
-                    if (hasAfterburner && !packet.Afterburner && _engineAfterburnerField != null)
+                    if (hasAfterburner && !packet.Afterburner && _getEngineAfterburner != null)
                     {
-                        float abValue = Convert.ToSingle(_engineAfterburnerField.GetValue(engine));
+                        float abValue = _getEngineAfterburner(engine);
                         packet.Afterburner = abValue > 0.1f;
                     }
                 }
@@ -269,24 +300,18 @@ namespace TCAMultiplayer.Sync
         private void ReadControlInputs(UniAircraft aircraft, ref AircraftStatePacket packet)
         {
             // REFLECTION REQUIRED: FlightInput.Pitch/Roll/Yaw are private
+            // (compiled getters — no boxing; prop-over-field priority baked in at init)
             var flightInput = GetLiveFlightInput(aircraft);
             if (flightInput == null) return;
 
-            // Try properties first (more reliable), then fields
-            if (_pitchProp != null)
-                packet.Pitch = Convert.ToSingle(_pitchProp.GetValue(flightInput));
-            else if (_pitchField != null)
-                packet.Pitch = Convert.ToSingle(_pitchField.GetValue(flightInput));
+            if (_getPitch != null)
+                packet.Pitch = _getPitch(flightInput);
 
-            if (_rollProp != null)
-                packet.Roll = Convert.ToSingle(_rollProp.GetValue(flightInput));
-            else if (_rollField != null)
-                packet.Roll = Convert.ToSingle(_rollField.GetValue(flightInput));
+            if (_getRoll != null)
+                packet.Roll = _getRoll(flightInput);
 
-            if (_yawProp != null)
-                packet.Yaw = Convert.ToSingle(_yawProp.GetValue(flightInput));
-            else if (_yawField != null)
-                packet.Yaw = Convert.ToSingle(_yawField.GetValue(flightInput));
+            if (_getYaw != null)
+                packet.Yaw = _getYaw(flightInput);
 
             // Fallback: StickAndRudder sub-object if primary inputs all zero
             if (packet.Pitch == 0f && packet.Roll == 0f && packet.Yaw == 0f
@@ -296,20 +321,14 @@ namespace TCAMultiplayer.Sync
                 var sar = _stickAndRudderField.GetValue(flightInput);
                 if (sar != null)
                 {
-                    if (_sarPitchProp != null)
-                        packet.Pitch = Convert.ToSingle(_sarPitchProp.GetValue(sar));
-                    else if (_sarPitchField != null)
-                        packet.Pitch = Convert.ToSingle(_sarPitchField.GetValue(sar));
+                    if (_getSarPitch != null)
+                        packet.Pitch = _getSarPitch(sar);
 
-                    if (_sarRollProp != null)
-                        packet.Roll = Convert.ToSingle(_sarRollProp.GetValue(sar));
-                    else if (_sarRollField != null)
-                        packet.Roll = Convert.ToSingle(_sarRollField.GetValue(sar));
+                    if (_getSarRoll != null)
+                        packet.Roll = _getSarRoll(sar);
 
-                    if (_sarYawProp != null)
-                        packet.Yaw = Convert.ToSingle(_sarYawProp.GetValue(sar));
-                    else if (_sarYawField != null)
-                        packet.Yaw = Convert.ToSingle(_sarYawField.GetValue(sar));
+                    if (_getSarYaw != null)
+                        packet.Yaw = _getSarYaw(sar);
                 }
             }
         }
@@ -317,19 +336,13 @@ namespace TCAMultiplayer.Sync
         private void ReadSpeedAndBrake(UniAircraft aircraft, ref AircraftStatePacket packet)
         {
             // REFLECTION REQUIRED: FlightStats.IndicatedAirspeedKnots not compile-time verified
-            if (_cachedFlightStats != null)
-            {
-                if (_speedKIASProp != null)
-                    packet.SpeedKIAS = Convert.ToSingle(_speedKIASProp.GetValue(_cachedFlightStats));
-                else if (_speedKIASField != null)
-                    packet.SpeedKIAS = Convert.ToSingle(_speedKIASField.GetValue(_cachedFlightStats));
-            }
+            // (compiled getter — no boxing)
+            if (_cachedFlightStats != null && _getSpeedKIAS != null)
+                packet.SpeedKIAS = _getSpeedKIAS(_cachedFlightStats);
 
             // REFLECTION REQUIRED: BrakeState accessibility unknown
-            if (_brakeStateProp != null)
-                packet.BrakeState = Convert.ToSingle(_brakeStateProp.GetValue(aircraft));
-            else if (_brakeStateField != null)
-                packet.BrakeState = Convert.ToSingle(_brakeStateField.GetValue(aircraft));
+            if (_getBrakeState != null)
+                packet.BrakeState = _getBrakeState(aircraft);
         }
 
         private void ReadNozzleAngle(UniAircraft aircraft, ref AircraftStatePacket packet)
@@ -504,7 +517,7 @@ namespace TCAMultiplayer.Sync
             InitEngine(aircraft, flags);
             InitLandingGear(aircraft, acType, flags);
             InitFlightStats(aircraft, acType, flags);
-            InitBrake(acType, flags);
+            InitBrake(aircraft, acType, flags);
             InitWeaponControls(aircraft, acType, flags);
             InitFireControl(aircraft, acType, flags);
 
@@ -538,25 +551,31 @@ namespace TCAMultiplayer.Sync
             var inputType = initFlightInput.GetType();
 
             // REFLECTION REQUIRED: FlightInput.Pitch/Roll/Yaw are private
-            _pitchProp = inputType.GetProperty("Pitch", flags);
-            _rollProp = inputType.GetProperty("Roll", flags);
-            _yawProp = inputType.GetProperty("Yaw", flags)
+            var pitchProp = inputType.GetProperty("Pitch", flags);
+            var rollProp = inputType.GetProperty("Roll", flags);
+            var yawProp = inputType.GetProperty("Yaw", flags)
                 ?? inputType.GetProperty("Rudder", flags);
 
-            _pitchField = inputType.GetField("pitch", flags)
+            var pitchField = inputType.GetField("pitch", flags)
                 ?? inputType.GetField("Pitch", flags)
                 ?? inputType.GetField("_pitch", flags);
-            _rollField = inputType.GetField("roll", flags)
+            var rollField = inputType.GetField("roll", flags)
                 ?? inputType.GetField("Roll", flags)
                 ?? inputType.GetField("_roll", flags);
-            _yawField = inputType.GetField("yaw", flags)
+            var yawField = inputType.GetField("yaw", flags)
                 ?? inputType.GetField("Yaw", flags)
                 ?? inputType.GetField("rudder", flags)
                 ?? inputType.GetField("Rudder", flags);
 
+            _getPitch = CreateFloatGetter(pitchProp, pitchField, initFlightInput, "FlightInput.Pitch");
+            _getRoll = CreateFloatGetter(rollProp, rollField, initFlightInput, "FlightInput.Roll");
+            _getYaw = CreateFloatGetter(yawProp, yawField, initFlightInput, "FlightInput.Yaw");
+
             // REFLECTION REQUIRED: Throttle and afterburner on FlightInput
-            _throttleField = inputType.GetField("Throttle", flags);
-            _afterburnerField = inputType.GetField("Afterburner", flags);
+            _getInputThrottle = CreateFloatGetter(null, inputType.GetField("Throttle", flags),
+                initFlightInput, "FlightInput.Throttle");
+            _getInputAfterburner = CreateFloatGetter(null, inputType.GetField("Afterburner", flags),
+                initFlightInput, "FlightInput.Afterburner");
             _isAfterburningProp = inputType.GetProperty("IsAfterburning", flags);
             _nozzleAnalogProp = inputType.GetProperty("NozzleAnalog", flags);
 
@@ -568,18 +587,22 @@ namespace TCAMultiplayer.Sync
                 if (sarObj != null)
                 {
                     var sarType = sarObj.GetType();
-                    _sarPitchProp = sarType.GetProperty("Pitch", flags);
-                    _sarRollProp = sarType.GetProperty("Roll", flags);
-                    _sarYawProp = sarType.GetProperty("Yaw", flags)
+                    var sarPitchProp = sarType.GetProperty("Pitch", flags);
+                    var sarRollProp = sarType.GetProperty("Roll", flags);
+                    var sarYawProp = sarType.GetProperty("Yaw", flags)
                         ?? sarType.GetProperty("Rudder", flags);
-                    _sarPitchField = sarType.GetField("Pitch", flags)
+                    var sarPitchField = sarType.GetField("Pitch", flags)
                         ?? sarType.GetField("pitch", flags);
-                    _sarRollField = sarType.GetField("Roll", flags)
+                    var sarRollField = sarType.GetField("Roll", flags)
                         ?? sarType.GetField("roll", flags);
-                    _sarYawField = sarType.GetField("Yaw", flags)
+                    var sarYawField = sarType.GetField("Yaw", flags)
                         ?? sarType.GetField("yaw", flags)
                         ?? sarType.GetField("Rudder", flags)
                         ?? sarType.GetField("rudder", flags);
+
+                    _getSarPitch = CreateFloatGetter(sarPitchProp, sarPitchField, sarObj, "StickAndRudder.Pitch");
+                    _getSarRoll = CreateFloatGetter(sarRollProp, sarRollField, sarObj, "StickAndRudder.Roll");
+                    _getSarYaw = CreateFloatGetter(sarYawProp, sarYawField, sarObj, "StickAndRudder.Yaw");
                 }
             }
         }
@@ -596,8 +619,10 @@ namespace TCAMultiplayer.Sync
             var engineType = engine.GetType();
 
             // REFLECTION REQUIRED: UniEngine.Throttle/Afterburner fields not compile-time verified
-            _engineThrottleField = engineType.GetField("Throttle", flags);
-            _engineAfterburnerField = engineType.GetField("Afterburner", flags);
+            _getEngineThrottle = CreateFloatGetter(null, engineType.GetField("Throttle", flags),
+                engine, "UniEngine.Throttle");
+            _getEngineAfterburner = CreateFloatGetter(null, engineType.GetField("Afterburner", flags),
+                engine, "UniEngine.Afterburner");
 
             // REFLECTION REQUIRED: Nozzle angle methods/fields on engine
             _getTrueNozzleAngleMethod = engineType.GetMethod("GetTrueNozzleAngle",
@@ -646,15 +671,19 @@ namespace TCAMultiplayer.Sync
             if (_cachedFlightStats == null) return;
 
             var statsType = _cachedFlightStats.GetType();
-            _speedKIASProp = statsType.GetProperty("IndicatedAirspeedKnots", flags);
-            _speedKIASField = statsType.GetField("IndicatedAirspeedKnots", flags);
+            _getSpeedKIAS = CreateFloatGetter(
+                statsType.GetProperty("IndicatedAirspeedKnots", flags),
+                statsType.GetField("IndicatedAirspeedKnots", flags),
+                _cachedFlightStats, "FlightStats.IndicatedAirspeedKnots");
         }
 
-        private void InitBrake(Type acType, BindingFlags flags)
+        private void InitBrake(UniAircraft aircraft, Type acType, BindingFlags flags)
         {
             // REFLECTION REQUIRED: BrakeState accessibility unknown
-            _brakeStateProp = acType.GetProperty("BrakeState", flags);
-            _brakeStateField = acType.GetField("BrakeState", flags);
+            _getBrakeState = CreateFloatGetter(
+                acType.GetProperty("BrakeState", flags),
+                acType.GetField("BrakeState", flags),
+                aircraft, "UniAircraft.BrakeState");
         }
 
         private void InitWeaponControls(UniAircraft aircraft, Type acType, BindingFlags flags)
@@ -681,6 +710,80 @@ namespace TCAMultiplayer.Sync
             if (fc == null) return;
 
             _isNavModeProp = fc.GetType().GetProperty("IsNavMode", flags);
+        }
+
+        // ════════════════════════════════════════════════════════════════
+        //  Compiled float getters (Phase 2.2 — boxing-free hot-path reads)
+        // ════════════════════════════════════════════════════════════════
+
+        /// <summary>
+        /// Builds a boxing-free <c>Func&lt;object,float&gt;</c> for a float-convertible
+        /// property or field. Property wins over field, mirroring the prop-else-field
+        /// priority the old read sites used. The delegate is compiled purely from
+        /// member METADATA (instance is a per-call parameter cast to the member's
+        /// declaring type) — it never captures an object instance, so it cannot go
+        /// stale on its own; callers rebuild it wherever the raw MemberInfo caches
+        /// used to be assigned.
+        ///
+        /// Missing members (both null) return a null getter, so read sites skip the
+        /// read exactly like the old "if (memberInfo != null)" gates. If compilation
+        /// or the one-time probe invocation fails (e.g. runtime visibility rules),
+        /// this falls back to a reflection lambda with the exact legacy
+        /// Convert.ToSingle(GetValue(...)) semantics — including exceptions
+        /// surfacing through TryRead's throttled warning.
+        /// </summary>
+        private static Func<object, float> CreateFloatGetter(
+            PropertyInfo prop, FieldInfo field, object probeInstance, string debugName)
+        {
+            MemberInfo member = prop != null ? (MemberInfo)prop : field;
+            if (member == null) return null;
+
+            try
+            {
+                var obj = Expression.Parameter(typeof(object), "o");
+                var typed = Expression.Convert(obj, member.DeclaringType);
+                Expression access = prop != null
+                    ? Expression.Property(typed, prop)
+                    : (Expression)Expression.Field(typed, field);
+                var getter = Expression.Lambda<Func<object, float>>(CoerceToSingle(access), obj).Compile();
+
+                // Probe once against the live init-time object so a JIT/visibility
+                // failure surfaces here (→ reflection fallback) instead of as a
+                // per-frame read failure. Side-effect free: the same member is
+                // read every ReadState tick anyway.
+                if (probeInstance != null)
+                    getter(probeInstance);
+
+                return getter;
+            }
+            catch (Exception ex)
+            {
+                Log.Warning("STATE-READ",
+                    $"Compiled getter for '{debugName}' unavailable ({ex.GetType().Name}) — using reflection fallback");
+                if (prop != null)
+                    return o => Convert.ToSingle(prop.GetValue(o));
+                return o => Convert.ToSingle(field.GetValue(o));
+            }
+        }
+
+        /// <summary>
+        /// Wraps a member-access expression so the result is a float. Float members
+        /// pass through untouched; other primitives use the exact-match typed
+        /// Convert.ToSingle overload (still box-free); anything exotic boxes into
+        /// Convert.ToSingle(object) — identical to the legacy reflection read.
+        /// </summary>
+        private static Expression CoerceToSingle(Expression value)
+        {
+            if (value.Type == typeof(float))
+                return value;
+
+            var exact = typeof(Convert).GetMethod(nameof(Convert.ToSingle), new[] { value.Type });
+            if (exact != null)
+                return Expression.Call(exact, value);
+
+            return Expression.Call(
+                typeof(Convert).GetMethod(nameof(Convert.ToSingle), new[] { typeof(object) }),
+                Expression.Convert(value, typeof(object)));
         }
     }
 }

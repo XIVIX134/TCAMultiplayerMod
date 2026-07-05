@@ -81,7 +81,7 @@ namespace TCAMultiplayer.Protocol
 
             if (_snapshots.TryGetValue(packetType, out var snapshot) && snapshot.Length > 0)
             {
-                long probeStart = Core.PerfProbe.Begin();
+                long probeStart = Core.PerfProbe.Enabled ? Core.PerfProbe.Begin() : Core.PerfProbe.DisabledProbe;
                 foreach (var handler in snapshot)
                 {
                     try
