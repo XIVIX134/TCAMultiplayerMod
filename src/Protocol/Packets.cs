@@ -695,6 +695,16 @@ namespace TCAMultiplayer.Protocol
     /// </summary>
     public struct DamagePacket
     {
+        /// <summary>
+        /// AttackerCampaignEntityId sentinel: the damage came from a locally
+        /// simulated non-player source (AI missile/SAM/AAA/unresolvable owner).
+        /// Receivers apply the damage unattributed — it never resolves to a
+        /// campaign Target and never seeds player kill-credit paths. This is a
+        /// value-level convention only; wire format and protocol version are
+        /// unchanged (real entity ids start at 1 and never reach this value).
+        /// </summary>
+        public const uint NonPlayerAttackerCampaignEntityId = 0xFFFFFFFF;
+
         public ulong VictimId;
         public ulong AttackerId;
         public uint AttackerLifeId;
@@ -721,6 +731,12 @@ namespace TCAMultiplayer.Protocol
     /// Part destruction packet — broadcast by the victim when one of their
     /// damageable parts (wing, stabilizer, engine cowl, ...) breaks off, so
     /// every peer can shear the same part off their clone.
+    /// TODO(protocol-bump): the wire format is name-only. Add a stable part
+    /// index (e.g. sibling index within same-named matches at hook time) so
+    /// duplicate-named twins resolve identically on every peer — today
+    /// enumeration order picks which twin detaches first, which may differ
+    /// per client; part COUNT converges but visuals can diverge for the
+    /// rest of the life.
     /// </summary>
     public struct PartDestroyedPacket
     {
@@ -757,6 +773,19 @@ namespace TCAMultiplayer.Protocol
     /// </summary>
     public struct DeathReportPacket
     {
+        /// <summary>
+        /// Reason used when the pilot ejected: the aircraft is lost but the
+        /// pilot survives (native: no pilot death, no campaign pilot cost).
+        /// Travels in the existing Reason string — no packet format change.
+        /// </summary>
+        public const string ReasonEjected = "ejected";
+
+        /// <summary>True when the reason marks a survivable ejection rather than a pilot death.</summary>
+        public static bool IsEjectionReason(string reason)
+        {
+            return string.Equals(reason, ReasonEjected, System.StringComparison.OrdinalIgnoreCase);
+        }
+
         public ulong VictimId;
         public ulong KillerId;
         public uint LifeId;
@@ -769,11 +798,56 @@ namespace TCAMultiplayer.Protocol
     /// </summary>
     public struct ScoreEventPacket
     {
+        /// <summary>
+        /// Sentinel VictimId marking a host-credited campaign AI/entity kill
+        /// (no player victim). LifeId carries the campaign entity id and
+        /// Reason carries "<targetTypeCode>:<victimName>" — no packet format
+        /// or protocol version change. Peers without campaign-kill support
+        /// drop the packet as an unknown victim.
+        /// </summary>
+        public const ulong CampaignVictimSentinelId = ulong.MaxValue;
+
         public ulong VictimId;
         public ulong KillerId;
         public uint LifeId;
         public string WeaponName;
         public string Reason;
+
+        /// <summary>Pack a campaign kill's target type + display name into the existing Reason string.</summary>
+        public static string EncodeCampaignReason(byte targetTypeCode, string victimName)
+        {
+            return targetTypeCode.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                + ":" + (victimName ?? string.Empty);
+        }
+
+        /// <summary>
+        /// Parse a campaign-kill Reason. Malformed input degrades gracefully:
+        /// the whole string becomes the victim name with type code 0.
+        /// </summary>
+        public static bool TryDecodeCampaignReason(string reason, out byte targetTypeCode, out string victimName)
+        {
+            targetTypeCode = 0;
+            victimName = reason ?? string.Empty;
+            if (string.IsNullOrEmpty(reason))
+                return false;
+
+            int split = reason.IndexOf(':');
+            if (split <= 0)
+                return false;
+
+            if (!byte.TryParse(
+                    reason.Substring(0, split),
+                    System.Globalization.NumberStyles.Integer,
+                    System.Globalization.CultureInfo.InvariantCulture,
+                    out targetTypeCode))
+            {
+                targetTypeCode = 0;
+                return false;
+            }
+
+            victimName = reason.Substring(split + 1);
+            return true;
+        }
     }
 
     /// <summary>

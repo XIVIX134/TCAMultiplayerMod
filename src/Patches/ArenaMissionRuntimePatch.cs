@@ -63,7 +63,11 @@ namespace TCAMultiplayer.Patches
             if (IsAttritionAuthority?.Invoke() == true)
             {
                 try { ApplyTicketDamage?.Invoke(__instance, new object[] { destroyedEvent }); }
-                catch (Exception ex) { Log.Warning("CAMPAIGN-PVE", $"native ticket damage failed: {ex.Message}"); }
+                catch (Exception ex)
+                {
+                    var root = (ex as TargetInvocationException)?.InnerException ?? ex;
+                    Log.Warning("CAMPAIGN-PVE", $"native ticket damage failed: {root.GetType().Name}: {root.Message}");
+                }
             }
             return false; // skip the original (no native pilot decrement / fail)
         }

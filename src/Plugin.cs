@@ -91,6 +91,10 @@ namespace TCAMultiplayer
         private RespawnManager _respawnManager;
         private ScoreTracker _scoreTracker;
         private DeathEventCoordinator _deathCoordinator;
+        private CampaignKillTracker _campaignKillTracker;
+        // Local player's credited campaign kills this sortie — feeds the native
+        // per-sortie kill log on the results screen (cleared on each spawn).
+        private readonly List<CampaignKillEvent> _sortieCampaignKills = new List<CampaignKillEvent>();
         private RemoteAircraftManager _remoteManager;
         private HostPacketRelay _hostRelay;
         private CampaignPvEManager _campaignPvE;
@@ -306,6 +310,9 @@ namespace TCAMultiplayer
             _respawnManager?.Update();          ts = Accum("respawn", ts);
 
             var localAircraft = _spawnManager?.LocalAircraft;
+            // (Re)hook local part-destruction events; cheap no-op while the
+            // hooked aircraft is unchanged, resets/rehooks across respawns.
+            _damageSync?.HookLocalAircraft(localAircraft);
 
             ts = System.Diagnostics.Stopwatch.GetTimestamp();
             _radarSync?.Update();               ts = Accum("radarSync", ts);
@@ -1071,6 +1078,7 @@ namespace TCAMultiplayer
             _campaignPvE = new CampaignPvEManager(session, _connection, router);
             _campaignEntities = new CampaignEntityStateManager(session, _connection, _aircraftSpawner, _originService);
             _campaignPvE.EntityStateManager = _campaignEntities;
+            _campaignPvE.OnMissionStarted += HandleCampaignMissionStarted;
             _campaignPvE.OnMissionCompleted += HandleCampaignMissionCompleted;
             // Game flow managers
             _lobby = new LobbyManager(session, _connection, router);
@@ -1139,6 +1147,14 @@ namespace TCAMultiplayer
                 GetCurrentLocalLifeId,
                 _scoreTracker.HandleLocalDeathReport);
             _damageSync.OnRemoteDamageApplied += _deathCoordinator.RememberRemoteDamage;
+            // Host-authoritative campaign AI/entity kill credit (Campaign PvE).
+            _campaignKillTracker = new CampaignKillTracker(
+                session,
+                _campaignEntities,
+                _remoteManager,
+                () => _spawnManager?.LocalAircraft,
+                _scoreTracker);
+            _scoreTracker.OnCampaignKillRecorded += HandleCampaignKillRecorded;
 
             // Wire UI to session-scoped systems
             _menu.SetLobby(_lobby);
@@ -1181,6 +1197,7 @@ namespace TCAMultiplayer
             SortieEndPatch.OnRequestLeaveSession = _ => _connection?.Disconnect();
             SortieEndPatch.CanEndSortie = CanEndLocalSortie;
             SortieEndPatch.OnEndSortie = RequestEndLocalSortie;
+            SortieEndPatch.OnLoadoutRearmed = HandleLocalLoadoutRearmed;
             GamePausePatch.IsMultiplayerSession = () => session.StateMachine.CurrentState != GameState.Disconnected;
             EnvironmentPatch.IsMultiplayerSession = () => session.StateMachine.CurrentState != GameState.Disconnected;
             EnvironmentPatch.GetDeterministicSeed = () => 42;
@@ -1592,6 +1609,7 @@ namespace TCAMultiplayer
                 return;
             }
             _sortieStartTime = Time.time;
+            _sortieCampaignKills.Clear();
 
             // CRITICAL: Tell FlightGame this is the player's aircraft.
             // Without this, the game stays in spectator/free camera mode.
@@ -2028,10 +2046,10 @@ namespace TCAMultiplayer
         }
 
         // Build a native ArenaFlightResults from what the mod reliably knows:
-        // sortie time, local aircraft status, and the campaign pilot/ticket pool.
-        // Kills stay at zero (the native per-sortie kill log isn't fed by the
-        // mod's custom flight path). FlightResults seeds its own kill-log keys, so
-        // the native results screen never NREs.
+        // sortie time, local aircraft status, the campaign pilot/ticket pool,
+        // and the local player's credited campaign kills this sortie (fed into
+        // the native per-sortie kill log). FlightResults seeds its own kill-log
+        // keys, so the native results screen never NREs.
         private Falcon.Game2.Arena2.ArenaFlightResults BuildSortieResults()
         {
             try
@@ -2050,6 +2068,17 @@ namespace TCAMultiplayer
                 var local = _spawnManager?.LocalAircraft;
                 if (local != null && local.Damage != null)
                     flight.IsAircraftDamaged = local.Damage.HitPointsNormalized < 0.95f;
+
+                // Local player's credited campaign kills → native kill log.
+                // TargetTypeCode round-trips the native TargetType (kept as a
+                // byte in CampaignKillEvent so ScoreTracker stays engine-free).
+                foreach (var kill in _sortieCampaignKills)
+                {
+                    flight.AddDestroyedTarget(
+                        string.IsNullOrEmpty(kill.VictimName) ? "Ground target" : kill.VictimName,
+                        (Falcon.Targeting.TargetType)kill.TargetTypeCode,
+                        Falcon.Game2.FlightResults.KillLogOwner.Player);
+                }
 
                 var results = new Falcon.Game2.Arena2.ArenaFlightResults(ticketsBlue, ticketsRed)
                 {
@@ -2182,6 +2211,7 @@ namespace TCAMultiplayer
                 return;
             }
             _sortieStartTime = Time.time;
+            _sortieCampaignKills.Clear();
 
             var flightGame = Falcon.Game2.FlightGame.Instance;
             if (flightGame != null)
@@ -2428,7 +2458,34 @@ namespace TCAMultiplayer
                 _radarSync?.HandlePeerDeath(packet.VictimId);
             }
 
+            // Native ejection: the aircraft is lost but the pilot survives —
+            // the shared campaign pilot pool is NOT consumed (kills never carry
+            // the ejected reason, so only this uncredited-death path checks it).
+            if (DeathReportPacket.IsEjectionReason(packet.Reason))
+                return;
+
             HandleCampaignPlayerDeath(packet.VictimId, packet.DeathSequence);
+        }
+
+        // A campaign AI/entity kill was credited (host: native destruction;
+        // client: host's ScoreEvent broadcast). Collect only the LOCAL player's
+        // kills — they feed the native per-sortie kill log on the results
+        // screen (see BuildSortieResults). Cleared on each local spawn.
+        private void HandleCampaignKillRecorded(CampaignKillEvent kill)
+        {
+            if (_activeSession == null || kill.KillerId != _activeSession.LocalPeerId)
+                return;
+            _sortieCampaignKills.Add(kill);
+        }
+
+        private void HandleCampaignMissionStarted()
+        {
+            if (_activeSession?.GameMode != Core.MultiplayerGameMode.CampaignPvE)
+                return;
+
+            _campaignKillTracker?.Reset();
+            _scoreTracker?.ResetCampaignKillDedupe();
+            _consumedCampaignDeaths.Clear();
         }
 
         // One (victim, life) pair per death already consumed from the campaign
@@ -2581,9 +2638,75 @@ namespace TCAMultiplayer
             {
                 player.SelectedAircraft = packet.AircraftType;
                 player.IsAlive = packet.IsAlive;
-                Log.Info(Tag, $"Peer {packet.PlayerId} aircraft changed to {packet.AircraftType}");
+                // Trailing (backward-compat) loadout: adopt it so future spawns
+                // use it, and re-arm an already-spawned remote clone in place
+                // (runway rearm does not respawn the aircraft). Apply even when
+                // the name is unchanged — a same-loadout restock refills the
+                // sender's stores/ammo without renaming the loadout.
+                if (!string.IsNullOrEmpty(packet.LoadoutName))
+                {
+                    player.SelectedLoadout = packet.LoadoutName;
+                    if (packet.PlayerId != _activeSession.LocalPeerId)
+                        _remoteManager?.ApplyLoadoutToSpawnedPeer(packet.PlayerId, packet.LoadoutName);
+                }
+                Log.Info(Tag, $"Peer {packet.PlayerId} aircraft changed to {packet.AircraftType}" +
+                              (string.IsNullOrEmpty(packet.LoadoutName) ? "" : $" (loadout {packet.LoadoutName})"));
                 _presence?.ShowForSession(_activeSession);
             }
+        }
+
+        /// <summary>
+        /// Local player completed a runway rearm (SortieEndPatch.OnLoadoutRearmed;
+        /// only fired for real rearms, never plain Resume/cancel). Refresh part
+        /// hooks, then adopt and broadcast the loadout so every peer re-arms our
+        /// clone in place — even when the loadout NAME is unchanged: a native
+        /// rearm restores stores/pylons/fuel/ammo without renaming the loadout,
+        /// and peers' clones would otherwise stay empty-winged. The host relay
+        /// fans client-origin AircraftChanged out to other clients.
+        /// </summary>
+        private void HandleLocalLoadoutRearmed(string loadoutName)
+        {
+            if (string.IsNullOrEmpty(loadoutName)) return;
+            var session = _activeSession;
+            if (session == null || _connection == null) return;
+
+            // Re-hook destructible parts and clear the per-life part-report
+            // dedupe so parts lost after the rearm are still broadcast. Note
+            // the native rearm (LoadLoadout) restores stores/pylons/fuel/ammo
+            // but does NOT repair destroyed WingDamage parts — the refresh
+            // just realigns hooks with the post-rearm part set; it is
+            // idempotent and cheap.
+            _damageSync?.RefreshLocalPartHooks();
+
+            var local = session.GetLocalPlayer();
+            if (local == null) return;
+            bool loadoutChanged = !string.Equals(
+                local.SelectedLoadout, loadoutName, StringComparison.Ordinal);
+            local.SelectedLoadout = loadoutName;
+            // Preserve the current aircraft type — receivers adopt AircraftType
+            // verbatim, so "Unknown" would clobber their view of our aircraft.
+            string aircraftType = local.SelectedAircraft;
+            if (string.IsNullOrEmpty(aircraftType))
+                aircraftType = _spawnManager?.LocalAircraft?.Data?.Name;
+            if (string.IsNullOrEmpty(aircraftType))
+            {
+                Log.Warning(Tag, $"Runway rearm: adopted loadout '{loadoutName}' but aircraft type unresolved — skipping broadcast");
+                return;
+            }
+            var packet = new AircraftChangedPacket
+            {
+                PlayerId = session.LocalPeerId,
+                AircraftType = aircraftType,
+                // Real local state, not hardcoded true — a dead/awaiting-respawn
+                // player must not be resurrected in peers' bookkeeping.
+                IsAlive = local.IsAlive,
+                LoadoutName = loadoutName
+            };
+            var payload = PacketSerializer.SerializeAircraftChanged(packet);
+            _connection.BroadcastReliable(PacketSerializer.Serialize(PacketType.AircraftChanged, payload));
+            Log.Info(Tag, loadoutChanged
+                ? $"Runway rearm: broadcast loadout change '{loadoutName}' (aircraft={aircraftType}, alive={local.IsAlive})"
+                : $"Runway rearm: broadcast same-loadout restock '{loadoutName}' (aircraft={aircraftType}, alive={local.IsAlive})");
         }
 
         private void HandlePeerLeft(ulong peerId)
@@ -2686,6 +2809,11 @@ namespace TCAMultiplayer
             }
 
             // Combat sync
+            if (_campaignPvE != null)
+            {
+                _campaignPvE.OnMissionStarted -= HandleCampaignMissionStarted;
+                _campaignPvE.OnMissionCompleted -= HandleCampaignMissionCompleted;
+            }
             _campaignPvE?.Dispose(); _campaignPvE = null;
             _campaignEntities?.Dispose(); _campaignEntities = null;
             _hostRelay?.Dispose(); _hostRelay = null;
@@ -2693,6 +2821,7 @@ namespace TCAMultiplayer
             _explosionSync?.Dispose(); _explosionSync = null;
             if (_damageSync != null && _deathCoordinator != null)
                 _damageSync.OnRemoteDamageApplied -= _deathCoordinator.RememberRemoteDamage;
+            _campaignKillTracker?.Dispose(); _campaignKillTracker = null;
             _deathCoordinator?.Dispose(); _deathCoordinator = null;
             _damageSync?.Dispose(); _damageSync = null;
             _gunSync?.Dispose(); _gunSync = null;
@@ -2718,9 +2847,11 @@ namespace TCAMultiplayer
                 _scoreTracker.OnKillConfirmed -= HandleKillConfirmed;
                 _scoreTracker.OnDeathConfirmed -= HandleDeathConfirmed;
                 _scoreTracker.OnScoresChanged -= HandleScoresChanged;
+                _scoreTracker.OnCampaignKillRecorded -= HandleCampaignKillRecorded;
             }
             _scoreTracker?.Dispose(); _scoreTracker = null;
             _consumedCampaignDeaths.Clear();
+            _sortieCampaignKills.Clear();
             // Unsubscribe respawn handler before disposing managers
             if (_respawnManager != null)
             {
@@ -2775,6 +2906,7 @@ namespace TCAMultiplayer
             SortieEndPatch.OnRequestLeaveSession = null;
             SortieEndPatch.CanEndSortie = null;
             SortieEndPatch.OnEndSortie = null;
+            SortieEndPatch.OnLoadoutRearmed = null;
             ArenaMissionRuntimePatch.SuppressNativePilotLoss = null;
             ArenaMissionRuntimePatch.IsAttritionAuthority = null;
             GamePausePatch.IsMultiplayerSession = null;

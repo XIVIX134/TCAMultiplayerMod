@@ -2,6 +2,7 @@ using System;
 using System.Reflection;
 using Cysharp.Threading.Tasks;
 using Falcon.Game2.UI;
+using Falcon.UniversalAircraft;
 using HarmonyLib;
 using UnityEngine.UI;
 using TCAMultiplayer.Core;
@@ -38,6 +39,17 @@ namespace TCAMultiplayer.Patches
         /// <summary>Called when the local player presses "End Sortie" in the pause menu.</summary>
         public static Action OnEndSortie;
 
+        /// <summary>
+        /// Called after a runway rearm dialog closes AND a rearm actually
+        /// happened (Rearm/Refuel clicked for a same-loadout restock/refuel,
+        /// the loadout selector was used, or the resulting loadout differs
+        /// from the one at dialog open). Arg = RearmResult.Loadout. NOT fired
+        /// on plain Resume/cancel: RearmResult carries no completed flag and
+        /// its Loadout is pre-seeded with the current loadout, so a non-empty
+        /// Loadout alone does not mean anything changed.
+        /// </summary>
+        public static Action<string> OnLoadoutRearmed;
+
         private static readonly FieldInfo PauseFinishBtn =
             AccessTools.Field(typeof(PauseMenu), "FinishMissionButton");
 
@@ -50,6 +62,33 @@ namespace TCAMultiplayer.Patches
         private static readonly FieldInfo RearmEndBtn =
             AccessTools.Field(typeof(RearmRefuelDialog), "EndSortieButton");
 
+        private static readonly FieldInfo RearmRefuelBtn =
+            AccessTools.Field(typeof(RearmRefuelDialog), "RearmRefuelButton");
+
+        private static readonly FieldInfo RearmSelectLoadoutBtn =
+            AccessTools.Field(typeof(RearmRefuelDialog), "SelectLoadoutButton");
+
+        // These bind private game UI fields by string name; a game update
+        // renaming one degrades sortie-end/rearm handling silently (all
+        // lookups are null-guarded). Surface that at startup so field drift
+        // is diagnosable from user logs instead.
+        static SortieEndPatch()
+        {
+            WarnIfUnresolved(PauseFinishBtn, nameof(PauseMenu), "FinishMissionButton");
+            WarnIfUnresolved(PauseExitGameBtn, nameof(PauseMenu), "ExitGameButton");
+            WarnIfUnresolved(PauseResumeBtn, nameof(PauseMenu), "ResumeButton");
+            WarnIfUnresolved(RearmEndBtn, nameof(RearmRefuelDialog), "EndSortieButton");
+            WarnIfUnresolved(RearmRefuelBtn, nameof(RearmRefuelDialog), "RearmRefuelButton");
+            WarnIfUnresolved(RearmSelectLoadoutBtn, nameof(RearmRefuelDialog), "SelectLoadoutButton");
+        }
+
+        private static void WarnIfUnresolved(FieldInfo field, string typeName, string fieldName)
+        {
+            if (field != null) return;
+            Log.Warning("SORTIE", $"{typeName}.{fieldName} not found — a game update " +
+                                  "likely renamed it; related sortie/rearm handling is degraded");
+        }
+
         [HarmonyPatch(typeof(PauseMenu), nameof(PauseMenu.ShowPauseMenu))]
         [HarmonyPostfix]
         static void PausePostfix(PauseMenu __instance, ref UniTask<PauseMenu.Result> __result)
@@ -60,11 +99,11 @@ namespace TCAMultiplayer.Patches
 
         [HarmonyPatch(typeof(RearmRefuelDialog), nameof(RearmRefuelDialog.RunLoadoutSelector))]
         [HarmonyPostfix]
-        static void RearmPostfix(RearmRefuelDialog __instance,
+        static void RearmPostfix(RearmRefuelDialog __instance, UniAircraft player,
             ref UniTask<RearmRefuelDialog.RearmResult> __result)
         {
             if (IsMultiplayerSession?.Invoke() != true) return;
-            __result = WrapRearm(__instance, __result);
+            __result = WrapRearm(__instance, player, __result);
         }
 
         private static async UniTask<PauseMenu.Result> WrapPause(
@@ -121,7 +160,8 @@ namespace TCAMultiplayer.Patches
         }
 
         private static async UniTask<RearmRefuelDialog.RearmResult> WrapRearm(
-            RearmRefuelDialog dialog, UniTask<RearmRefuelDialog.RearmResult> original)
+            RearmRefuelDialog dialog, UniAircraft player,
+            UniTask<RearmRefuelDialog.RearmResult> original)
         {
             bool host = IsHost?.Invoke() ?? false;
             bool canEnd = CanEndSortie?.Invoke() ?? false;
@@ -131,7 +171,59 @@ namespace TCAMultiplayer.Patches
             // "leave match" behaviour.
             SetButtonActive(RearmEndBtn, dialog, canEnd || host);
 
+            // RearmResult has no completed/cancelled flag and its Loadout is
+            // pre-seeded with the current loadout, so a non-empty Loadout on
+            // close does NOT imply a rearm happened (plain Resume also returns
+            // it). Detect real rearms instead:
+            //  - Rearm/Refuel click = same-loadout LoadLoadout (restocks
+            //    stores/pylons/fuel/ammo; does NOT repair destroyed parts),
+            //  - Select-Loadout click = LoadLoadout(selection) applied in-dialog,
+            //  - loadout name differing from the one at dialog open.
+            // The native postfix ran the dialog's synchronous setup already, so
+            // the buttons exist and carry their native listeners; ours piggyback
+            // and are dropped by the dialog's own RemoveAllListeners on close.
+            string initialLoadout = null;
+            try { initialLoadout = player != null ? player.Stores?.LastLoadoutName : null; }
+            catch { /* dialog can outlive the aircraft */ }
+            bool rearmApplied = false;
+            AddClickFlag(RearmRefuelBtn, dialog, () => rearmApplied = true);
+            AddClickFlag(RearmSelectLoadoutBtn, dialog, () => rearmApplied = true);
+
             var result = await original;
+
+            // The post-await block runs inside the game's own await of the
+            // dialog — an exception here (subscriber code in
+            // Plugin.HandleLocalLoadoutRearmed does hook refreshes + a network
+            // broadcast) would propagate into the native rearm flow and could
+            // break the pause menu. Contain it.
+            try
+            {
+                bool loadoutChanged = !string.IsNullOrEmpty(result.Loadout)
+                    && !string.Equals(result.Loadout, initialLoadout, StringComparison.Ordinal);
+
+                // Runway rearm restocked/refueled or picked a loadout locally —
+                // notify the session so remote clones can be re-armed to match.
+                // Skip when the sortie is ending: the aircraft despawns and the
+                // end-sortie/respawn flow re-announces the loadout on next spawn.
+                if (result.Action != RearmRefuelDialog.Action.EndSortie
+                    && (rearmApplied || loadoutChanged)
+                    && !string.IsNullOrEmpty(result.Loadout))
+                {
+                    Log.Info("SORTIE", $"Rearm completed (loadout='{result.Loadout}', " +
+                                       $"changed={loadoutChanged}, applied={rearmApplied})");
+                    OnLoadoutRearmed?.Invoke(result.Loadout);
+                }
+                else
+                {
+                    Log.Info("SORTIE", $"Rearm dialog closed without rearm " +
+                                       $"(action={result.Action}); no loadout sync");
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Warning("SORTIE", $"Rearm notify failed: {ex.Message}");
+            }
+
             if (result.Action != RearmRefuelDialog.Action.EndSortie) return result;
 
             result.Action = RearmRefuelDialog.Action.Resume;
@@ -160,6 +252,21 @@ namespace TCAMultiplayer.Patches
         {
             await UniTask.Yield(PlayerLoopTiming.Update);
             OnEndSortie?.Invoke();
+        }
+
+        /// <summary>
+        /// Piggyback a flag-setting listener on a native dialog button. The
+        /// dialog's own RemoveAllListeners on close drops it again, so the
+        /// hook never outlives the dialog run it was added for.
+        /// </summary>
+        private static void AddClickFlag(FieldInfo field, object target, Action onClick)
+        {
+            try
+            {
+                if (field?.GetValue(target) is Button btn && btn.gameObject != null)
+                    btn.onClick.AddListener(() => onClick());
+            }
+            catch { /* detection is best-effort; loadout diff still applies */ }
         }
 
         private static void SetButtonActive(FieldInfo field, object target, bool active)

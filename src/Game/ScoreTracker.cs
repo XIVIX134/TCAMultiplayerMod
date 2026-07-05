@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using UnityEngine;
 using TCAMultiplayer.Core;
 using TCAMultiplayer.Protocol;
+// Protocol also declares a wire-level MultiplayerTeam; scoring uses the Core enum.
+using MultiplayerTeam = TCAMultiplayer.Core.MultiplayerTeam;
 
 namespace TCAMultiplayer.Game
 {
@@ -13,7 +15,9 @@ namespace TCAMultiplayer.Game
     public class ScoreTracker : IDisposable
     {
         private const string Tag = "SCORE";
-        private const int MaxKillFeedEntries = 10;
+        // Feed HISTORY kept by the tracker (oldest-newest). Deliberately more
+        // than ScoreboardHUD.KillFeedVisibleSlots displays.
+        private const int KillFeedHistorySize = 10;
 
         private readonly GameSession _session;
         private readonly ConnectionManager _connection;
@@ -22,6 +26,10 @@ namespace TCAMultiplayer.Game
         private readonly HashSet<ulong> _legacyRecordedDeadVictims = new HashSet<ulong>();
         private readonly HashSet<DeathKey> _recordedDeathSequences = new HashSet<DeathKey>();
         private readonly Dictionary<ulong, ActiveDeath> _activeDeaths = new Dictionary<ulong, ActiveDeath>();
+        private readonly HashSet<uint> _creditedCampaignKills = new HashSet<uint>();
+        // Team kill tallies accumulate at credit time (not derived from the
+        // current roster) so a team keeps its kills after a member leaves.
+        private readonly Dictionary<MultiplayerTeam, int> _teamKills = new Dictionary<MultiplayerTeam, int>();
         private readonly Func<float> _timeProvider;
         private bool _disposed;
 
@@ -29,8 +37,35 @@ namespace TCAMultiplayer.Game
         public event Action OnScoresChanged;
         public event Action<KillConfirmPacket> OnKillConfirmed;
         public event Action<AircraftDestroyedPacket> OnDeathConfirmed;
+        public event Action<CampaignKillEvent> OnCampaignKillRecorded;
 
         public IReadOnlyList<KillFeedEntry> KillFeed => _killFeed;
+
+        /// <summary>
+        /// Total credited kills for a team (player and campaign entity kills).
+        /// Persists after a team member leaves; cleared by <see cref="ResetScores"/>.
+        /// </summary>
+        public int GetTeamKills(MultiplayerTeam team)
+        {
+            return _teamKills.TryGetValue(team, out int kills) ? kills : 0;
+        }
+
+        /// <summary>
+        /// Start index of the newest-N window into a kill feed stored oldest→newest.
+        /// Kept engine-free here so the HUD's window math is unit-testable.
+        /// </summary>
+        public static int GetKillFeedWindowStart(int feedCount, int visibleSlots)
+        {
+            if (feedCount <= 0) return 0;
+            if (visibleSlots <= 0) return feedCount;
+            return Math.Max(0, feedCount - visibleSlots);
+        }
+
+        private void CreditTeamKill(PlayerInfo killer)
+        {
+            if (killer == null || killer.Team == MultiplayerTeam.None) return;
+            _teamKills[killer.Team] = GetTeamKills(killer.Team) + 1;
+        }
 
         // ── Constructor ─────────────────────────────────────────────
 
@@ -97,6 +132,7 @@ namespace TCAMultiplayer.Game
             if (killer != null && !friendlyKill)
             {
                 killer.Kills++;
+                CreditTeamKill(killer);
                 Log.Info(Tag, $"Kill: {killer.PlayerName} (kills={killer.Kills})");
             }
 
@@ -121,6 +157,82 @@ namespace TCAMultiplayer.Game
                 AddKillFeedEntry(entry);
         }
 
+        /// <summary>
+        /// Credit a destroyed campaign AI/entity kill to a player. Host calls
+        /// this from native destruction (attributed via the fatal DamageSource);
+        /// clients reach it through the sentinel ScoreEvent broadcast. Each
+        /// campaign entity is credited at most once. Player-vs-player scoring
+        /// (including friendly-fire suppression) is untouched — campaign kills
+        /// never record a player death.
+        /// </summary>
+        /// <returns>True when the kill was newly credited.</returns>
+        public bool RecordCampaignEntityKill(ulong killerId, uint entityId, string victimName, string weaponName, byte targetTypeCode)
+        {
+            if (_disposed) return false;
+            if (killerId == 0 || entityId == 0)
+            {
+                Log.Warning(Tag, $"Invalid campaign kill killer={killerId} entity={entityId}, ignoring");
+                return false;
+            }
+
+            if (!_creditedCampaignKills.Add(entityId))
+            {
+                Log.Debug(Tag, $"Duplicate campaign kill for entity {entityId}, ignoring");
+                return false;
+            }
+
+            var killer = _session.GetPlayer(killerId);
+            if (killer == null)
+            {
+                // Keep the entity marked as handled: a killer who already left
+                // the session must not leave the entity open for a later,
+                // wrongly-attributed retransmit.
+                Log.Warning(Tag, $"Campaign kill names unknown killer {killerId} entity={entityId}, not credited");
+                return false;
+            }
+
+            killer.Kills++;
+            CreditTeamKill(killer);
+            string displayName = string.IsNullOrEmpty(victimName) ? "Ground target" : victimName;
+            Log.Info(Tag, $"Kill: {killer.PlayerName} destroyed {displayName} (kills={killer.Kills})");
+
+            AddKillFeedEntry(new KillFeedEntry
+            {
+                KillerId = killerId,
+                VictimId = ScoreEventPacket.CampaignVictimSentinelId,
+                DeathSequence = entityId,
+                HasKillCredit = true,
+                KillerName = killer.PlayerName ?? $"Player_{killerId}",
+                VictimName = displayName,
+                WeaponName = string.IsNullOrEmpty(weaponName) ? "Unknown" : weaponName,
+                Timestamp = _timeProvider()
+            });
+
+            OnCampaignKillRecorded?.Invoke(new CampaignKillEvent
+            {
+                KillerId = killerId,
+                EntityId = entityId,
+                VictimName = displayName,
+                WeaponName = weaponName,
+                TargetTypeCode = targetTypeCode
+            });
+            OnScoresChanged?.Invoke();
+
+            if (_session.IsHost)
+            {
+                BroadcastScoreEvent(new ScoreEventPacket
+                {
+                    VictimId = ScoreEventPacket.CampaignVictimSentinelId,
+                    KillerId = killerId,
+                    LifeId = entityId,
+                    WeaponName = weaponName,
+                    Reason = ScoreEventPacket.EncodeCampaignReason(targetTypeCode, displayName)
+                });
+            }
+
+            return true;
+        }
+
         public void RecordDeath(ulong victimId, string reason)
         {
             if (_disposed) return;
@@ -131,12 +243,20 @@ namespace TCAMultiplayer.Game
 
         private bool RecordDeathInternal(ulong victimId, bool logFeed, string reason = null, uint deathSequence = 0)
         {
+            // Native ejection semantics: the aircraft is lost (the life ends so
+            // respawn/re-sortie requests stay valid) but the pilot survives, so
+            // no death is counted.
+            bool isEjection = DeathReportPacket.IsEjectionReason(reason);
+
             var victim = _session.GetPlayer(victimId);
             if (victim != null)
             {
-                victim.Deaths++;
+                if (!isEjection)
+                    victim.Deaths++;
                 _session.EndPlayerLife(victimId);
-                Log.Info(Tag, $"Death: {victim.PlayerName} (deaths={victim.Deaths})");
+                Log.Info(Tag, isEjection
+                    ? $"Ejection: {victim.PlayerName} (aircraft lost, no death counted)"
+                    : $"Death: {victim.PlayerName} (deaths={victim.Deaths})");
             }
 
             if (!logFeed)
@@ -148,9 +268,9 @@ namespace TCAMultiplayer.Game
                 VictimId = victimId,
                 DeathSequence = deathSequence,
                 HasKillCredit = false,
-                KillerName = reason ?? "Environment",
+                KillerName = isEjection ? "Ejected" : reason ?? "Environment",
                 VictimName = victim?.PlayerName ?? $"Player_{victimId}",
-                WeaponName = "Destroyed",
+                WeaponName = isEjection ? "Ejection" : "Destroyed",
                 Timestamp = _timeProvider()
             };
 
@@ -161,7 +281,7 @@ namespace TCAMultiplayer.Game
         private void AddKillFeedEntry(KillFeedEntry entry)
         {
             _killFeed.Add(entry);
-            if (_killFeed.Count > MaxKillFeedEntries)
+            if (_killFeed.Count > KillFeedHistorySize)
                 _killFeed.RemoveAt(0);
             OnKillFeedUpdated?.Invoke(entry);
         }
@@ -282,9 +402,18 @@ namespace TCAMultiplayer.Game
             _legacyRecordedDeadVictims.Clear();
             _recordedDeathSequences.Clear();
             _activeDeaths.Clear();
+            _creditedCampaignKills.Clear();
+            _teamKills.Clear();
             _killFeed.Clear();
             OnScoresChanged?.Invoke();
             Log.Info(Tag, "Scores reset");
+        }
+
+        public void ResetCampaignKillDedupe()
+        {
+            if (_disposed) return;
+            _creditedCampaignKills.Clear();
+            Log.Debug(Tag, "Campaign kill dedupe reset");
         }
 
         // ── Inbound: host-authoritative score packets ────────────────
@@ -455,6 +584,11 @@ namespace TCAMultiplayer.Game
 
         private bool HandleScoreEventPacket(ScoreEventPacket packet)
         {
+            // Campaign AI/entity kills ride the existing ScoreEvent packet with a
+            // sentinel victim; they must branch before player-victim validation.
+            if (packet.VictimId == ScoreEventPacket.CampaignVictimSentinelId)
+                return HandleCampaignScoreEvent(packet);
+
             packet = NormalizeFriendlyScoreEvent(packet);
             if (!ValidateScoreEvent(packet))
                 return false;
@@ -524,6 +658,12 @@ namespace TCAMultiplayer.Game
 
             OnScoresChanged?.Invoke();
             return true;
+        }
+
+        private bool HandleCampaignScoreEvent(ScoreEventPacket packet)
+        {
+            ScoreEventPacket.TryDecodeCampaignReason(packet.Reason, out byte targetTypeCode, out string victimName);
+            return RecordCampaignEntityKill(packet.KillerId, packet.LifeId, victimName, packet.WeaponName, targetTypeCode);
         }
 
         private DeathReportPacket NormalizeFriendlyDeathReport(DeathReportPacket report)
@@ -786,9 +926,12 @@ namespace TCAMultiplayer.Game
             OnScoresChanged = null;
             OnKillConfirmed = null;
             OnDeathConfirmed = null;
+            OnCampaignKillRecorded = null;
             _legacyRecordedDeadVictims.Clear();
             _recordedDeathSequences.Clear();
             _activeDeaths.Clear();
+            _creditedCampaignKills.Clear();
+            _teamKills.Clear();
             _killFeed.Clear();
 
             Log.Info(Tag, "Disposed");
@@ -823,6 +966,20 @@ namespace TCAMultiplayer.Game
                 return (VictimId.GetHashCode() * 397) ^ DeathSequence.GetHashCode();
             }
         }
+    }
+
+    /// <summary>
+    /// A credited campaign AI/entity kill. TargetTypeCode is the numeric value
+    /// of the native Falcon.Targeting.TargetType (kept as a byte so this type
+    /// stays engine-free for tests); consumers cast it back for native kill logs.
+    /// </summary>
+    public struct CampaignKillEvent
+    {
+        public ulong KillerId;
+        public uint EntityId;
+        public string VictimName;
+        public string WeaponName;
+        public byte TargetTypeCode;
     }
 
     public struct ActiveDeath

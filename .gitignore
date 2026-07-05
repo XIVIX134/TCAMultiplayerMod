@@ -24,3 +24,7 @@ libs/*.dll
 
 # Private planning notes
 plans/AIRCRAFT_COLLISION_PLAN.md
+TinyCombatArena.7z
+
+# Recurring code-review workflow artifact
+review.diff

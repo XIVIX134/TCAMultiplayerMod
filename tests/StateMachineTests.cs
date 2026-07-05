@@ -554,8 +554,10 @@ namespace TCAMultiplayer.Tests
 
                 session.GameMode = MultiplayerGameMode.CampaignPvE;
                 Assert.IsTrue(session.ArePlayersOnSameTeam(1, 2));
+                // Campaign co-op: teammate kills earn no credit, but friendly
+                // damage is NOT suppressed (that stays a TeamDogfight rule).
                 Assert.IsFalse(session.ShouldSuppressFriendlyPlayerDamage(1, 2));
-                Assert.IsFalse(session.ShouldTreatPlayerKillAsFriendly(1, 2));
+                Assert.IsTrue(session.ShouldTreatPlayerKillAsFriendly(1, 2));
 
                 session.GameMode = MultiplayerGameMode.TeamDogfight;
 

@@ -17,7 +17,9 @@ namespace TCAMultiplayer.UI
     public class ScoreboardHUD : MonoBehaviour
     {
         private const string Tag = "SCOREBOARD";
-        private const int MaxKillFeedEntries = 6;
+        // VISIBLE feed slots on the HUD; ScoreTracker.KillFeedHistorySize
+        // stores more history than is displayed.
+        private const int KillFeedVisibleSlots = 6;
         private const float KillFeedFadeDuration = 8f;
         private const string Green = "#00FF40";
 
@@ -40,6 +42,9 @@ namespace TCAMultiplayer.UI
         private readonly List<KillFeedUIEntry> _killFeedEntries = new List<KillFeedUIEntry>();
         private GameObject _scoreboardPanel;
         private GameObject _scoreboardPlayerContainer;
+        private TextMeshProUGUI _scoreboardSubtitle;
+        private GameObject _teamSummaryGo;
+        private TextMeshProUGUI _teamSummaryText;
         private readonly List<ScoreboardRowUI> _scoreboardRows = new List<ScoreboardRowUI>();
         private bool _showFullScoreboard;
         private bool _uiBuilt;
@@ -71,7 +76,36 @@ namespace TCAMultiplayer.UI
             _scoresDirty = true;
         }
 
-        private void HandleKillFeedUpdated(KillFeedEntry entry) => _killFeedDirty = true;
+        private void HandleKillFeedUpdated(KillFeedEntry entry)
+        {
+            _killFeedDirty = true;
+            ShowNativeKillMessage(entry);
+        }
+
+        // Mirror kill lines into the game's own flight-message stack so kills
+        // read like native events while flying. The custom top-right feed stays
+        // as the persistent history / fallback when no native HUD is active.
+        private void ShowNativeKillMessage(KillFeedEntry entry)
+        {
+            if (entry.IsSystemMessage) return;
+            if (_session == null
+                || _session.StateMachine.CurrentState != GameState.InGame
+                || SuppressHud?.Invoke() == true)
+                return;
+
+            try
+            {
+                Falcon.Game2.UI.FlightMessages2.AddMessage(
+                    FormatKillFeedLine(entry, richText: false),
+                    Falcon.Game2.UI.FlightMessageType.Flight,
+                    Falcon.Game2.UI.FlightMessageSound.None,
+                    6f);
+            }
+            catch
+            {
+                // Native HUD not present (menus, tests); custom feed still renders.
+            }
+        }
 
         private void HandleScoresChanged() => _scoresDirty = true;
 
@@ -142,6 +176,9 @@ namespace TCAMultiplayer.UI
             _killFeedPanel = null;
             _scoreboardPanel = null;
             _scoreboardPlayerContainer = null;
+            _scoreboardSubtitle = null;
+            _teamSummaryGo = null;
+            _teamSummaryText = null;
             _killFeedEntries.Clear();
             _scoreboardRows.Clear();
             _lastCompactKills = -1;
@@ -211,7 +248,7 @@ namespace TCAMultiplayer.UI
             rect.anchorMax = new Vector2(1f, 1f);
             rect.pivot = new Vector2(1f, 1f);
             rect.anchoredPosition = new Vector2(-10f, -55f);
-            rect.sizeDelta = new Vector2(380f, MaxKillFeedEntries * 26f);
+            rect.sizeDelta = new Vector2(380f, KillFeedVisibleSlots * 26f);
             var layout = _killFeedPanel.AddComponent<VerticalLayoutGroup>();
             layout.spacing = 3f;
             layout.childControlHeight = false;
@@ -219,7 +256,7 @@ namespace TCAMultiplayer.UI
             layout.childForceExpandHeight = false;
             layout.childForceExpandWidth = true;
             layout.childAlignment = TextAnchor.UpperRight;
-            for (int i = 0; i < MaxKillFeedEntries; i++)
+            for (int i = 0; i < KillFeedVisibleSlots; i++)
             {
                 var entry = CreateKillFeedEntry(_killFeedPanel.transform);
                 entry.Root.SetActive(false);
@@ -281,18 +318,43 @@ namespace TCAMultiplayer.UI
             var titleGo = new GameObject("Title", typeof(RectTransform));
             titleGo.transform.SetParent(_scoreboardPanel.transform, false);
             var titleLe = titleGo.AddComponent<LayoutElement>();
-            titleLe.minHeight = 36f;
-            titleLe.preferredHeight = 36f;
+            titleLe.minHeight = 32f;
+            titleLe.preferredHeight = 32f;
             var titleTmp = titleGo.AddComponent<TextMeshProUGUI>();
             titleTmp.richText = true;
-            titleTmp.text = "SCOREBOARD >";
+            titleTmp.text = "SCOREBOARD";
             titleTmp.fontSize = 20f;
             titleTmp.fontStyle = FontStyles.Bold;
             titleTmp.alignment = TextAlignmentOptions.Center;
             titleTmp.color = UIFactory.AccentColor;
 
+            // Subtitle: game-mode label in the native muted style.
+            var subtitleGo = new GameObject("Subtitle", typeof(RectTransform));
+            subtitleGo.transform.SetParent(_scoreboardPanel.transform, false);
+            var subtitleLe = subtitleGo.AddComponent<LayoutElement>();
+            subtitleLe.minHeight = 18f;
+            subtitleLe.preferredHeight = 18f;
+            _scoreboardSubtitle = subtitleGo.AddComponent<TextMeshProUGUI>();
+            _scoreboardSubtitle.richText = true;
+            _scoreboardSubtitle.fontSize = 13f;
+            _scoreboardSubtitle.alignment = TextAlignmentOptions.Center;
+            _scoreboardSubtitle.color = UIFactory.MutedTextColor;
+
+            // Combined team-kills line (TeamDogfight / CampaignPvE only).
+            _teamSummaryGo = new GameObject("TeamSummary", typeof(RectTransform));
+            _teamSummaryGo.transform.SetParent(_scoreboardPanel.transform, false);
+            var summaryLe = _teamSummaryGo.AddComponent<LayoutElement>();
+            summaryLe.minHeight = 26f;
+            summaryLe.preferredHeight = 26f;
+            _teamSummaryText = _teamSummaryGo.AddComponent<TextMeshProUGUI>();
+            _teamSummaryText.richText = true;
+            _teamSummaryText.fontSize = 16f;
+            _teamSummaryText.alignment = TextAlignmentOptions.Center;
+            _teamSummaryText.color = UIFactory.AccentColor;
+            _teamSummaryGo.SetActive(false);
+
             // Header row
-            CreateScoreboardRow(_scoreboardPanel.transform, "Player", "Kills", "Deaths", isHeader: true);
+            CreateScoreboardRow(_scoreboardPanel.transform, "PILOT", "KILLS", "DEATHS", isHeader: true);
 
             // Player container
             _scoreboardPlayerContainer = new GameObject("Players", typeof(RectTransform));
@@ -429,7 +491,15 @@ namespace TCAMultiplayer.UI
             if (parent == null) return false;
 
             if (_compactHud == hud && _compactHudParent == parent && _compactPanel.transform.parent == parent)
+            {
+                // HideAll (menu suppression / respawn overlay) deactivates the
+                // panel without reparenting it, so this early-return path must
+                // reactivate the chips or the K/D counter stays hidden after
+                // the HUD comes back.
+                if (!_compactPanel.activeSelf)
+                    _compactPanel.SetActive(true);
                 return true;
+            }
 
             _compactHud = hud;
             _compactHudParent = parent;
@@ -597,12 +667,17 @@ namespace TCAMultiplayer.UI
         private void UpdateKillFeed()
         {
             var feed = _scoreTracker.KillFeed;
+            // The tracker stores oldest→newest and keeps more history than we
+            // display; render the newest window, not feed[0..N-1] (which showed
+            // stale entries once the feed exceeded the visible slot count).
+            int start = ScoreTracker.GetKillFeedWindowStart(feed.Count, _killFeedEntries.Count);
             for (int i = 0; i < _killFeedEntries.Count; i++)
             {
                 var uiEntry = _killFeedEntries[i];
-                if (i < feed.Count)
+                int feedIndex = start + i;
+                if (feedIndex < feed.Count)
                 {
-                    var data = feed[i];
+                    var data = feed[feedIndex];
                     float age = Time.time - data.Timestamp;
                     float alpha = Mathf.Clamp01(1f - (age / KillFeedFadeDuration));
                     uiEntry.Root.SetActive(alpha > 0.01f);
@@ -611,11 +686,7 @@ namespace TCAMultiplayer.UI
                     // Entry text is immutable once added to the feed; rebuild the
                     // strings (and TMP meshes) only when the feed itself changed.
                     if (_killFeedDirty)
-                    {
-                        uiEntry.Text.text = data.IsSystemMessage
-                            ? $"<color={Green}>{data.Message}</color>"
-                            : $"<color={Green}>{data.KillerName}</color> [{data.WeaponName}] <color={Green}>{data.VictimName}</color>";
-                    }
+                        uiEntry.Text.text = FormatKillFeedLine(data, richText: true);
                 }
                 else
                 {
@@ -623,6 +694,15 @@ namespace TCAMultiplayer.UI
                 }
             }
             _killFeedDirty = false;
+        }
+
+        private static string FormatKillFeedLine(KillFeedEntry data, bool richText)
+        {
+            if (data.IsSystemMessage)
+                return richText ? $"<color={Green}>{data.Message}</color>" : data.Message;
+            return richText
+                ? $"<color={Green}>{data.KillerName}</color> [{data.WeaponName}] <color={Green}>{data.VictimName}</color>"
+                : $"{data.KillerName} [{data.WeaponName}] {data.VictimName}";
         }
 
         private void UpdateFullScoreboard()
@@ -641,6 +721,7 @@ namespace TCAMultiplayer.UI
                 return;
             _scoresDirty = false;
             _nextScoreboardRefresh = Time.unscaledTime + ScoreboardRefreshInterval;
+            UpdateScoreboardHeader();
             var scores = _scoreTracker.GetSortedScoreboard();
             ulong localId = _session.LocalPeerId;
 
@@ -654,7 +735,7 @@ namespace TCAMultiplayer.UI
                     bool isLocal = s.PeerId == localId;
                     var rowGo = CreateScoreboardRow(
                         _scoreboardPlayerContainer.transform,
-                        isLocal ? $"<color={Green}>{s.PlayerName}</color>" : s.PlayerName,
+                        FormatPlayerName(s, isLocal),
                         s.Kills.ToString(), s.Deaths.ToString(),
                         isHeader: false, isLocal: isLocal);
                     _scoreboardRows.Add(new ScoreboardRowUI
@@ -675,10 +756,87 @@ namespace TCAMultiplayer.UI
                     var row = _scoreboardRows[i];
                     bool isLocal = s.PeerId == localId;
                     if (row.NameText != null)
-                        row.NameText.text = isLocal ? $"<color={Green}>{s.PlayerName}</color>" : s.PlayerName;
+                        row.NameText.text = FormatPlayerName(s, isLocal);
                     if (row.KillsText != null) row.KillsText.text = s.Kills.ToString();
                     if (row.DeathsText != null) row.DeathsText.text = s.Deaths.ToString();
                 }
+            }
+        }
+
+        private void UpdateScoreboardHeader()
+        {
+            if (_scoreboardSubtitle != null)
+                _scoreboardSubtitle.text = GetModeLabel();
+
+            bool showTeams = _session.IsTeamMode || _session.IsCampaignPvE;
+            if (_teamSummaryGo != null && _teamSummaryGo.activeSelf != showTeams)
+                _teamSummaryGo.SetActive(showTeams);
+            if (!showTeams || _teamSummaryText == null) return;
+
+            if (_session.IsCampaignPvE)
+            {
+                // Co-op: one combined tally reads better than per-team columns.
+                int total = 0;
+                for (int t = 1; t <= 4; t++)
+                    total += _scoreTracker.GetTeamKills((MultiplayerTeam)t);
+                _teamSummaryText.text = $"TEAM KILLS  <b>{total}</b>";
+                return;
+            }
+
+            var sb = new System.Text.StringBuilder();
+            for (int t = 1; t <= 4; t++)
+            {
+                var team = (MultiplayerTeam)t;
+                int kills = _scoreTracker.GetTeamKills(team);
+                if (kills == 0 && !TeamHasPlayers(team)) continue;
+                if (sb.Length > 0) sb.Append("      ");
+                sb.Append($"<color={GetTeamColorHex(team)}>TEAM {t}</color>  <b>{kills}</b>");
+            }
+            if (sb.Length == 0)
+                sb.Append("TEAM KILLS  <b>0</b>");
+            _teamSummaryText.text = sb.ToString();
+        }
+
+        private bool TeamHasPlayers(MultiplayerTeam team)
+        {
+            foreach (var kvp in _session.Players)
+            {
+                if (kvp.Value.Team == team) return true;
+            }
+            return false;
+        }
+
+        private string GetModeLabel()
+        {
+            switch (_session.GameMode)
+            {
+                case MultiplayerGameMode.TeamDogfight: return "TEAM DOGFIGHT";
+                case MultiplayerGameMode.CampaignPvE: return "CAMPAIGN CO-OP";
+                default: return "FREE FOR ALL";
+            }
+        }
+
+        private string FormatPlayerName(PlayerInfo s, bool isLocal)
+        {
+            string name = s.PlayerName ?? $"Player_{s.PeerId}";
+            if (isLocal)
+                return $"<color={Green}>{name}</color>";
+            if ((_session.IsTeamMode || _session.IsCampaignPvE) && s.Team != MultiplayerTeam.None)
+                return $"<color={GetTeamColorHex(s.Team)}>{name}</color>";
+            return name;
+        }
+
+        // Team1/Team2 mirror the native Blue/Red coalition reading; Team3/Team4
+        // are mod-only and get distinct-but-muted hues.
+        private static string GetTeamColorHex(MultiplayerTeam team)
+        {
+            switch (team)
+            {
+                case MultiplayerTeam.Team1: return "#40A0FF";
+                case MultiplayerTeam.Team2: return "#FF5045";
+                case MultiplayerTeam.Team3: return "#FFC840";
+                case MultiplayerTeam.Team4: return "#C080FF";
+                default: return "#FFFFFF";
             }
         }
 

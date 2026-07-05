@@ -34,6 +34,13 @@ namespace TCAMultiplayer.Combat
         private readonly Func<UniAircraft> _localAircraftProvider;
         private readonly ApplicationEventSequencer _damageSequencer = new ApplicationEventSequencer();
         private readonly ApplicationEventDedupCache _damageDedup = new ApplicationEventDedupCache();
+
+        // Local part-destruction sync: per-life dedupe + part membership
+        // (instance ids survive the native unparent-before-destroy race).
+        private readonly LocalPartDestructionTracker _partTracker = new LocalPartDestructionTracker();
+        private readonly List<WingDamage> _hookedParts = new List<WingDamage>();
+        private UniAircraft _hookedLocalAircraft;
+
         private float _lastForwardDiagnosticTime;
         private bool _disposed;
 
@@ -91,10 +98,18 @@ namespace TCAMultiplayer.Combat
                 Log.Warning(Tag, $"Rejected DamageDealt from peer {fromPeerId} for attacker {packet.AttackerId}");
                 return;
             }
-            if (_session.IsHost && fromPeerId != _session.LocalPeerId && packet.AttackerCampaignEntityId != 0)
+            // Clients may report player-origin (0) or non-player-origin
+            // (sentinel) damage, but only the host — the campaign damage
+            // authority — may name a concrete campaign entity as attacker.
+            if (_session.IsHost && fromPeerId != _session.LocalPeerId
+                && DamageAttributionPolicy.ShouldRejectClientCampaignAttacker(packet.AttackerCampaignEntityId))
             {
-                Log.Warning(Tag, $"Rejected DamageDealt from peer {fromPeerId} spoofing campaign attacker {packet.AttackerCampaignEntityId}");
-                return;
+                // Strip the disallowed attribution but keep the damage.
+                // Dropping the whole packet would desync hull state (not just
+                // scoring) for a buggy-but-honest client; the unattributed
+                // (sentinel) path already exists for receivers.
+                Log.Warning(Tag, $"Stripped campaign attacker {packet.AttackerCampaignEntityId} from peer {fromPeerId}; applying damage unattributed");
+                packet.AttackerCampaignEntityId = DamagePacket.NonPlayerAttackerCampaignEntityId;
             }
             if (packet.VictimId == 0 && packet.VictimCampaignEntityId == 0)
                 return;
@@ -301,7 +316,12 @@ namespace TCAMultiplayer.Combat
                 packet.WeaponName ?? "Unknown"
             );
 
-            if (isLocalVictim)
+            // Campaign AI/SAM damage is forwarded by the host (and non-player
+            // sentinel damage by any peer), so AttackerId is just the sender's
+            // peer id — remembering it would let the death fall back to
+            // "recent-remote-damage" and miscredit the kill to that peer.
+            // Only true player-origin damage feeds the recent-attacker memory.
+            if (DamageAttributionPolicy.ShouldSeedRecentAttacker(isLocalVictim, packet.AttackerCampaignEntityId))
                 OnRemoteDamageApplied?.Invoke(packet.AttackerId, packet.WeaponName);
 
             bool allowDestroy = allowDestroyOverride ?? isLocalVictim;
@@ -390,6 +410,12 @@ namespace TCAMultiplayer.Combat
 
         private Target ResolveAttackerTarget(DamagePacket packet)
         {
+            // Non-player origin (AI munition with unresolvable owner, SAM/AAA,
+            // environment): apply the damage with no source Target so the fatal
+            // DamageSource can never resolve to a player — matching native
+            // behavior where an ownerless weapon yields no kill credit.
+            if (DamageAttributionPolicy.IsNonPlayerAttacker(packet.AttackerCampaignEntityId))
+                return null;
             if (packet.AttackerCampaignEntityId != 0)
                 return _campaignEntities?.GetTarget(packet.AttackerCampaignEntityId);
             return ResolveAttackerTarget(packet.AttackerId);
@@ -422,28 +448,154 @@ namespace TCAMultiplayer.Combat
         // ── Part destruction sync ─────────────────────────────────────
 
         /// <summary>
-        /// Broadcast when one of OUR damageable parts is destroyed so every
-        /// peer shears the same part off their clone of us.
+        /// (Re)hook WingDamage destruction events on the local aircraft's
+        /// parts. Called every frame from Plugin.Update — no-ops while the
+        /// hooked aircraft is unchanged, resets and rehooks across respawns
+        /// and aircraft changes. The direct WingDamage hook is the primary
+        /// broadcast path: native DestroyWing (collision shears, cascades)
+        /// unparents the part before any Damageable event fires, so the
+        /// global fallback alone misses those losses.
+        /// </summary>
+        public void HookLocalAircraft(UniAircraft aircraft)
+        {
+            if (_disposed) return;
+
+            if (aircraft == null) // Unity overload: also true for destroyed
+            {
+                if (!ReferenceEquals(_hookedLocalAircraft, null))
+                    ResetLocalPartHooks();
+                return;
+            }
+            if (ReferenceEquals(aircraft, _hookedLocalAircraft)) return;
+            if (IsRemoteClone(aircraft))
+            {
+                // Hook-order edge: if a remote clone is ever presented as the
+                // "local" aircraft after a real local aircraft was hooked,
+                // drop the stale hooks instead of silently keeping them.
+                if (!ReferenceEquals(_hookedLocalAircraft, null))
+                    ResetLocalPartHooks();
+                return;
+            }
+
+            ResetLocalPartHooks();
+            _hookedLocalAircraft = aircraft;
+            foreach (var wing in aircraft.GetComponentsInChildren<WingDamage>(true))
+            {
+                if (wing == null) continue;
+                wing.OnWingDestroyedAction += HandleLocalWingDestroyed;
+                _hookedParts.Add(wing);
+                _partTracker.RegisterLocalPart(wing.gameObject.GetInstanceID());
+            }
+            Log.Info(Tag, $"Hooked {_hookedParts.Count} destructible parts on local aircraft");
+        }
+
+        /// <summary>
+        /// Drop all local part hooks and clear the per-life dedupe set.
+        /// Called on local aircraft change/despawn and on Dispose.
+        /// </summary>
+        public void ResetLocalPartHooks()
+        {
+            foreach (var wing in _hookedParts)
+            {
+                // Unity-destroyed wings already dropped their delegates
+                // natively (OnDestroy nulls OnWingDestroyedAction).
+                if (wing == null) continue;
+                try { wing.OnWingDestroyedAction -= HandleLocalWingDestroyed; }
+                catch { /* teardown must never throw */ }
+            }
+            _hookedParts.Clear();
+            _partTracker.Reset();
+            _hookedLocalAircraft = null;
+        }
+
+        /// <summary>
+        /// Force a reset + immediate re-hook of the current local aircraft's
+        /// destructible parts. Called after a completed runway rearm: native
+        /// rearm (LoadLoadout) restores stores/pylons/fuel/ammo on the SAME
+        /// UniAircraft instance — it does NOT repair destroyed WingDamage
+        /// parts — but HookLocalAircraft no-ops while the instance is
+        /// unchanged, so this realigns hooks and per-life dedupe entries with
+        /// the post-rearm part set instead of leaving them stale.
+        /// </summary>
+        public void RefreshLocalPartHooks()
+        {
+            if (_disposed) return;
+            var aircraft = _hookedLocalAircraft != null ? _hookedLocalAircraft : FindLocalAircraft();
+            ResetLocalPartHooks();
+            HookLocalAircraft(aircraft); // logs the re-hooked part count
+        }
+
+        /// <summary>Primary path: a hooked local part was destroyed.</summary>
+        private void HandleLocalWingDestroyed(WingDamage wing)
+        {
+            if (_disposed || !_connection.HasSession) return;
+
+            string partName;
+            int partId;
+            try
+            {
+                partName = wing != null ? wing.gameObject.name : null;
+                partId = wing != null ? wing.gameObject.GetInstanceID() : 0;
+            }
+            catch { partName = null; partId = 0; } // destroyed mid-callback
+            if (string.IsNullOrEmpty(partName)) return;
+
+            BroadcastLocalPartDestroyed(partName, partId, "wing-event");
+        }
+
+        /// <summary>
+        /// Fallback path: broadcast when one of OUR damageable parts is
+        /// destroyed so every peer shears the same part off their clone of us.
+        /// Membership check prefers the instance ids registered at hook time —
+        /// native WingDamage.DestroyWing unparents the part BEFORE this global
+        /// event fires, so transform.IsChildOf(aircraft) races. The hierarchy
+        /// check remains only for aircraft whose parts were never hooked.
         /// </summary>
         private void HandleAnythingDestroyed(DestroyedEvent evt)
         {
             if (_disposed || !_connection.HasSession) return;
             var destroyed = evt.Destroyed;
             if (destroyed == null) return;
-            if (destroyed.GetComponent<Falcon.Vehicles.WingDamage>() == null) return;
+            var wing = destroyed.GetComponent<WingDamage>();
+            if (wing == null) return;
 
-            var aircraft = _localAircraftProvider?.Invoke();
-            if (aircraft == null) return;
-            if (!destroyed.transform.IsChildOf(aircraft.transform)) return;
+            int partId = wing.gameObject.GetInstanceID();
+            bool isLocalPart = _partTracker.IsRegisteredLocalPart(partId);
+            if (!isLocalPart)
+            {
+                var aircraft = _localAircraftProvider?.Invoke();
+                if (aircraft == null) return;
+                if (!destroyed.transform.IsChildOf(aircraft.transform)) return;
+            }
+
+            BroadcastLocalPartDestroyed(destroyed.name, partId, "damageable-destroyed");
+        }
+
+        /// <summary>
+        /// Send PartDestroyed once per part per local life. Dedupe is keyed by
+        /// GameObject instance id (both broadcast paths see the same object),
+        /// so duplicate-NAMED parts each report their own loss — the wire
+        /// format stays name-only; receivers shear one still-attached
+        /// name-match per packet.
+        /// Caveat: callers that cannot resolve an instance id pass 0, which
+        /// degrades the tracker dedupe to once-per-NAME-per-life — two
+        /// same-named parts both dying in that degraded window yields only
+        /// one broadcast (low probability, but the receiver's part-count
+        /// convergence depends on both losses being sent).
+        /// </summary>
+        private void BroadcastLocalPartDestroyed(string partName, int partInstanceId, string source)
+        {
+            if (!_partTracker.TryMarkReported(partName, partInstanceId))
+                return; // both paths fire for one loss; only report once
 
             var packet = new PartDestroyedPacket
             {
                 VictimId = _session.LocalPeerId,
-                PartName = destroyed.name
+                PartName = partName
             };
             var payload = PacketSerializer.SerializePartDestroyed(packet);
             _connection.BroadcastReliable(PacketSerializer.Serialize(PacketType.PartDestroyed, payload));
-            Log.Info(Tag, $"Broadcast part destroyed: {destroyed.name}");
+            Log.Info(Tag, $"Broadcast part destroyed: {partName} ({source})");
         }
 
         /// <summary>Shear the named part off the victim's remote clone.</summary>
@@ -466,20 +618,65 @@ namespace TCAMultiplayer.Combat
             var aircraft = _remoteManager.GetAircraft(packet.VictimId);
             if (aircraft == null) return;
 
+            bool anyNameMatch = false;
+            bool sheared = false;
             foreach (var wing in aircraft.GetComponentsInChildren<Falcon.Vehicles.WingDamage>())
             {
                 if (wing == null || wing.gameObject.name != packet.PartName) continue;
+                anyNameMatch = true;
+
+                // Idempotent apply: duplicate packets (e.g. wing event + local
+                // fallback racing a life reset) or a part already sheared off
+                // locally must not spawn debris / drop engine mass twice.
+                // Duplicate-named parts: the wire format is name-only, so keep
+                // scanning past already-detached matches — each packet shears
+                // exactly one still-attached wing with that name. Caveat (live/
+                // audit): with duplicate names the enumeration order picks
+                // which twin detaches first, which may differ per peer; part
+                // COUNT still converges.
+                if (!IsWingStillAttached(aircraft, wing))
+                    continue;
+
                 try
                 {
                     wing.DestroyWing();
                     Log.Info(Tag, $"Sheared part '{packet.PartName}' off clone of peer {packet.VictimId}");
+                    sheared = true;
                 }
                 catch (Exception ex)
                 {
+                    // Keep scanning: with duplicate-named twins the first
+                    // match can throw mid-detach (already-detaching race)
+                    // while a second still-attached twin remains.
                     Log.Warning(Tag, $"Clone part destroy failed ({packet.PartName}): {ex.Message}");
+                    continue;
                 }
                 break;
             }
+
+            if (anyNameMatch && !sheared && Log.DebugEnabled)
+                Log.Debug(Tag, $"Part '{packet.PartName}' not sheared on clone of peer {packet.VictimId} (already detached or destroy failed); skipping");
+        }
+
+        /// <summary>
+        /// True while the wing (and its visual model) is still attached to the
+        /// aircraft hierarchy. Native DestroyWing unparents WingModel and would
+        /// no-op/red-flag on a second call, but the debris/engine side effects
+        /// of our own apply path must not run twice.
+        /// </summary>
+        private static bool IsWingStillAttached(UniAircraft aircraft, Falcon.Vehicles.WingDamage wing)
+        {
+            if (aircraft == null || wing == null) return false;
+
+            var wingTransform = wing.transform;
+            if (wingTransform == null
+                || wingTransform.parent == null
+                || !wingTransform.IsChildOf(aircraft.transform))
+                return false;
+
+            var model = wing.WingModel;
+            if (model == null) return false; // native DestroyWing no-ops without a model
+            return model.transform.IsChildOf(aircraft.transform);
         }
 
         private bool IsRemoteClone(UniAircraft aircraft)
@@ -493,6 +690,36 @@ namespace TCAMultiplayer.Combat
                     return true;
             }
             return false;
+        }
+
+        /// <summary>
+        /// True only when the damage source Target provably belongs to the
+        /// local player's own aircraft. Deliberately strict — no "assume
+        /// local" fallback scan: a null/Unity-destroyed source, a Target
+        /// without an aircraft parent (AI munition, SAM/AAA vehicle), or any
+        /// aircraft other than the local player's yields false. Matches the
+        /// native rule that kill credit requires a live, resolvable fatal
+        /// SourceTarget. Fire-and-forget munitions that outlive their shooter
+        /// still attribute: the shooter's hull is Damageable-destroyed but its
+        /// GameObject (and Target) survive through the detonation frame.
+        /// </summary>
+        private bool IsLocalPlayerOwnedSource(Target sourceTarget)
+        {
+            if (sourceTarget == null) // includes Unity-destroyed (fake-null)
+                return false;
+
+            var ownerAircraft = sourceTarget.GetComponentInParent<UniAircraft>();
+            if (ownerAircraft == null)
+                return false;
+
+            var providedAircraft = _localAircraftProvider?.Invoke();
+            if (providedAircraft != null)
+                return ReferenceEquals(ownerAircraft, providedAircraft);
+
+            var player = UniAircraft.Player;
+            return player != null
+                && !IsRemoteClone(player)
+                && ReferenceEquals(ownerAircraft, player);
         }
 
         private bool IsLocalAircraft(UniAircraft aircraft)
@@ -596,8 +823,18 @@ namespace TCAMultiplayer.Combat
                 ? DamageApplicationType.Explosion
                 : DamageApplicationType.Impact;
             byte weaponCategory = ResolveWeaponCategory(source, isExplosion);
+            // Attribution stamp: a resolved campaign entity id wins; otherwise
+            // only damage from the local player's own aircraft keeps player
+            // attribution. Everything else (AI munition carrying its own
+            // Target, destroyed/unregistered SAM or AAA, damage observed while
+            // the local player is dead or in briefing) is marked non-player so
+            // receivers apply it unattributed — locally simulated AI weapons
+            // must never be stamped as owned by the forwarding peer.
             uint attackerCampaignEntityId = 0;
             _campaignEntities?.TryResolveEntityId(source.SourceTarget, out attackerCampaignEntityId);
+            attackerCampaignEntityId = DamageAttributionPolicy.ResolveAttackerCampaignEntityId(
+                attackerCampaignEntityId,
+                IsLocalPlayerOwnedSource(source.SourceTarget));
             var eventId = _damageSequencer.Next(
                 _session.LocalPeerId,
                 localLifeId,
@@ -927,6 +1164,7 @@ namespace TCAMultiplayer.Combat
         public void Dispose()
         {
             if (_disposed) return;
+            ResetLocalPartHooks();
             _disposed = true;
 
             DamagePatch.OnCloneDamageBlocked -= OnCloneDamageBlocked;
@@ -970,13 +1208,30 @@ namespace TCAMultiplayer.Combat
                 return;
             _lastForwardDiagnosticTime = Time.time;
 
-            var hitCollider = source.HitCollider;
-            var sourceTarget = source.SourceTarget;
             Log.Info(
                 Tag,
                 $"Forward diag: victim={victimPeerId} damage={source.Damage} " +
                 $"weapon={source.Weapon ?? "Unknown"} kind={(isExplosion ? "explosion" : "impact")} " +
-                $"hitCollider={hitCollider?.name ?? "null"} sourceTarget={sourceTarget?.name ?? "null"}");
+                $"hitCollider={SafeObjectName(source.HitCollider)} sourceTarget={SafeObjectName(source.SourceTarget)}");
+        }
+
+        /// <summary>
+        /// Read a Unity object's name for logging without throwing. `?.name`
+        /// bypasses Unity's destroyed-object null overload, so a destroyed
+        /// collider/target raised NREs/MissingReferenceExceptions here.
+        /// </summary>
+        private static string SafeObjectName(UnityEngine.Object obj)
+        {
+            if (obj == null) // Unity overload: also true for destroyed objects
+                return "null";
+            try
+            {
+                return obj.name;
+            }
+            catch (Exception)
+            {
+                return "<destroyed>";
+            }
         }
     }
 }

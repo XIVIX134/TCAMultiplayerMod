@@ -205,7 +205,10 @@ namespace TCAMultiplayer.Core
 
         public bool ShouldTreatPlayerKillAsFriendly(ulong firstPeerId, ulong secondPeerId)
         {
-            return IsTeamMode && ArePlayersOnSameTeam(firstPeerId, secondPeerId);
+            // Campaign co-op teammates never earn credit for killing each other;
+            // damage suppression stays a TeamDogfight-only rule (see
+            // ShouldSuppressFriendlyPlayerDamage) so campaign damage flow is unchanged.
+            return (IsTeamMode || IsCampaignPvE) && ArePlayersOnSameTeam(firstPeerId, secondPeerId);
         }
 
         /// <summary>

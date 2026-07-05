@@ -1,5 +1,9 @@
 * text=auto
 
+# Sources are LF in-repo and in the working tree — stops the
+# "LF will be replaced by CRLF" warning spam on every touched file.
+*.cs text eol=lf
+
 *.bat text eol=crlf
 *.ps1 text eol=crlf
 *.sln text eol=crlf

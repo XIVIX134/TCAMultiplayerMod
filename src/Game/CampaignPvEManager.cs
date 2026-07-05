@@ -117,6 +117,7 @@ namespace TCAMultiplayer.Game
             BroadcastSnapshot(force: true);
         }
         public event Action<bool> OnMissionCompleted;
+        public event Action OnMissionStarted;
         public CampaignEntityStateManager EntityStateManager
         {
             get => _entityStateManager;
@@ -618,6 +619,8 @@ namespace TCAMultiplayer.Game
             MissionEvents.OnArenaFail = (Action<ArenaCompleteEvent>)Delegate.Combine(
                 MissionEvents.OnArenaFail,
                 new Action<ArenaCompleteEvent>(HandleArenaComplete));
+
+            OnMissionStarted?.Invoke();
         }
 
         /// <summary>
@@ -1693,6 +1696,31 @@ namespace TCAMultiplayer.Game
                 Log.Warning(Tag, $"Campaign attrition display shutdown failed: {ex}");
             }
 
+            // Native components (e.g. ArenaAttritionDisplay) subscribe instance
+            // handlers to the static MissionEvents delegates and can be destroyed
+            // between mission restarts while still subscribed — the destroyed-object
+            // `!= null` guard above intentionally skips their Shutdown(), leaving
+            // the stale subscription behind. When the restarted mission's
+            // ArenaMissionRuntime.ApplyTicketDamageFromDestruction later invokes
+            // OnArenaAttrition, the stale handler throws MissingReferenceException
+            // (surfaced as "native ticket damage failed: Exception has been thrown
+            // by the target of an invocation.") and can block ticket-based mission
+            // completion. Scrub destroyed subscribers here: TeardownRuntimeOnly
+            // also runs at the top of InitializeArenaRuntime, i.e. right before
+            // the next mission's first attrition event.
+            try
+            {
+                int removed = MissionEventCleanup.RemoveDestroyedSubscribers(
+                    typeof(MissionEvents),
+                    (field, error) => Log.Warning(Tag, $"MissionEvents cleanup skipped {field}: {error}"));
+                if (removed > 0)
+                    Log.Info(Tag, $"Removed {removed} destroyed MissionEvents subscriber(s) before mission (re)start");
+            }
+            catch (Exception ex)
+            {
+                Log.Warning(Tag, $"MissionEvents stale-subscriber cleanup failed: {ex.Message}");
+            }
+
             try
             {
                 _runtime?.FinishRunning();
@@ -1839,6 +1867,7 @@ namespace TCAMultiplayer.Game
             _router.Unregister(PacketType.CampaignStrategicTargetEvent, HandleStrategicTargetEventRaw);
             _router.Unregister(PacketType.CampaignMissionComplete, HandleMissionCompleteRaw);
             _router.Unregister(PacketType.CampaignEntityState, HandleEntityStateRaw);
+            OnMissionStarted = null;
             OnMissionCompleted = null;
 
             if (_arenaSceneLoaded)
@@ -1864,5 +1893,108 @@ namespace TCAMultiplayer.Game
                 Log.Warning(Tag, $"Failed to unload Arena scene: {ex}");
             }
         }
+    }
+
+    /// <summary>
+    /// Removes stale subscribers from native static mission-event delegate fields
+    /// (Falcon.Game2.MissionEvents). Native MonoBehaviours such as
+    /// ArenaAttritionDisplay subscribe instance handlers to those static delegates
+    /// and can be destroyed between Campaign PvE mission restarts while still
+    /// subscribed; invoking them later throws MissingReferenceException (surfaced
+    /// as TargetInvocationException from reflection callers like
+    /// ArenaMissionRuntimePatch). The delegate-filtering core is pure so it can be
+    /// unit tested without a Unity runtime.
+    /// </summary>
+    public static class MissionEventCleanup
+    {
+        /// <summary>
+        /// Pure core: returns <paramref name="source"/> without the invocations
+        /// whose Target matches <paramref name="isStale"/>. Static-method
+        /// subscribers (Target == null) are always kept. Returns the original
+        /// delegate instance when nothing was removed, and null when every
+        /// invocation was stale.
+        /// </summary>
+        public static Delegate RemoveStaleInvocations(Delegate source, Func<object, bool> isStale)
+        {
+            if (source == null || isStale == null)
+                return source;
+
+            Delegate result = source;
+            foreach (var invocation in source.GetInvocationList())
+            {
+                object target = invocation.Target;
+                if (target != null && isStale(target))
+                    result = Delegate.Remove(result, invocation);
+            }
+            return result;
+        }
+
+        /// <summary>
+        /// True when the delegate target is a UnityEngine.Object whose native half
+        /// has been destroyed (Unity's overloaded == reports destroyed objects as
+        /// null while the managed wrapper is still reachable from the delegate).
+        /// </summary>
+        public static bool IsDestroyedUnityObject(object target)
+            => target is UnityEngine.Object unityObject && unityObject == null;
+
+        /// <summary>
+        /// Scrubs every static delegate field of <paramref name="eventsType"/>
+        /// (covers OnArenaAttrition plus all other mission-event delegates without
+        /// hard-coding field names). Reflection-only and defensive: no-ops when
+        /// the type is null or has no delegate fields, and a failure on one field
+        /// never stops the rest. Returns the number of invocations removed.
+        /// </summary>
+        public static int RemoveStaleSubscribers(Type eventsType, Func<object, bool> isStale,
+            Action<string, string> onFieldError = null)
+        {
+            if (eventsType == null || isStale == null)
+                return 0;
+
+            FieldInfo[] fields;
+            try
+            {
+                fields = eventsType.GetFields(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+            }
+            catch (Exception ex)
+            {
+                onFieldError?.Invoke(eventsType.Name, ex.Message);
+                return 0;
+            }
+
+            int removed = 0;
+            foreach (var field in fields)
+            {
+                if (!typeof(Delegate).IsAssignableFrom(field.FieldType))
+                    continue;
+                try
+                {
+                    var current = (Delegate)field.GetValue(null);
+                    if (current == null)
+                        continue;
+                    var cleaned = RemoveStaleInvocations(current, isStale);
+                    if (ReferenceEquals(cleaned, current))
+                        continue;
+                    removed += current.GetInvocationList().Length
+                        - (cleaned?.GetInvocationList().Length ?? 0);
+                    // Reflection write to a static delegate field is fine on
+                    // Mono (BepInEx/Falcon today) but would silently no-op or
+                    // throw under IL2CPP — revisit if the game ever switches
+                    // scripting backends.
+                    field.SetValue(null, cleaned);
+                }
+                catch (Exception ex)
+                {
+                    onFieldError?.Invoke(field.Name, ex.Message);
+                }
+            }
+            return removed;
+        }
+
+        /// <summary>
+        /// Convenience wrapper: removes subscribers whose target is a destroyed
+        /// UnityEngine.Object from every static delegate field of the given type.
+        /// </summary>
+        public static int RemoveDestroyedSubscribers(Type eventsType, Action<string, string> onFieldError = null)
+            => RemoveStaleSubscribers(eventsType, IsDestroyedUnityObject, onFieldError);
     }
 }

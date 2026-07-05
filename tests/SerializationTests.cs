@@ -1199,6 +1199,104 @@ namespace TCAMultiplayer.Tests
         }
 
         [Test]
+        public void ScoreEvent_CampaignSentinel_Roundtrip()
+        {
+            var original = new ScoreEventPacket
+            {
+                VictimId = ScoreEventPacket.CampaignVictimSentinelId,
+                KillerId = 3,
+                LifeId = 77,   // campaign entity id rides LifeId
+                WeaponName = "AGM-65",
+                Reason = ScoreEventPacket.EncodeCampaignReason(12, "SA-8 Gecko")
+            };
+
+            byte[] data = PacketSerializer.SerializeScoreEvent(original);
+            var result = PacketSerializer.DeserializeScoreEvent(data);
+
+            Assert.AreEqual(ScoreEventPacket.CampaignVictimSentinelId, result.VictimId);
+            Assert.AreEqual(3UL, result.KillerId);
+            Assert.AreEqual(77u, result.LifeId);
+            Assert.AreEqual("AGM-65", result.WeaponName);
+
+            Assert.IsTrue(ScoreEventPacket.TryDecodeCampaignReason(result.Reason, out byte typeCode, out string victimName));
+            Assert.AreEqual((byte)12, typeCode);
+            Assert.AreEqual("SA-8 Gecko", victimName);
+        }
+
+        [Test]
+        public void CampaignReason_Roundtrip()
+        {
+            string encoded = ScoreEventPacket.EncodeCampaignReason(7, "T-55");
+            Assert.AreEqual("7:T-55", encoded);
+
+            Assert.IsTrue(ScoreEventPacket.TryDecodeCampaignReason(encoded, out byte typeCode, out string victimName));
+            Assert.AreEqual((byte)7, typeCode);
+            Assert.AreEqual("T-55", victimName);
+        }
+
+        [Test]
+        public void CampaignReason_NameWithColons_Roundtrip()
+        {
+            string encoded = ScoreEventPacket.EncodeCampaignReason(5, "Convoy: Alpha: Bravo");
+
+            Assert.IsTrue(ScoreEventPacket.TryDecodeCampaignReason(encoded, out byte typeCode, out string victimName));
+            Assert.AreEqual((byte)5, typeCode);
+            Assert.AreEqual("Convoy: Alpha: Bravo", victimName);
+        }
+
+        [Test]
+        public void CampaignReason_NullOrEmptyName_Roundtrip()
+        {
+            Assert.AreEqual("7:", ScoreEventPacket.EncodeCampaignReason(7, null));
+
+            Assert.IsTrue(ScoreEventPacket.TryDecodeCampaignReason("7:", out byte typeCode, out string victimName));
+            Assert.AreEqual((byte)7, typeCode);
+            Assert.AreEqual(string.Empty, victimName);
+
+            // Type code zero is a legal encoded value (TargetType.None).
+            Assert.IsTrue(ScoreEventPacket.TryDecodeCampaignReason("0:Ground target", out typeCode, out victimName));
+            Assert.AreEqual((byte)0, typeCode);
+            Assert.AreEqual("Ground target", victimName);
+        }
+
+        [Test]
+        public void CampaignReason_MalformedInputs_DegradeGracefully()
+        {
+            // Null / empty: decode fails, name degrades to empty string.
+            Assert.IsFalse(ScoreEventPacket.TryDecodeCampaignReason(null, out byte typeCode, out string victimName));
+            Assert.AreEqual((byte)0, typeCode);
+            Assert.AreEqual(string.Empty, victimName);
+
+            Assert.IsFalse(ScoreEventPacket.TryDecodeCampaignReason("", out typeCode, out victimName));
+            Assert.AreEqual((byte)0, typeCode);
+            Assert.AreEqual(string.Empty, victimName);
+
+            // No colon: whole string becomes the victim name with type code 0.
+            Assert.IsFalse(ScoreEventPacket.TryDecodeCampaignReason("recent-remote-damage", out typeCode, out victimName));
+            Assert.AreEqual((byte)0, typeCode);
+            Assert.AreEqual("recent-remote-damage", victimName);
+
+            // Leading colon: empty type segment is rejected, name preserved.
+            Assert.IsFalse(ScoreEventPacket.TryDecodeCampaignReason(":Tank", out typeCode, out victimName));
+            Assert.AreEqual((byte)0, typeCode);
+            Assert.AreEqual(":Tank", victimName);
+
+            // Non-numeric type code.
+            Assert.IsFalse(ScoreEventPacket.TryDecodeCampaignReason("abc:def", out typeCode, out victimName));
+            Assert.AreEqual((byte)0, typeCode);
+            Assert.AreEqual("abc:def", victimName);
+
+            // Out-of-range type codes (byte overflow / negative).
+            Assert.IsFalse(ScoreEventPacket.TryDecodeCampaignReason("999:Tank", out typeCode, out victimName));
+            Assert.AreEqual((byte)0, typeCode);
+            Assert.AreEqual("999:Tank", victimName);
+
+            Assert.IsFalse(ScoreEventPacket.TryDecodeCampaignReason("-1:Tank", out typeCode, out victimName));
+            Assert.AreEqual((byte)0, typeCode);
+            Assert.AreEqual("-1:Tank", victimName);
+        }
+
+        [Test]
         public void BombDrop_Roundtrip()
         {
             var original = new BombDropPacket

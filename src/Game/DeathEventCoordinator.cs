@@ -77,9 +77,11 @@ namespace TCAMultiplayer.Game
             if (_disposed) return;
             if (!IsLocalAircraft(aircraft)) return;
 
+            // Capture the damage snapshot NOW — the aircraft may be gone after
+            // the defer (FinalDestroyAircraft destroys the GameObject).
             var damageable = aircraft.Damage ?? aircraft.GetComponentInChildren<Damageable>();
             var damage = damageable != null ? damageable.MostRecentDamage : default(DamageSource);
-            ReportLocalAircraftDeath(aircraft, damageable, damage, "critical");
+            ClassifyAndReportDeferred(aircraft, damageable, damage, "critical", finalDestroyEvent: false).Forget();
         }
 
         private void HandleAnythingDestroyed(DestroyedEvent evt)
@@ -95,7 +97,76 @@ namespace TCAMultiplayer.Game
             if (!IsLocalAircraft(aircraft)) return;
             if (!IsPrimaryAircraftDamageable(aircraft, destroyed)) return;
 
-            ReportLocalAircraftDeath(aircraft, destroyed, evt.DamageSource, "final-destroy");
+            ClassifyAndReportDeferred(aircraft, destroyed, evt.DamageSource, "final-destroy", finalDestroyEvent: true).Forget();
+        }
+
+        /// <summary>
+        /// Native OnAircraftDestroyed fires for the critical burn, the final
+        /// destruction, AND EjectPilots() — which raises the event before
+        /// setting ArePilotsEjected (same problem ExplosionSyncSystem solves).
+        /// Defer one frame so the native call stack unwinds, then classify:
+        /// ejection is aircraft loss without a pilot death, critical burn waits
+        /// for a later event, and only a real death produces a death report.
+        /// </summary>
+        private async Cysharp.Threading.Tasks.UniTaskVoid ClassifyAndReportDeferred(
+            UniAircraft aircraft,
+            Damageable damageable,
+            DamageSource damage,
+            string nativePhase,
+            bool finalDestroyEvent)
+        {
+            await Cysharp.Threading.Tasks.UniTask.Yield();
+            if (_disposed) return;
+
+            // Unity-alive checks: after FinalDestroyAircraft the reference
+            // compares null even though it still works for dedup bookkeeping.
+            bool aircraftAlive = aircraft != null;
+            bool pilotsEjected = aircraftAlive && aircraft.ArePilotsEjected;
+            bool hullDestroyed = !aircraftAlive
+                || aircraft.Damage == null
+                || aircraft.Damage.IsDestroyed;
+
+            switch (DeathClassifier.Classify(pilotsEjected, aircraftAlive, hullDestroyed, finalDestroyEvent))
+            {
+                case AircraftLossKind.Ejection:
+                    ReportLocalEjection(aircraft, damageable, nativePhase);
+                    break;
+                case AircraftLossKind.Undetermined:
+                    Log.Debug(Tag, $"Critical burn (phase={nativePhase}) — deferring death classification");
+                    break;
+                default:
+                    ReportLocalAircraftDeath(aircraft, damageable, damage, nativePhase);
+                    break;
+            }
+        }
+
+        /// <summary>
+        /// Ejection: report the aircraft loss so the host ends this life (the
+        /// re-sortie/respawn request stays valid) without a death counter,
+        /// kill credit, or campaign pilot cost. The dedup marks also swallow
+        /// the pilotless husk's eventual crash events.
+        /// </summary>
+        private void ReportLocalEjection(UniAircraft aircraft, Damageable damageable, string nativePhase)
+        {
+            if (aircraft is null) return;
+            if (ReferenceEquals(aircraft, _lastReportedAircraft)) return;
+            if (damageable != null && ReferenceEquals(damageable, _lastReportedDamageable)) return;
+
+            _lastReportedAircraft = aircraft;
+            if (damageable != null)
+                _lastReportedDamageable = damageable;
+
+            var report = new DeathReportPacket
+            {
+                VictimId = _session.LocalPeerId,
+                KillerId = 0,
+                LifeId = _lifeIdProvider(),
+                WeaponName = "Ejection",
+                Reason = DeathReportPacket.ReasonEjected
+            };
+
+            Log.Info(Tag, $"Native ejection: phase={nativePhase} victim={report.VictimId} life={report.LifeId} — aircraft lost, pilot survives");
+            _deathReporter(report);
         }
 
         private void ReportLocalAircraftDeath(
@@ -104,7 +175,10 @@ namespace TCAMultiplayer.Game
             DamageSource damage,
             string nativePhase)
         {
-            if (aircraft == null) return;
+            // Reference-null check: a fully destroyed aircraft is Unity-fake-null
+            // by the time the deferred classification runs, but its death must
+            // still be reported (dedup below also works on the raw reference).
+            if (aircraft is null) return;
             if (ReferenceEquals(aircraft, _lastReportedAircraft)) return;
             if (damageable != null && ReferenceEquals(damageable, _lastReportedDamageable)) return;
 

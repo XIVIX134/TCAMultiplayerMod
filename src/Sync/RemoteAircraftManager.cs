@@ -143,6 +143,22 @@ namespace TCAMultiplayer.Sync
         }
 
         /// <summary>
+        /// Re-arm an already-spawned remote clone in place (runway rearm sync).
+        /// Initial spawns read PlayerInfo.SelectedLoadout themselves; this is
+        /// for rearms that arrive while the clone is already flying, including
+        /// same-loadout restocks (the name may be unchanged but stores refill).
+        /// </summary>
+        public void ApplyLoadoutToSpawnedPeer(ulong peerId, string loadoutName)
+        {
+            if (_disposed || string.IsNullOrEmpty(loadoutName)) return;
+            if (!_peers.TryGetValue(peerId, out var peer)) return;
+            if (!peer.IsSpawned || peer.Aircraft == null) return;
+
+            _spawner.ApplyLoadout(peerId, loadoutName);
+            Log.Info(Tag, $"Re-armed remote clone of peer {peerId} with loadout '{loadoutName}'");
+        }
+
+        /// <summary>
         /// Picks the aircraft type for a newly seen peer. State packets only
         /// carry the type periodically (compact wire format), so fall back to
         /// the lobby-synced selection before the hardcoded default.
