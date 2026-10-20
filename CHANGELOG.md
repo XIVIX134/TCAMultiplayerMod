@@ -8,43 +8,24 @@ All notable changes to TCAMP are tracked here.
 
 ## v0.4.2 preview - 2026-10-20
 
-### Requirements
-
-- **For Tiny Combat Arena 0.18.2.1T only: Steam's `testers` branch, build 25143682.** Other game builds are rejected before multiplayer patches load.
-- Based on [v0.4.1](https://github.com/XIVIX134/TCAMultiplayerMod/releases/tag/v0.4.1), with dogfight and campaign co-op as the available multiplayer modes.
-- **Every player must install this updated preview.** Network revision `0.4.2-preview/2` is incompatible with the initial preview and older releases.
-
 ### Added
 
-- SA-2 support in campaign co-op: radar locks appear on client RWR, launcher ammunition and reloads stay synchronized, and sites show their ground decoration.
-- Campaign missiles follow the host's trajectory and target changes on clients, including booster separation, motor stages, and their final destruction position.
+- **Support for Tiny Combat Arena 0.18.2.1T (Steam testers build).** Everyone in the lobby must use this game version and the updated preview.
+- **SA-2 sites in campaign co-op** — radar warnings, launcher reloads, missile booster stages, and site visuals now stay in sync between players.
 
 ### Changed
 
-- New dogfight sessions default to the new Sand Island. Campaign missions retain their authored maps.
-- Updated missile and bomb callbacks for the tester game's API.
-- The in-game version is `0.4.2 preview`; the release tag and package version are `v0.4.2-preview` and `0.4.2-preview`.
-- Stable-release update checks are disabled in this tester-only preview.
+- New dogfight sessions now default to the new Sand Island.
+- Campaign missiles follow the same flight path and target changes on other players' screens.
+- Automatic update checks are disabled for this preview.
 
 ### Fixed
 
-- Campaign missiles retain their actual launcher or aircraft identity instead of being attributed to the hosting player.
-- Missiles can correctly target the host player, switch targets, and lose guidance when their radar is destroyed.
-- Fixed the tester game's radar-only target-loss cleanup path during hosted campaigns. Missiles wait for their native arming time before self-destructing.
-- Prevented duplicate campaign missile explosion effects and late launch packets recreating terminated missiles.
-- Rejected client attempts to claim ownership of campaign launchers.
-
-### Validation and scope
-
-- **496 automated tests passed.** Live checks used two simultaneous game instances on one PC over direct UDP.
-- Tested dogfight and campaign startup, player missile/bomb synchronization, and a native seven-unit SA-2 site: acquisition, the two-missile limit, retargeting, arming-safe target loss, reloads, radar destruction, RWR, motor stages, and site visuals.
-- Native V-750 damage packets reached the client with the launcher's identity. Test aircraft were invincible to keep the scenario running; this did not verify a final pilot kill.
-- Three or more players, separate computers, Internet/Steam P2P, full campaign progression, and third-party content compatibility have not been tested.
-- Instant Action strike co-op is not included. The base game's documented chaff and AI-versus-SA-2 issues remain.
-
-### Installation
-
-Install BepInEx, then extract `TCAMP-v0.4.2-preview-plugin.zip` into the matching game folder, replacing `BepInEx/plugins/TCAMP.dll`. The attached `.dll.sha256` file verifies that DLL. The package includes no game files or mod loader.
+- Fixed missile and bomb synchronization with the updated game.
+- Fixed SAM missiles failing to track the host player or update their target correctly on other players' screens.
+- SAM missiles now lose guidance when their radar is destroyed and self-destruct after losing their target, once armed.
+- Fixed incorrect shooter attribution for campaign missiles.
+- Fixed duplicate campaign missile explosions and missiles reappearing after being destroyed.
 
 ## v0.4.1 - 2026-07-06
 
