@@ -96,8 +96,7 @@ namespace TCAMultiplayer.Combat
                 _lastSentTrackingStates[networkKey] = targetId != 0 && missile.HasSeeker && missile.Seeker.IsTracking;
                 int cUid = unityId;
                 var capturedKey = networkKey;
-                var capturedMissile = missile;
-                missile.OnDestroyed += () => OnLocalMissileDestroyed(capturedMissile, cUid, capturedKey);
+                missile.OnDestroyed += destroyed => OnLocalMissileDestroyed(destroyed, cUid, capturedKey);
                 Log.Info(Tag, $"Local launch: netId={networkId} type={GetMissileTypeName(missile)} " +
                               $"targetId={targetId} missileTarget={missile.Target?.name ?? "null"} " +
                               $"seekerTarget={missile.Seeker?.Target?.name ?? "null"}");
@@ -334,7 +333,7 @@ namespace TCAMultiplayer.Combat
             _remoteMissileInstanceIds.Add(missile.GetInstanceID());
             _remoteMissileLastUpdate[key] = Time.time;
             _lastRemoteMotorStates[key] = true;
-            missile.OnDestroyed += () => OnRemoteMissileDestroyed(key);
+            missile.OnDestroyed += _ => OnRemoteMissileDestroyed(key);
             RefreshLocalThreatWarningIfTargetingLocal(packet.TargetId);
             Log.Info(Tag, $"Spawned remote missile: key={key} type={packet.MissileType} " +
                           $"shooter={packet.ShooterId} target={packet.TargetId} " +

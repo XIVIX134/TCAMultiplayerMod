@@ -36,7 +36,7 @@ namespace TCAMultiplayer.Core
         }
 
         // ── Lobby settings ──────────────────────────────────────────────
-        public string MapName { get; set; } = "ActionIsland";
+        public string MapName { get; set; } = "ActionIsland2";
         public string HostName { get; set; } = "Host";
         public LobbySpawnType SpawnType { get; set; } = LobbySpawnType.Runway;
         public TimeOfDaySetting TimeOfDay { get; set; } = TimeOfDaySetting.Morning;

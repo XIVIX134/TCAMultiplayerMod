@@ -307,8 +307,8 @@ namespace TCAMultiplayer.Verification
             // ✅ IsLaunched — public get, private set
             bool isLaunched = m.IsLaunched;
 
-            // ✅ OnDestroyed — public field (Action, not event)
-            Action onDestroyed = m.OnDestroyed;
+            // ✅ OnDestroyed — public field (Action<Munition>, not event) in 0.18.2.1T
+            Action<Munition> onDestroyed = m.OnDestroyed;
         }
 
         // =====================================================================

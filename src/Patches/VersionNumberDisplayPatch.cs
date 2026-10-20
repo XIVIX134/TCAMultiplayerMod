@@ -38,7 +38,7 @@ namespace TCAMultiplayer.Patches
                 if (rect != null && rect.sizeDelta.x > 0f && rect.sizeDelta.x < 300f)
                     rect.sizeDelta = new Vector2(300f, rect.sizeDelta.y);
 
-                ___versionText.text = $"{gameVersion.TrimEnd()}  {ModVersionPrefix} {PluginMetadata.Version}";
+                ___versionText.text = $"{gameVersion.TrimEnd()}  {ModVersionPrefix} {PluginMetadata.DisplayVersion}";
                 Log.Info("MENU", $"Injected TCAMP version into native version label: {PluginMetadata.Version}");
             }
             catch (Exception ex)

@@ -28,7 +28,7 @@ namespace TCAMultiplayer
     /// BepInEx plugin entry point. ONLY bootstraps and wires components.
     /// No business logic — just creation and disposal.
     /// </summary>
-    [BepInPlugin(PluginMetadata.Guid, PluginMetadata.Name, PluginMetadata.Version)]
+    [BepInPlugin(PluginMetadata.Guid, PluginMetadata.Name, PluginMetadata.LoaderVersion)]
     public class Plugin : BaseUnityPlugin
     {
         private const string Tag = "PLUGIN";
@@ -38,11 +38,21 @@ namespace TCAMultiplayer
         private void Awake()
         {
             Log.Init(Logger);
+            var gameModuleId = typeof(UniAircraft).Assembly.ManifestModule.ModuleVersionId;
+            if (!PluginMetadata.SupportsGameBuild(Application.version, gameModuleId))
+            {
+                Log.Error(Tag, $"TCAMP v{PluginMetadata.DisplayVersion} requires Tiny Combat Arena " +
+                    $"{PluginMetadata.SupportedGameVersion} testers build {PluginMetadata.SupportedSteamBuild}. " +
+                    $"Found {Application.version}, module {gameModuleId}. Multiplayer disabled.");
+                enabled = false;
+                return;
+            }
+            Log.Info(Tag, $"Verified tester build {Application.version} / Steam {PluginMetadata.SupportedSteamBuild}");
             ModConfig.Bind(Config);
             // Debug logging stays on by default (VerboseAll defaults true);
             // only an explicit VerboseAll=false in the config disables it.
             Log.DebugEnabled = ModConfig.VerboseAll?.Value ?? true;
-            Log.Info(Tag, $"TCAMP v{PluginMetadata.Version} initializing...");
+            Log.Info(Tag, $"TCAMP v{PluginMetadata.DisplayVersion} initializing...");
 
             _harmony = new Harmony("com.tcamp.mod");
             _harmony.PatchAll(typeof(Plugin).Assembly);
@@ -475,6 +485,13 @@ namespace TCAMultiplayer
 
         private void StartUpdater()
         {
+            // Stable releases target a different game build and must not replace this preview.
+            if (PluginMetadata.Version.EndsWith("-preview", StringComparison.Ordinal))
+            {
+                _updaterStatusMessage = $"TCAMP {PluginMetadata.DisplayVersion} · TCA {PluginMetadata.SupportedGameVersion} testers only";
+                Log.Info("UPDATER", "Stable release updates disabled for the tester preview");
+                return;
+            }
             if (ModConfig.CheckForUpdatesOnLaunch?.Value != true)
             {
                 Log.Info("UPDATER", "Update check disabled by config");

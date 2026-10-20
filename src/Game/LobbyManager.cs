@@ -304,7 +304,7 @@ namespace TCAMultiplayer.Game
             { Log.Warning(Tag, "Cannot transition to Loading"); return; }
             Send(PacketType.LobbyStartGame, PacketSerializer.SerializeLobbyStartGame(new LobbyStartGamePacket
             {
-                MapName = _session.MapName ?? "ActionIsland",
+                MapName = _session.MapName ?? "ActionIsland2",
                 SpawnType = ToWire(_session.SpawnType),
                 TimeOfDay = ToWire(_session.TimeOfDay),
                 GameMode = ToWire(_session.GameMode),
@@ -1506,7 +1506,7 @@ namespace TCAMultiplayer.Game
             var state = _session.StateMachine.CurrentState;
             var pkt = new LobbyStatePacket
             {
-                HostName = _session.HostName ?? "Host", MapName = _session.MapName ?? "ActionIsland",
+                HostName = _session.HostName ?? "Host", MapName = _session.MapName ?? "ActionIsland2",
                 SpawnType = ToWire(_session.SpawnType),
                 GameStarted = state == GameState.InGame || state == GameState.Spawning,
                 GameLoading = state == GameState.Loading,

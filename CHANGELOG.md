@@ -6,6 +6,18 @@ All notable changes to TCAMP are tracked here.
 
 - Add new changes here before running `.\scripts\Release-Version.ps1`.
 
+## v0.4.2 preview - 2026-10-20
+
+### Compatibility
+
+- Ported the v0.4.1 release to Tiny Combat Arena **0.18.2.1T**, Steam **testers** build **25143682**.
+- Check the game version and Assembly-CSharp module ID before installing patches; other builds leave multiplayer disabled with an explanatory log message.
+- Updated local and remote missile/bomb destruction callbacks for the new `Action<Munition>` API.
+- Read externally controlled vehicle turrets' targets from the shared targeting controller used by the new SAM sites.
+- New dogfight sessions and map fallbacks use the new Sand Island (`ActionIsland2`). Campaign missions retain their authored maps.
+- Display `0.4.2 preview` in game; identify network sessions/packages as `0.4.2-preview`.
+- Disable stable-release update checks for this tester-only preview.
+
 ## v0.4.1 - 2026-07-06
 
 ### Added

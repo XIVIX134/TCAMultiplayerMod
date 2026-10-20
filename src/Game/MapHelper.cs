@@ -86,11 +86,11 @@ namespace TCAMultiplayer.Game
             try
             {
                 var result = _getDefaultMapNameMethod?.Invoke(null, null) as string;
-                return string.IsNullOrEmpty(result) ? "ActionIsland" : result;
+                return string.IsNullOrEmpty(result) ? "ActionIsland2" : result;
             }
             catch
             {
-                return "ActionIsland";
+                return "ActionIsland2";
             }
         }
 

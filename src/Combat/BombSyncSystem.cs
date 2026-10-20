@@ -72,8 +72,7 @@ namespace TCAMultiplayer.Combat
                 _localBombs[networkId] = munition;
                 BroadcastDrop(munition, networkId, true, BombRemovalReason.Unknown);
                 int cUid = unityId, cNid = networkId;
-                var capturedBomb = munition;
-                munition.OnDestroyed += () => OnLocalBombDestroyed(capturedBomb, cUid, cNid);
+                munition.OnDestroyed += destroyed => OnLocalBombDestroyed(destroyed, cUid, cNid);
                 Log.Info(Tag, $"Local bomb drop: netId={networkId} type={GetBombTypeName(munition)}");
             }
         }
@@ -198,7 +197,7 @@ namespace TCAMultiplayer.Combat
                 _remoteBombInstanceIds.Add(bomb.GetInstanceID());
                 _remoteShooters[key] = packet.ShooterId;
                 var cKey = key;
-                bomb.OnDestroyed += () => OnRemoteBombDestroyed(cKey);
+                bomb.OnDestroyed += _ => OnRemoteBombDestroyed(cKey);
             }
             Log.Info(Tag, $"Spawned remote bomb: netId={packet.BombInstanceId} type={packet.BombType} shooter={packet.ShooterId}");
         }

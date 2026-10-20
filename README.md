@@ -11,13 +11,21 @@ Combat Arena, Unity, BepInEx, Harmony, or other third-party/game assemblies.
 
 ## Current Status
 
-This is a work-in-progress mod. It is playable enough for local host/client
-testing. The current public source release is `v0.4.1`.
+This is **v0.4.2 preview**, a compatibility port of the `v0.4.1` release for
+**Tiny Combat Arena 0.18.2.1T**, Steam's `testers` branch, **build 25143682**.
+It requires that exact tester game build; startup checks both the game version
+and the game assembly's module ID before applying any multiplayer patches.
+Both players must use this preview and the same game build.
+
+Stable-release update checks are disabled in this preview so the updater cannot
+replace it with a plugin for a different game build. The package/tag version is
+`0.4.2-preview`; the in-game name is `0.4.2 preview`. BepInEx uses the numeric
+loader version `0.4.2`, as required by its version parser.
 
 ## Requirements
 
 - Windows
-- Tiny Combat Arena v0.14.1.4
+- Tiny Combat Arena **0.18.2.1T**, `testers` branch, Steam build **25143682**
 - BepInEx installed in the game
 - .NET SDK capable of building `net472` projects
 - Visual Studio 2022 or Build Tools with .NET Framework 4.7.2 targeting pack
@@ -77,6 +85,21 @@ Before publishing or opening a pull request, run:
 
 This catches accidentally tracked DLLs, logs, local game copies, decompiler
 output, and build artifacts.
+
+## Preview package
+
+Build and package this tester preview locally with:
+
+```powershell
+dotnet test .\TCAMP.sln -c Release
+.\scripts\PackageRelease.ps1 -Version v0.4.2-preview
+```
+
+The output is `release\TCAMP-v0.4.2-preview-plugin.zip` and a SHA256 checksum
+for `TCAMP.dll`. The package contains only the plugin, not the game or loader.
+See [tester build notes](docs/TESTER_BUILD_0.18.2.1T.md) for the game changes and
+compatibility scope. If publishing on GitHub, use the title **v0.4.2 preview**,
+tag `v0.4.2-preview`, and mark it as a **pre-release**.
 
 ## Release
 

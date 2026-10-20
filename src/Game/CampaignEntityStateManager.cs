@@ -875,7 +875,7 @@ namespace TCAMultiplayer.Game
                     byte flags = TurretAimState.FlagEngaged;
                     if (turret.Gun != null && turret.Gun.IsFiring)
                         flags |= TurretAimState.FlagFiring;
-                    var trackedTarget = turret.Targeting?.GetTarget();
+                    var trackedTarget = (turret.TargetingOverride ?? turret.Targeting)?.GetTarget();
                     if (trackedTarget != null && Target.IsAirTarget(trackedTarget.TargetType))
                         flags |= TurretAimState.FlagAirTarget;
 

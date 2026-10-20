@@ -61,6 +61,10 @@ Copy-Item -LiteralPath $dllPath -Destination (Join-Path $pluginsDir "$assemblyNa
 $readme = @"
 TCAMP $($versionInfo.Tag)
 
+Game requirement: Tiny Combat Arena 0.18.2.1T, Steam testers branch, build 25143682.
+This is v0.4.2 preview. Other game builds are rejected before multiplayer patches load.
+Both peers must use this preview and the same game build. Stable-release updating is disabled.
+
 Install:
 1. Install BepInEx for Tiny Combat Arena if you have not already.
 2. Copy the BepInEx folder from this zip into your Tiny Combat Arena game folder.
