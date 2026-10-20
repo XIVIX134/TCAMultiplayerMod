@@ -14,6 +14,11 @@ All notable changes to TCAMP are tracked here.
 - Check the game version and Assembly-CSharp module ID before installing patches; other builds leave multiplayer disabled with an explanatory log message.
 - Updated local and remote missile/bomb destruction callbacks for the new `Action<Munition>` API.
 - Read externally controlled vehicle turrets' targets from the shared targeting controller used by the new SAM sites.
+- Campaign missiles now retain their actual launcher/aircraft identity, launch velocity, host trajectory, target changes and final destruction position on clients. Host-controlled missiles can correctly target the host player too.
+- Synchronize SAM radar locks into client RWR, launcher ammunition/reloads, booster separation and motor stages, and SA-2 ground decoration.
+- Fix the tester game's radar-only target-loss cleanup path during hosted campaigns; missiles wait for their native arming time before self-destructing.
+- Prevent duplicate campaign missile explosion effects and late launch packets resurrecting terminated missiles.
+- Reject client attempts to claim ownership of campaign launchers. Advance the multiplayer wire revision to `0.4.2-preview/2`; all peers need the updated preview.
 - New dogfight sessions and map fallbacks use the new Sand Island (`ActionIsland2`). Campaign missions retain their authored maps.
 - Display `0.4.2 preview` in game; identify network sessions/packages as `0.4.2-preview`.
 - Disable stable-release update checks for this tester-only preview.

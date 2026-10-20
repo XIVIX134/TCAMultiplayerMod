@@ -141,6 +141,8 @@ namespace TCAMultiplayer.Game
 
         public int HostEntityCount => _hostAircraft.Count + _hostVehicles.Count;
         public int ClientEntityCount => _clientAircraft.Count + _clientVehicles.Count;
+        public Func<Target, ulong> TargetIdResolver;
+        public Func<ulong, Target> TargetResolver;
 
         // [PERF] diagnostics: counts every vehicle/aircraft in the scene plus how
         // many are broken (no resolvable data — the runaway "_Vehicle2(Clone)"
@@ -854,7 +856,7 @@ namespace TCAMultiplayer.Game
         /// instead of running their own target acquisition. Idle turrets cost
         /// one byte; engaged turrets carry aim target offset + velocity.
         /// </summary>
-        private static TurretAimState[] BuildTurretAimStates(JVehicle2 vehicle, Vector3 vehiclePosition, out bool anyEngaged)
+        private TurretAimState[] BuildTurretAimStates(JVehicle2 vehicle, Vector3 vehiclePosition, out bool anyEngaged)
         {
             anyEngaged = false;
             try
@@ -868,11 +870,15 @@ namespace TCAMultiplayer.Game
                 for (int i = 0; i < count; i++)
                 {
                     var turret = turrets[i];
-                    if (turret == null || turret.Mode == Turret2.AimingMode.Idle)
+                    if (turret == null)
                         continue;
 
-                    anyEngaged = true;
-                    byte flags = TurretAimState.FlagEngaged;
+                    bool engaged = turret.Mode != Turret2.AimingMode.Idle;
+                    anyEngaged |= engaged;
+                    byte flags = engaged ? TurretAimState.FlagEngaged : (byte)0;
+                    if (turret.Launcher != null) flags |= TurretAimState.FlagLauncherState;
+                    var radar = VehicleWeaponPresentation.GetRadar(turret);
+                    if (radar != null) flags |= TurretAimState.FlagRadarState;
                     if (turret.Gun != null && turret.Gun.IsFiring)
                         flags |= TurretAimState.FlagFiring;
                     var trackedTarget = (turret.TargetingOverride ?? turret.Targeting)?.GetTarget();
@@ -888,7 +894,10 @@ namespace TCAMultiplayer.Game
                         AimOffsetZ = aimOffset.z,
                         AimVelX = turret.AimVelocity.x,
                         AimVelY = turret.AimVelocity.y,
-                        AimVelZ = turret.AimVelocity.z
+                        AimVelZ = turret.AimVelocity.z,
+                        LauncherMissiles = (ushort)Math.Min(ushort.MaxValue, turret.Launcher?.GetRemainingMissileCount() ?? 0),
+                        RadarActive = radar?.IsActive ?? false,
+                        RadarTargetId = radar != null ? TargetIdResolver?.Invoke(radar.LockedTarget) ?? 0 : 0
                     };
                 }
                 return states;
@@ -962,7 +971,11 @@ namespace TCAMultiplayer.Game
                 Flags = flags,
                 Timestamp = Time.time,
                 IsAlive = isAlive,
-                Turrets = turretStates
+                Turrets = turretStates,
+                AirDefenseFormation = vehicle.Lead == vehicle
+                    && !string.IsNullOrEmpty(vehicle.GroupName)
+                    && GameData.Core.AirDefenseFormations.Data.ContainsKey(vehicle.GroupName)
+                    ? vehicle.GroupName : ""
             };
         }
 
@@ -1148,6 +1161,7 @@ namespace TCAMultiplayer.Game
 
             vehicle.transform.SetPositionAndRotation(position, rotation);
             state.Controller?.SetTurretStates(packet.Turrets);
+            state.Controller?.SetAirDefenseFormation(packet.AirDefenseFormation);
         }
 
         private JVehicle2 FindMatchingClientVehicle(ClientVehicleState state, Vector3 expectedPosition)
@@ -1258,7 +1272,7 @@ namespace TCAMultiplayer.Game
             ConfigureClientVehiclePuppet(vehicle);
             var puppet = vehicle.gameObject.GetComponent<CampaignVehiclePuppetController>()
                 ?? vehicle.gameObject.AddComponent<CampaignVehiclePuppetController>();
-            puppet.Initialize(state.Buffer ?? (state.Buffer = CreateInterpolationBuffer()), _originService);
+            puppet.Initialize(state.Buffer ?? (state.Buffer = CreateInterpolationBuffer()), _originService, TargetResolver);
             state.Controller = puppet;
             state.IsSpawnedPuppet = true;
         }

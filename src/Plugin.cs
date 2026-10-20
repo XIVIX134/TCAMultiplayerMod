@@ -168,7 +168,7 @@ namespace TCAMultiplayer
                 MaxConnections = GameSession.ClampMaxPlayersTotal(ModConfig.HostMaxPlayersTotal?.Value ?? 8) - 1,
                 LocalBindAddress = ModConfig.LocalBindAddress?.Value ?? "",
                 AutoVpnBind = true,
-                ModVersion = PluginMetadata.Version
+                ModVersion = PluginMetadata.NetworkVersion
             };
             ApplyBandwidthPreset(config);
             _transport = CreateTransport(config);
@@ -892,7 +892,7 @@ namespace TCAMultiplayer
 
             config.LocalBindAddress = ModConfig.LocalBindAddress?.Value ?? "";
             config.AutoVpnBind = true;
-            config.ModVersion = PluginMetadata.Version;
+            config.ModVersion = PluginMetadata.NetworkVersion;
             bool lowBandwidth = ModConfig.LowBandwidthMode?.Value ?? false;
             if (lowBandwidth)
             {
@@ -1147,6 +1147,10 @@ namespace TCAMultiplayer
             _radarSync = new RadarSyncSystem(session, _connection, router, _remoteManager,
                 () => _spawnManager?.LocalAircraft, _campaignEntities);
             _missileSync = new MissileSyncSystem(session, _connection, router, _remoteManager, _originService, _campaignEntities);
+            _campaignEntities.TargetIdResolver = _missileSync.ResolveNetworkTargetId;
+            _campaignEntities.TargetResolver = _missileSync.ResolveTarget;
+            CampaignMissileExplosionPatch.HasNetworkReplica = _missileSync.HasCampaignReplica;
+            SamTargetLossPatch.IsHostCampaign = () => session.IsHost && session.IsCampaignPvE;
             _gunSync = new GunSyncSystem(session, _connection, router, _remoteManager);
             _damageSync = new DamageSyncSystem(session, _connection, router, _remoteManager, _campaignEntities, _originService,
                 () => _spawnManager?.LocalAircraft);
@@ -2914,6 +2918,8 @@ namespace TCAMultiplayer
             // Clear Harmony delegates
             DamagePatch.IsRemoteClone = null;
             DamagePatch.IsRemoteSourceTarget = null;
+            CampaignMissileExplosionPatch.HasNetworkReplica = null;
+            SamTargetLossPatch.IsHostCampaign = null;
             BulletTimeoutPatch.IsClientSimulatedAiSource = null;
             DamagePatch.AllowRemoteCloneNativeDamage = null;
             DamagePatch.NetworkDamageDepth = 0;

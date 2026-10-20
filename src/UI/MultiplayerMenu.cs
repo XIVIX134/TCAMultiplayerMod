@@ -917,7 +917,7 @@ namespace TCAMultiplayer.UI
 
                 // Check version compatibility
                 string remoteVersion = lobby.GetData("version") ?? "";
-                string localVersion = PluginMetadata.Version; // SteamP2PTransport.SetLobbyMetadata writes the same value
+                string localVersion = PluginMetadata.NetworkVersion; // SteamP2PTransport.SetLobbyMetadata writes the same value
                 if (!string.IsNullOrEmpty(remoteVersion) && remoteVersion != localVersion)
                 {
                     Log.Warning(Tag, $"Lobby version mismatch: host has '{remoteVersion}', " +
@@ -2020,7 +2020,7 @@ namespace TCAMultiplayer.UI
 
             _connection.Config.LocalBindAddress = ModConfig.LocalBindAddress?.Value ?? "";
             _connection.Config.AutoVpnBind = true;
-            _connection.Config.ModVersion = PluginMetadata.Version;
+            _connection.Config.ModVersion = PluginMetadata.NetworkVersion;
 
             bool lowBandwidth = ModConfig.LowBandwidthMode?.Value ?? false;
             if (lowBandwidth)

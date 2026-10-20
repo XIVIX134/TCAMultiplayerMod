@@ -279,6 +279,8 @@ namespace TCAMultiplayer.Protocol
         public const byte FlagEngaged = 0x01;
         public const byte FlagFiring = 0x02;
         public const byte FlagAirTarget = 0x04;
+        public const byte FlagLauncherState = 0x08;
+        public const byte FlagRadarState = 0x10;
 
         public byte Flags;
         public float AimOffsetX;
@@ -287,6 +289,9 @@ namespace TCAMultiplayer.Protocol
         public float AimVelX;
         public float AimVelY;
         public float AimVelZ;
+        public ushort LauncherMissiles;
+        public bool RadarActive;
+        public ulong RadarTargetId;
 
         public bool IsEngaged => (Flags & FlagEngaged) != 0;
         public bool IsFiring => (Flags & FlagFiring) != 0;
@@ -328,6 +333,7 @@ namespace TCAMultiplayer.Protocol
         // Vehicle entities only: per-turret aim/fire state (null or empty when
         // the vehicle has no turrets).
         public TurretAimState[] Turrets;
+        public string AirDefenseFormation;
     }
 
     /// <summary>
@@ -566,6 +572,14 @@ namespace TCAMultiplayer.Protocol
         public float LaunchDirY;
         public float LaunchDirZ;
         public int MissileInstanceId;
+        // ShooterId is the authority peer; the weapon may belong to a campaign vehicle.
+        public ulong OwnerTargetId;
+        public bool HasFlightState;
+        public float LaunchVelX, LaunchVelY, LaunchVelZ;
+        public float SecondsSinceLaunch;
+
+        public bool IsOwnedBy(ulong peerId) => ShooterId == peerId
+            && (OwnerTargetId == 0 || OwnerTargetId == peerId);
     }
 
     /// <summary>
@@ -597,6 +611,9 @@ namespace TCAMultiplayer.Protocol
         public bool IsActive;       // False = missile expired/exploded
         public byte RemovalReason;  // 0=unknown/legacy, 1=exploded, 2=native self-destruct
         public bool MotorActive;    // True while any native motor stage is still burning
+        public bool HasFlightState;
+        public float SecondsSinceLaunch;
+        public float RotX, RotY, RotZ, RotW;
     }
 
     /// <summary>

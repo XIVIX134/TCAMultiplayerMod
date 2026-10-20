@@ -17,6 +17,11 @@ It requires that exact tester game build; startup checks both the game version
 and the game assembly's module ID before applying any multiplayer patches.
 Both players must use this preview and the same game build.
 
+The updated preview synchronizes the tester build's SA-2 radar, launchers,
+missiles and site decoration in campaign co-op. Install it on every peer:
+network revision `0.4.2-preview/2` rejects the initial preview build.
+Dogfight and campaign co-op remain the available multiplayer modes.
+
 Stable-release update checks are disabled in this preview so the updater cannot
 replace it with a plugin for a different game build. The package/tag version is
 `0.4.2-preview`; the in-game name is `0.4.2 preview`. BepInEx uses the numeric

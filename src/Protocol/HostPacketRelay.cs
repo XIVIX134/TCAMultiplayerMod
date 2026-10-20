@@ -110,7 +110,6 @@ namespace TCAMultiplayer.Protocol
                 case PacketType.AircraftState:
                 case PacketType.GunFiring:
                 case PacketType.GunStopped:
-                case PacketType.MissileLaunch:
                 case PacketType.RadarLock:
                 case PacketType.RadarLockLost:
                 case PacketType.BombDrop:
@@ -121,6 +120,12 @@ namespace TCAMultiplayer.Protocol
                 case PacketType.CampaignEndSortie:
                     return TryReadIdentity(data, payloadOffset: 0, out ulong senderId)
                         && senderId == fromPeerId;
+
+                // Launches carry a variable-length type name before their owner identity.
+                case PacketType.MissileLaunch:
+                    var (_, launchPayload) = PacketSerializer.Deserialize(data);
+                    return launchPayload != null
+                        && PacketSerializer.DeserializeMissileLaunch(launchPayload).IsOwnedBy(fromPeerId);
 
                 // DamagePacket: AttackerId follows VictimId(8).
                 case PacketType.DamageDealt:

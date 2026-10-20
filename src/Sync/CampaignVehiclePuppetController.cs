@@ -1,4 +1,5 @@
 using System;
+using Falcon;
 using UnityEngine;
 using Falcon.Targeting;
 using Falcon.Utilities;
@@ -40,9 +41,12 @@ namespace TCAMultiplayer.Sync
         private float[] _shadowAzimuth;
         private float[] _shadowElevation;
         private float[] _errorSeeds;
+        private Func<ulong, Target> _resolveTarget;
+        private string _airDefenseFormation;
 
-        public void Initialize(InterpolationBuffer buffer, FloatingOriginService originService)
+        public void Initialize(InterpolationBuffer buffer, FloatingOriginService originService, Func<ulong, Target> resolveTarget = null)
         {
+            _resolveTarget = resolveTarget;
             _buffer = buffer ?? throw new ArgumentNullException(nameof(buffer));
             // Re-initializing (e.g. re-binding an entity to the same vehicle)
             // must not double-subscribe the origin-shift handler.
@@ -75,8 +79,25 @@ namespace TCAMultiplayer.Sync
             _turretStates = states;
         }
 
+        public void SetAirDefenseFormation(string formationName)
+        {
+            if (_vehicle == null || string.IsNullOrEmpty(formationName) || _airDefenseFormation == formationName) return;
+            if (!GameData.Core.AirDefenseFormations.Data.TryGetValue(formationName, out var data)) return;
+            if (!string.IsNullOrEmpty(data.DecorationPath))
+            {
+                var prefab = GameData.GetResource<GameObject>(data.DecorationPath);
+                if (prefab == null) return;
+                if (_vehicle.transform.Find(prefab.name + "(Clone)") == null)
+                    Instantiate(prefab, _vehicle.transform, worldPositionStays: false);
+            }
+            _airDefenseFormation = formationName;
+        }
+
         public void StopForDestruction()
         {
+            if (_vehicle?.Turrets != null)
+                foreach (var turret in _vehicle.Turrets)
+                    VehicleWeaponPresentation.GetRadar(turret)?.DeactivateRadar();
             enabled = false;
             if (_originService != null)
             {
@@ -217,6 +238,7 @@ namespace TCAMultiplayer.Sync
         // decisions come from the host.
         private void DriveTurret(Turret2 turret, TurretAimState aim, int index, float dt)
         {
+            VehicleWeaponPresentation.Apply(turret, aim, _resolveTarget);
             var gun = turret.Gun;
             var motion = turret.Data.Motion;
 

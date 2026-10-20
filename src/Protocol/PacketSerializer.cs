@@ -590,6 +590,14 @@ namespace TCAMultiplayer.Protocol
             w.Write(packet.LaunchDirY);
             w.Write(packet.LaunchDirZ);
             w.Write(packet.MissileInstanceId);
+            if (packet.HasFlightState)
+            {
+                w.Write(packet.OwnerTargetId);
+                w.Write(packet.LaunchVelX);
+                w.Write(packet.LaunchVelY);
+                w.Write(packet.LaunchVelZ);
+                w.Write(packet.SecondsSinceLaunch);
+            }
             return w.ToArray();
         }
 
@@ -617,6 +625,16 @@ namespace TCAMultiplayer.Protocol
                 if (r.Position < r.Length)
                 {
                     p.MissileInstanceId = r.ReadInt32();
+                }
+
+                if (r.Position < r.Length)
+                {
+                    p.OwnerTargetId = r.ReadUInt64();
+                    p.LaunchVelX = r.ReadSingle();
+                    p.LaunchVelY = r.ReadSingle();
+                    p.LaunchVelZ = r.ReadSingle();
+                    p.SecondsSinceLaunch = r.ReadSingle();
+                    p.HasFlightState = true;
                 }
 
                 return p;
@@ -690,6 +708,14 @@ namespace TCAMultiplayer.Protocol
             w.Write(packet.RemovalReason);
             w.Write(packet.MotorActive);
             w.Write(packet.ShooterId);
+            if (packet.HasFlightState)
+            {
+                w.Write(packet.SecondsSinceLaunch);
+                w.Write(packet.RotX);
+                w.Write(packet.RotY);
+                w.Write(packet.RotZ);
+                w.Write(packet.RotW);
+            }
         }
 
         public static MissilePositionSyncPacket DeserializeMissilePositionSync(byte[] data)
@@ -715,6 +741,15 @@ namespace TCAMultiplayer.Protocol
                     : p.IsActive;
                 if (r.Position + sizeof(ulong) <= r.Length)
                     p.ShooterId = r.ReadUInt64();
+                if (r.Position < r.Length)
+                {
+                    p.SecondsSinceLaunch = r.ReadSingle();
+                    p.RotX = r.ReadSingle();
+                    p.RotY = r.ReadSingle();
+                    p.RotZ = r.ReadSingle();
+                    p.RotW = r.ReadSingle();
+                    p.HasFlightState = true;
+                }
                 return p;
             });
         }
@@ -1471,6 +1506,13 @@ namespace TCAMultiplayer.Protocol
             {
                 var turret = packet.Turrets[i];
                 w.Write(turret.Flags);
+                if ((turret.Flags & TurretAimState.FlagLauncherState) != 0)
+                    w.Write(turret.LauncherMissiles);
+                if ((turret.Flags & TurretAimState.FlagRadarState) != 0)
+                {
+                    w.Write(turret.RadarActive);
+                    w.Write(turret.RadarTargetId);
+                }
                 if (!turret.IsEngaged)
                     continue;
                 w.Write(turret.AimOffsetX);
@@ -1480,6 +1522,8 @@ namespace TCAMultiplayer.Protocol
                 w.Write(turret.AimVelY);
                 w.Write(turret.AimVelZ);
             }
+            if (!string.IsNullOrEmpty(packet.AirDefenseFormation))
+                w.Write(packet.AirDefenseFormation);
         }
 
         public static CampaignEntityStatePacket DeserializeCampaignEntityState(byte[] data)
@@ -1509,7 +1553,8 @@ namespace TCAMultiplayer.Protocol
                 Timestamp = r.ReadSingle(),
                 IsAlive = r.ReadBoolean(),
                 Destroyed = r.ReadBoolean(),
-                Turrets = ReadTurretAimStates(r)
+                Turrets = ReadTurretAimStates(r),
+                AirDefenseFormation = ReadOptionalString(r)
             });
         }
 
@@ -1527,6 +1572,13 @@ namespace TCAMultiplayer.Protocol
             for (int i = 0; i < count; i++)
             {
                 var turret = new TurretAimState { Flags = r.ReadByte() };
+                if ((turret.Flags & TurretAimState.FlagLauncherState) != 0)
+                    turret.LauncherMissiles = r.ReadUInt16();
+                if ((turret.Flags & TurretAimState.FlagRadarState) != 0)
+                {
+                    turret.RadarActive = r.ReadBoolean();
+                    turret.RadarTargetId = r.ReadUInt64();
+                }
                 if (turret.IsEngaged)
                 {
                     turret.AimOffsetX = r.ReadSingle();

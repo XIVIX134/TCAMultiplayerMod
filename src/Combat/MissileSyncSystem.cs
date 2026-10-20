@@ -29,8 +29,10 @@ namespace TCAMultiplayer.Combat
         private readonly FloatingOriginService _originService;
         private readonly RemoteMunitionSpawner _spawner;
         private readonly HashSet<int> _sentMissileLaunches = new HashSet<int>();
+        private readonly HashSet<int> _campaignMissileInstanceIds = new HashSet<int>();
         private readonly HashSet<int> _remoteMissileInstanceIds = new HashSet<int>();
         private readonly Dictionary<MissileNetworkKey, Munition> _remoteMissiles = new Dictionary<MissileNetworkKey, Munition>();
+        private readonly HashSet<MissileNetworkKey> _completedRemoteMissiles = new HashSet<MissileNetworkKey>();
         private readonly Dictionary<MissileNetworkKey, Munition> _localMissiles = new Dictionary<MissileNetworkKey, Munition>();
         private readonly Dictionary<MissileNetworkKey, float> _remoteMissileLastUpdate = new Dictionary<MissileNetworkKey, float>();
         private readonly Dictionary<MissileNetworkKey, ulong> _lastSentTargetIds = new Dictionary<MissileNetworkKey, ulong>();
@@ -86,12 +88,17 @@ namespace TCAMultiplayer.Combat
                 if (_remoteMissileInstanceIds.Contains(unityId)) continue; // Already tracked as remote
                 if (!IsLocalMissile(missile)) continue;
                 if (!missile.HasSeeker) continue; // Leave unguided munitions to BombSyncSystem
+                // Wait for the host's entity registry instead of attributing a new SAM to the player.
+                ulong ownerTargetId = ResolveNetworkTargetId(missile.Ownship);
+                if (_session.IsCampaignPvE && ownerTargetId == 0) continue;
                 int networkId = _nextMissileId++;
                 var networkKey = MissileNetworkKey.Local(_session.LocalPeerId, networkId);
                 _sentMissileLaunches.Add(unityId);
+                if (NetworkTargetId.TryGetCampaignEntity(ownerTargetId, out _))
+                    _campaignMissileInstanceIds.Add(unityId);
                 _localMissiles[networkKey] = missile;
                 ulong targetId = ResolveMissileTargetPeerId(missile);
-                BroadcastLaunch(missile, networkId);
+                BroadcastLaunch(missile, networkId, ownerTargetId);
                 _lastSentTargetIds[networkKey] = targetId;
                 _lastSentTrackingStates[networkKey] = targetId != 0 && missile.HasSeeker && missile.Seeker.IsTracking;
                 int cUid = unityId;
@@ -102,6 +109,9 @@ namespace TCAMultiplayer.Combat
                               $"seekerTarget={missile.Seeker?.Target?.name ?? "null"}");
             }
         }
+
+        internal bool HasCampaignReplica(Munition missile) => !_disposed && _session.IsHost
+            && missile != null && _campaignMissileInstanceIds.Contains(missile.GetInstanceID());
 
         private bool IsLocalMissile(Munition missile)
         {
@@ -147,11 +157,12 @@ namespace TCAMultiplayer.Combat
             return target;
         }
 
-        private void BroadcastLaunch(Munition missile, int networkId)
+        private void BroadcastLaunch(Munition missile, int networkId, ulong ownerTargetId)
         {
             _originService.LocalToAbsolute(missile.GetUnityPosition(),
                 out double absX, out double absY, out double absZ);
             var dir = missile.transform.forward;
+            var velocity = missile.GetVelocity();
             ulong targetId = ResolveMissileTargetPeerId(missile);
             var packet = new MissileLaunchPacket
             {
@@ -162,7 +173,11 @@ namespace TCAMultiplayer.Combat
                 SeekerType = GetSeekerTypeByte(missile),
                 LaunchPosX = absX, LaunchPosY = absY, LaunchPosZ = absZ,
                 LaunchDirX = dir.x, LaunchDirY = dir.y, LaunchDirZ = dir.z,
-                MissileInstanceId = networkId
+                MissileInstanceId = networkId,
+                OwnerTargetId = ownerTargetId,
+                HasFlightState = true,
+                LaunchVelX = velocity.x, LaunchVelY = velocity.y, LaunchVelZ = velocity.z,
+                SecondsSinceLaunch = missile.SecondsSinceLaunch
             };
             var payload = PacketSerializer.SerializeMissileLaunch(packet);
             _connection.BroadcastReliable(PacketSerializer.Serialize(PacketType.MissileLaunch, payload));
@@ -188,6 +203,7 @@ namespace TCAMultiplayer.Combat
                     out double ax, out double ay, out double az);
                 // Missiles use custom physics (no Rigidbody). Read internal velocity.
                 Vector3 vel = missile.GetVelocity();
+                var rotation = missile.transform.rotation;
                 var packet = new MissilePositionSyncPacket
                 {
                     ShooterId = key.ShooterId,
@@ -195,7 +211,9 @@ namespace TCAMultiplayer.Combat
                     PosX = ax, PosY = ay, PosZ = az,
                     VelX = vel.x, VelY = vel.y, VelZ = vel.z,
                     IsActive = true,
-                    MotorActive = IsMissileMotorActive(missile)
+                    MotorActive = IsMissileMotorActive(missile),
+                    HasFlightState = true, SecondsSinceLaunch = missile.SecondsSinceLaunch,
+                    RotX = rotation.x, RotY = rotation.y, RotZ = rotation.z, RotW = rotation.w
                 };
                 // Single-buffer frame path (Phase 1.2): serialize [PacketType][payload]
                 // once into a pooled writer; wire bytes identical to Serialize + Broadcast.
@@ -242,7 +260,7 @@ namespace TCAMultiplayer.Combat
             }
         }
 
-        private void BroadcastInactive(int networkId, byte reason)
+        private void BroadcastInactive(int networkId, byte reason, Munition missile = null)
         {
             var packet = new MissilePositionSyncPacket
             {
@@ -252,6 +270,16 @@ namespace TCAMultiplayer.Combat
                 RemovalReason = reason,
                 MotorActive = false
             };
+            if (missile != null)
+            {
+                _originService.LocalToAbsolute(missile.transform.position, out packet.PosX, out packet.PosY, out packet.PosZ);
+                var velocity = missile.GetVelocity();
+                var rotation = missile.transform.rotation;
+                packet.VelX = velocity.x; packet.VelY = velocity.y; packet.VelZ = velocity.z;
+                packet.RotX = rotation.x; packet.RotY = rotation.y; packet.RotZ = rotation.z; packet.RotW = rotation.w;
+                packet.SecondsSinceLaunch = missile.SecondsSinceLaunch;
+                packet.HasFlightState = true;
+            }
             var payload = PacketSerializer.SerializeMissilePositionSync(packet);
             _connection.BroadcastReliable(
                 PacketSerializer.Serialize(PacketType.MissilePositionSync, payload));
@@ -271,7 +299,8 @@ namespace TCAMultiplayer.Combat
             var payload = ExtractPayload(data, "MissileLaunch", from);
             if (payload == null) return;
             var pkt = PacketSerializer.DeserializeMissileLaunch(payload);
-            if (_session.IsHost && from != _session.LocalPeerId && pkt.ShooterId != from)
+            if (_session.IsHost && from != _session.LocalPeerId
+                && !pkt.IsOwnedBy(from))
             {
                 Log.Warning(Tag, $"Rejected MissileLaunch from peer {from} for shooter {pkt.ShooterId}");
                 return;
@@ -311,6 +340,8 @@ namespace TCAMultiplayer.Combat
         private void HandleMissileLaunchPacket(MissileLaunchPacket packet)
         {
             var key = MissileNetworkKey.Remote(packet.ShooterId, packet.MissileInstanceId);
+            // Reliable packets can be reordered; an old launch must not resurrect a terminated SAM.
+            if (_completedRemoteMissiles.Contains(key)) return;
             if (_remoteMissiles.ContainsKey(key))
             {
                 Log.Warning(Tag, $"Duplicate missile key={key}");
@@ -321,7 +352,10 @@ namespace TCAMultiplayer.Combat
                 Log.Warning(Tag, $"Unknown missile type '{packet.MissileType}'");
                 return;
             }
-            var shooterClone = _remoteManager.GetAircraft(packet.ShooterId);
+            bool campaignOwned = NetworkTargetId.TryGetCampaignEntity(packet.OwnerTargetId, out uint ownerEntityId);
+            var shooterClone = campaignOwned
+                ? _campaignEntities?.GetAircraft(ownerEntityId)
+                : _remoteManager.GetAircraft(packet.ShooterId);
             var missile = _spawner.SpawnAndConfigureMissile(packet, shooterClone);
             if (missile == null)
             {
@@ -333,6 +367,8 @@ namespace TCAMultiplayer.Combat
             _remoteMissileInstanceIds.Add(missile.GetInstanceID());
             _remoteMissileLastUpdate[key] = Time.time;
             _lastRemoteMotorStates[key] = true;
+            if (campaignOwned && packet.HasFlightState)
+                missile.gameObject.AddComponent<RemoteCampaignMissile>().Initialize(missile, packet, _originService, ResolveTarget);
             missile.OnDestroyed += _ => OnRemoteMissileDestroyed(key);
             RefreshLocalThreatWarningIfTargetingLocal(packet.TargetId);
             Log.Info(Tag, $"Spawned remote missile: key={key} type={packet.MissileType} " +
@@ -349,25 +385,31 @@ namespace TCAMultiplayer.Combat
                 RemoveRemoteMissile(key);
                 return;
             }
-            if (packet.TargetId != 0)
+            var replica = missile.GetComponent<RemoteCampaignMissile>();
+            if (replica != null)
+                replica.SetTracking(packet.TargetId, packet.IsTracking);
+            else
             {
-                Target newTarget = ResolveTarget(packet.TargetId);
-                if (newTarget != null)
-                {
-                    missile.Target = newTarget;
-                    if (missile.HasSeeker)
-                        missile.Seeker.AssignTarget(newTarget);
-                    RefreshLocalThreatWarningIfTargetingLocal(packet.TargetId);
-                }
+                missile.SetTarget(ResolveTarget(packet.TargetId));
+                if (missile.HasSeeker)
+                    RemoteMunitionSpawner.SetSeekerTracking(missile, packet.IsTracking && missile.Target != null);
             }
+            RefreshLocalThreatWarningIfTargetingLocal(packet.TargetId);
         }
 
         private void HandleMissilePositionSyncPacket(ulong shooterId, MissilePositionSyncPacket packet)
         {
+            if (packet.HasFlightState && !RemoteCampaignMissile.IsValidFlightState(packet)) return;
             var key = MissileNetworkKey.Remote(shooterId, packet.MissileInstanceId);
+            if (!packet.IsActive) _completedRemoteMissiles.Add(key);
             if (!_remoteMissiles.TryGetValue(key, out var missile)) return;
             if (!packet.IsActive)
             {
+                if (missile != null && packet.HasFlightState && RemoteCampaignMissile.IsValidFlightState(packet))
+                    RemoteCampaignMissile.SetNativePose(missile,
+                        _originService.AbsoluteToLocal(packet.PosX, packet.PosY, packet.PosZ),
+                        new Vector3(packet.VelX, packet.VelY, packet.VelZ),
+                        new Quaternion(packet.RotX, packet.RotY, packet.RotZ, packet.RotW));
                 DestroyRemoteMissile(key, missile, packet.RemovalReason);
                 return;
             }
@@ -377,17 +419,23 @@ namespace TCAMultiplayer.Combat
                 return;
             }
 
-            // Remote missiles run native Munition.FixedUpdate for motor, guidance, lifetime,
+            var replica = missile.GetComponent<RemoteCampaignMissile>();
+            if (replica != null)
+            {
+                replica.AddSnapshot(packet);
+                _remoteMissileLastUpdate[key] = Time.time;
+                return;
+            }
+            // Player-owned remote missiles run native Munition.FixedUpdate for motor, guidance, lifetime,
             // and threat-warning behavior. Network position is only a coarse correction.
             var targetPos = _originService.AbsoluteToLocal(packet.PosX, packet.PosY, packet.PosZ);
             bool nativeRunning = missile.enabled;
             float sqrError = (missile.transform.position - targetPos).sqrMagnitude;
-            if (!nativeRunning || sqrError > HardCorrectionDistance * HardCorrectionDistance)
-                missile.transform.position = targetPos;
-
             Vector3 vel = new Vector3(packet.VelX, packet.VelY, packet.VelZ);
-            if ((!nativeRunning || sqrError > HardCorrectionDistance * HardCorrectionDistance) && vel.sqrMagnitude > 1f)
-                missile.transform.rotation = Quaternion.LookRotation(vel.normalized);
+            if (!nativeRunning || sqrError > HardCorrectionDistance * HardCorrectionDistance)
+                RemoteCampaignMissile.SetNativePose(missile, targetPos, vel,
+                    packet.HasFlightState ? new Quaternion(packet.RotX, packet.RotY, packet.RotZ, packet.RotW)
+                    : vel.sqrMagnitude > 1f ? Quaternion.LookRotation(vel.normalized) : missile.transform.rotation);
 
             ApplyRemoteMotorState(key, missile, packet.MotorActive);
             _remoteMissileLastUpdate[key] = Time.time;
@@ -433,9 +481,11 @@ namespace TCAMultiplayer.Combat
 
         private void OnLocalMissileDestroyed(Munition missile, int unityId, MissileNetworkKey key)
         {
+            if (_disposed) return;
             _sentMissileLaunches.Remove(unityId);
+            _campaignMissileInstanceIds.Remove(unityId);
             RemoveLocalMissile(key);
-            BroadcastInactive(key.MissileInstanceId, GetRemovalReason(missile));
+            BroadcastInactive(key.MissileInstanceId, GetRemovalReason(missile), missile);
         }
 
         private void OnRemoteMissileDestroyed(MissileNetworkKey key)
@@ -452,6 +502,8 @@ namespace TCAMultiplayer.Combat
                 {
                     if (reason == MissileRemovalReason.SelfDestruct)
                         missile.SelfDestruct();
+                    else if (reason == MissileRemovalReason.Exploded && missile.GetComponent<RemoteCampaignMissile>() != null)
+                        missile.Explode(missile.transform.position, inflictDamage: false, isAirburst: true);
                     else
                         UnityEngine.Object.Destroy(missile.gameObject);
                 }
@@ -466,6 +518,7 @@ namespace TCAMultiplayer.Combat
         public void CleanupPeerMissiles(ulong peerId)
         {
             _peerTargetCache.Remove(peerId);
+            _completedRemoteMissiles.RemoveWhere(key => key.ShooterId == peerId);
             var toRemove = new List<MissileNetworkKey>();
             foreach (var key in _remoteMissiles.Keys)
                 if (key.ShooterId == peerId) toRemove.Add(key);
@@ -499,7 +552,7 @@ namespace TCAMultiplayer.Combat
             _lastRemoteMotorStates.Remove(key);
         }
 
-        private ulong ResolveNetworkTargetId(Target target)
+        internal ulong ResolveNetworkTargetId(Target target)
         {
             if (target == null) return 0;
             if (_remoteManager == null)
@@ -513,6 +566,8 @@ namespace TCAMultiplayer.Combat
             }
 
             var ownerAircraft = target.GetComponentInParent<UniAircraft>();
+            if (ownerAircraft != null && ownerAircraft == UniAircraft.Player)
+                return _session.LocalPeerId;
             foreach (var peerId in _remoteManager.GetAllPeerIds())
             {
                 var aircraft = _remoteManager.GetAircraft(peerId);
@@ -555,7 +610,7 @@ namespace TCAMultiplayer.Combat
             }
         }
 
-        private Target ResolveTarget(ulong peerId)
+        internal Target ResolveTarget(ulong peerId)
         {
             if (peerId == 0) return null;
             if (NetworkTargetId.TryGetCampaignEntity(peerId, out uint entityId))
@@ -880,6 +935,7 @@ namespace TCAMultiplayer.Combat
                 }
             }
             _remoteMissiles.Clear();
+            _completedRemoteMissiles.Clear();
             _remoteMissileInstanceIds.Clear();
             _remoteMissileLastUpdate.Clear();
             _localMissiles.Clear();
@@ -887,6 +943,7 @@ namespace TCAMultiplayer.Combat
             _lastSentTrackingStates.Clear();
             _lastRemoteMotorStates.Clear();
             _sentMissileLaunches.Clear();
+            _campaignMissileInstanceIds.Clear();
             _peerTargetCache.Clear();
             Log.Info(Tag, "Disposed");
         }

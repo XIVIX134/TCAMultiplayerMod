@@ -94,6 +94,8 @@ namespace TCAMultiplayer.Combat
             // copy. The size heuristic below stays as a fallback for bullet
             // explosions raised outside the patched scope.
             if (Patches.BulletExplosionScopePatch.Active) return;
+            // The reliable missile terminal snapshot renders this exact native effect.
+            if (Patches.CampaignMissileExplosionPatch.Active) return;
             if (p.Damage.SourceTarget == null) return;
             if (IsRemoteTarget(p.Damage.SourceTarget)) return;
             if (IsBulletExplosion(p)) return;

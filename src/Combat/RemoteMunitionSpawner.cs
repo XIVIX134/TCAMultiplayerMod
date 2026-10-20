@@ -69,7 +69,9 @@ namespace TCAMultiplayer.Combat
                     if (target != null) missile.Target = target;
                 }
 
-                Vector3 velocity = GetNativeInheritedVelocity(shooterClone, missile.transform.position);
+                Vector3 velocity = packet.HasFlightState
+                    ? new Vector3(packet.LaunchVelX, packet.LaunchVelY, packet.LaunchVelZ)
+                    : GetNativeInheritedVelocity(shooterClone, missile.transform.position);
 
                 // CRITICAL: Launch() initializes motors, sets IsLaunched, adds to LaunchedMunitions/Missiles
                 missile.Launch(velocity);
@@ -77,7 +79,9 @@ namespace TCAMultiplayer.Combat
 
                 // CRITICAL: Set Ownship AFTER Launch() — Launch() does GetComponentInParent<Target>()
                 // which returns null for fallback parentless munitions.
-                if (missile.Ownship == null)
+                if (packet.OwnerTargetId != 0)
+                    missile.Ownship = _targetResolver?.Invoke(packet.OwnerTargetId);
+                else if (missile.Ownship == null)
                     missile.Ownship = shooterClone?.GetComponentInChildren<Target>();
 
                 // For guided missiles, ensure seeker tracks the assigned target
@@ -110,7 +114,7 @@ namespace TCAMultiplayer.Combat
             return shooterClone != null ? shooterClone : null;
         }
 
-        private static void SetSeekerTracking(Munition munition, bool isTracking)
+        internal static void SetSeekerTracking(Munition munition, bool isTracking)
         {
             try
             {

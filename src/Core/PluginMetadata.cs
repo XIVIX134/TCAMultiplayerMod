@@ -5,6 +5,7 @@ namespace TCAMultiplayer.Core
         public const string Guid = "com.tcamp.mod";
         public const string Name = "TCAMP";
         public const string Version = "0.4.2-preview";
+        public const string NetworkVersion = Version + "/2";
         public const string DisplayVersion = "0.4.2 preview";
         // BepInEx 5 parses System.Version, which cannot contain a prerelease suffix.
         public const string LoaderVersion = "0.4.2";

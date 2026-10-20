@@ -18,6 +18,40 @@ namespace TCAMultiplayer.Tests
         }
 
         [Test]
+        public void HostRelay_RejectsCampaignMissileOwnershipClaimedByClient()
+        {
+            var network = new FakeNetworkHarness();
+            using (var host = new ConnectionManager(network.CreateHost(1)))
+            using (var client = new ConnectionManager(network.CreateClient(2)))
+            using (var observer = new ConnectionManager(network.CreateClient(3)))
+            {
+                host.HostSession("Host", 7777);
+                client.JoinSession("127.0.0.1", 7777);
+                observer.JoinSession("127.0.0.1", 7777);
+                Pump(network, host, client, observer);
+                using (new HostPacketRelay(host.Session, host, host.Router))
+                {
+                    int received = 0;
+                    observer.Router.Register(PacketType.MissileLaunch, (_, __) => received++);
+                    var launch = new MissileLaunchPacket
+                    {
+                        ShooterId = 2, OwnerTargetId = NetworkTargetId.FromCampaignEntity(42),
+                        MissileInstanceId = 1, MissileType = "V750", HasFlightState = true
+                    };
+                    client.BroadcastReliable(PacketSerializer.Serialize(PacketType.MissileLaunch,
+                        PacketSerializer.SerializeMissileLaunch(launch)));
+                    Pump(network, host, client, observer);
+                    Assert.That(received, Is.Zero, "A client cannot impersonate a host-owned SAM.");
+                    launch.OwnerTargetId = 2;
+                    client.BroadcastReliable(PacketSerializer.Serialize(PacketType.MissileLaunch,
+                        PacketSerializer.SerializeMissileLaunch(launch)));
+                    Pump(network, host, client, observer);
+                    Assert.That(received, Is.EqualTo(1), "Player-owned launches must still be relayed.");
+                }
+            }
+        }
+
+        [Test]
         public void HostRelay_RelaysClientAircraftState_ToOtherClientsOnly()
         {
             var network = new FakeNetworkHarness();
