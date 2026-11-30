@@ -28,44 +28,70 @@ namespace TCAMultiplayer
     /// BepInEx plugin entry point. ONLY bootstraps and wires components.
     /// No business logic — just creation and disposal.
     /// </summary>
-    [BepInPlugin(PluginMetadata.Guid, PluginMetadata.Name, PluginMetadata.Version)]
+    [BepInPlugin(PluginMetadata.Guid, PluginMetadata.Name, PluginMetadata.LoaderVersion)]
     public class Plugin : BaseUnityPlugin
     {
-        private const string Tag = "PLUGIN";
-        private Harmony _harmony;
-        private PluginRunner _runner;
+        private UpdateHost _updates;
 
         private void Awake()
         {
             Log.Init(Logger);
             ModConfig.Bind(Config);
-            // Debug logging stays on by default (VerboseAll defaults true);
-            // only an explicit VerboseAll=false in the config disables it.
             Log.DebugEnabled = ModConfig.VerboseAll?.Value ?? true;
-            Log.Info(Tag, $"TCAMP v{PluginMetadata.Version} initializing...");
+            _updates = gameObject.AddComponent<UpdateHost>();
+            _updates.Initialize();
+        }
 
+        private void OnDestroy() => _updates?.Stop();
+    }
+
+    // Loaded only after the independent updater verifies this game's compatibility.
+    internal sealed class GameplayBootstrap : IDisposable
+    {
+        private Harmony _harmony;
+        private PluginRunner _runner;
+        private GameObject _runnerGo;
+        public static IDisposable Begin()
+        {
+            var bootstrap = new GameplayBootstrap();
+            try { bootstrap.Initialize(); return bootstrap; }
+            catch { bootstrap.Dispose(); throw; }
+        }
+
+        private void Initialize()
+        {
+            ModProfileRuntime.Initialize();
+            NativeMapCameraCleanupPatch.Install();
             _harmony = new Harmony("com.tcamp.mod");
-            _harmony.PatchAll(typeof(Plugin).Assembly);
-            Log.Info(Tag, "Harmony patches applied");
+            _harmony.PatchAll(typeof(GameplayBootstrap).Assembly);
+            Log.Info("PLUGIN", "Harmony patches applied");
+            ModProfileRuntime.AdoptCompletedNativeLoad();
 
-            var runnerGo = new GameObject("TCAMP_Runner");
-            DontDestroyOnLoad(runnerGo);
-            _runner = runnerGo.AddComponent<PluginRunner>();
+            _runnerGo = new GameObject("TCAMP_Runner");
+            UnityEngine.Object.DontDestroyOnLoad(_runnerGo);
+            _runner = _runnerGo.AddComponent<PluginRunner>();
+            MainMenuPatch.AdoptExisting();
+            VersionNumberDisplayPatch.AdoptExisting();
 
             // Deep profiler: safe to arm only in-game (instrumented code also
             // runs under headless tests, where Time.* would throw).
             PerfProbe.Enabled = ModConfig.DeepProfiler?.Value ?? true;
             if (PerfProbe.Enabled)
-                runnerGo.AddComponent<PerfProbeBehaviour>();
+                _runnerGo.AddComponent<PerfProbeBehaviour>();
 
-            Log.Info(Tag, "TCAMP initialized");
+            Log.Info("PLUGIN", "TCAMP initialized");
         }
 
-        private void OnDestroy()
+        public void Dispose()
         {
+            ModProfileRuntime.Shutdown();
             _runner?.Shutdown();
+            _runner = null;
+            if (_runnerGo != null) UnityEngine.Object.Destroy(_runnerGo);
+            _runnerGo = null;
             _harmony?.UnpatchSelf();
-            Log.Info(Tag, "TCAMP shutdown");
+            _harmony = null;
+            Log.Info("PLUGIN", "TCAMP shutdown");
         }
     }
 
@@ -73,7 +99,7 @@ namespace TCAMultiplayer
     /// Persistent MonoBehaviour that drives the entire multiplayer Update loop.
     /// Created by Plugin, survives scene loads via DontDestroyOnLoad.
     /// </summary>
-    public class PluginRunner : MonoBehaviour
+    public partial class PluginRunner : MonoBehaviour
     {
         private const string Tag = "RUNNER";
 
@@ -96,23 +122,20 @@ namespace TCAMultiplayer
         // per-sortie kill log on the results screen (cleared on each spawn).
         private readonly List<CampaignKillEvent> _sortieCampaignKills = new List<CampaignKillEvent>();
         private RemoteAircraftManager _remoteManager;
-        private HostPacketRelay _hostRelay;
         private CampaignPvEManager _campaignPvE;
         private CampaignEntityStateManager _campaignEntities;
+        private NativeWorldReplication _world;
         private LocalAircraftStateReader _stateReader;
         private ModManifestCollector _modManifest;
         private MultiplayerRichPresence _presence;
         private bool _pendingManifestSend;
-        private string _loadedMapSceneName;
         private LoadingScreen _loadingScreen;
+        private readonly SceneLoadSequence _sceneLoads = new SceneLoadSequence();
+        private bool _flightUnloading;
         private float _lastDiagnosticsLogTime;
 
         // Combat sync
         private RadarSyncSystem _radarSync;
-        private MissileSyncSystem _missileSync;
-        private BombSyncSystem _bombSync;
-        private GunSyncSystem _gunSync;
-        private DamageSyncSystem _damageSync;
         private ExplosionSyncSystem _explosionSync;
         private CollisionSyncManager _collisionSync;
 
@@ -129,14 +152,9 @@ namespace TCAMultiplayer
         private Falcon.Game2.MainMenu _nativeMainMenu;
         private bool _suppressNativeMainMenuRestore;
         private bool _tearingDown;
-        private readonly object _updaterLock = new object();
-        private ModUpdater _updater;
         private string _updaterStatusMessage = "";
-        private bool _updaterStatusDirty;
-        private ModUpdateAvailable _pendingUpdateAvailable;
-        private ModUpdateResult _pendingUpdateNotice;
-        private bool _updateAvailablePromptShown;
-        private bool _updateNoticeShown;
+        private UpdateDecision _shownUpdate;
+        private StagedUpdate _shownStage;
         private LiveTestOptions _liveTest;
         private bool _liveSessionStarted;
         private bool _liveDefaultsApplied;
@@ -146,10 +164,18 @@ namespace TCAMultiplayer
         private float _liveNextGearToggleTime;
         private float _liveNextLockToggleTime;
         private bool _liveLockEngaged;
+        private bool _modRejoinAttempted;
+        private ulong _modRejoinSession;
 
         // ── Startup ─────────────────────────────────────────────────────
 
         private void Start()
+        {
+            try { Initialize(); UpdateHost.Instance?.MarkGameplayReady(); }
+            catch (Exception ex) { enabled = false; UpdateHost.Instance?.GameplayFailed(ex); }
+        }
+
+        private void Initialize()
         {
             _liveTest = LiveTestOptions.FromCommandLine();
 
@@ -157,13 +183,13 @@ namespace TCAMultiplayer
             {
                 MaxConnections = GameSession.ClampMaxPlayersTotal(ModConfig.HostMaxPlayersTotal?.Value ?? 8) - 1,
                 LocalBindAddress = ModConfig.LocalBindAddress?.Value ?? "",
-                AutoVpnBind = true,
-                ModVersion = PluginMetadata.Version
+                ModVersion = PluginMetadata.NetworkVersionFor(Application.version, typeof(UniAircraft).Assembly.ManifestModule.ModuleVersionId)
             };
             ApplyBandwidthPreset(config);
             _transport = CreateTransport(config);
 
             _connection = new ConnectionManager(_transport, config);
+            _connection.ConfigureRecoveryStore(System.IO.Path.Combine(BepInEx.Paths.BepInExRootPath, "cache", "TCAMP", "SessionRecovery"));
             _connection.OnSessionCreated += OnSessionCreated;
             _connection.OnSessionEnded += OnSessionEnded;
             _connection.OnConnectionFailed += OnConnectionFailed;
@@ -185,7 +211,7 @@ namespace TCAMultiplayer
             // UI (always available — independent of session)
             _menu = gameObject.AddComponent<MultiplayerMenu>();
             _menu.Init(_connection);
-            _menu.SetExternalStatusProvider(() => _updaterStatusMessage);
+            _menu.SetExternalStatusProvider(() => ModProfileRuntime.ActivationNotice ?? _updaterStatusMessage);
             _menu.OnMenuClosed = () =>
             {
                 if (_suppressNativeMainMenuRestore)
@@ -196,7 +222,7 @@ namespace TCAMultiplayer
             };
             _scoreboard = gameObject.AddComponent<ScoreboardHUD>();
             _respawnScreen = gameObject.AddComponent<RespawnScreen>();
-            StartUpdater();
+            if (UpdateHost.Instance != null) UpdateHost.Instance.CanPrompt = () => _activeSession == null && !ModProfileRuntime.IsProfileActive;
 
             // Wire main menu button → multiplayer menu + hide native main menu UI
             MainMenuPatch.OnMultiplayerClicked = mainMenu =>
@@ -225,9 +251,9 @@ namespace TCAMultiplayer
         /// Called once at startup and can be called again to recreate
         /// the transport when the user switches transport types.
         /// </summary>
-        private static ITransport CreateTransport(TransportConfig config)
+        private ITransport CreateTransport(TransportConfig config)
         {
-            if (ModConfig.GetTransportType() == Core.TransportType.SteamLobby)
+            if (_liveTest.ResolveTransport(ModConfig.GetTransportType(), ModProfileRuntime.Rejoin?.Transport) == TransportType.SteamLobby)
                 return new SteamP2PTransport(config);
             return new DirectUdpTransport(config);
         }
@@ -238,6 +264,7 @@ namespace TCAMultiplayer
         /// </summary>
         private void OnConnectionFailed(string reason)
         {
+            _modRejoinSession = 0;
             Log.Warning(Tag, $"Connection failed: {reason}");
         }
 
@@ -246,6 +273,7 @@ namespace TCAMultiplayer
         private float _lastStateSendTime;
         private float _stateSendAccumulator;
         private float _adaptiveStateSendRateHz = DefaultStateSendRateHz;
+        private int _adaptiveRecoveryStreak;
         private float _nextNetworkQualityUpdateTime;
         private long _lastReliableRetransmits;
         private long _lastReliableDrops;
@@ -290,7 +318,8 @@ namespace TCAMultiplayer
 
             ProcessUpdaterUi();
             long ts = System.Diagnostics.Stopwatch.GetTimestamp();
-            _connection?.Update(dt);            ts = Accum("connection", ts);
+            _connection?.Update(Time.unscaledDeltaTime); ts = Accum("connection", ts);
+            DriveModRejoin();
             DriveLiveTest();
             DriveLiveGearCycle();
             DriveLiveLockCycle();
@@ -304,31 +333,49 @@ namespace TCAMultiplayer
             }
 
             ts = System.Diagnostics.Stopwatch.GetTimestamp();
-            _modManifest?.Update(dt);           ts = Accum("modManifest", ts);
-            _lobby?.Update();                   ts = Accum("lobby", ts);
-            _campaignPvE?.Update(dt);           ts = Accum("campaignPvE", ts);
-            _respawnManager?.Update();          ts = Accum("respawn", ts);
+            _modManifest?.Update(Time.unscaledDeltaTime); ts = Accum("modManifest", ts);
+            _lobby?.Update();
+            if (_activeSession?.StateMachine.CurrentState == GameState.CatchingUp || _activeSession?.StateMachine.CurrentState == GameState.Loading)
+            {
+                string progress = _lobby?.LoadingStatus();
+                _connection?.SetStatusMessage(progress);
+                _loadingScreen?.SetProgress(1f, progress);
+            }
+            ts = Accum("lobby", ts);
+            SafeSubsystemTick("campaignPvE", () => _campaignPvE?.Update(dt)); ts = Accum("campaignPvE", ts);
+            SafeSubsystemTick("localRepair", TickLocalAircraftRepair);
+            SafeSubsystemTick("worldSync", () => _world?.Update(dt));        ts = Accum("worldSync", ts);
+            SafeSubsystemTick("respawn", () => _respawnManager?.Update());   ts = Accum("respawn", ts);
 
             var localAircraft = _spawnManager?.LocalAircraft;
-            // (Re)hook local part-destruction events; cheap no-op while the
-            // hooked aircraft is unchanged, resets/rehooks across respawns.
-            _damageSync?.HookLocalAircraft(localAircraft);
 
             ts = System.Diagnostics.Stopwatch.GetTimestamp();
-            _radarSync?.Update();               ts = Accum("radarSync", ts);
-            _missileSync?.Update();             ts = Accum("missileSync", ts);
-            _bombSync?.Update();                ts = Accum("bombSync", ts);
+            if (!LocalAircraftRepairPending && (_world?.CanObserveLocalNativeRadar() ?? true))
+                SafeSubsystemTick("radarSync", () => _radarSync?.Update());
+            ts = Accum("radarSync", ts);
             LogSessionDiagnostics(localAircraft);
             UpdateAdaptiveNetworkQuality();
 
-            if (localAircraft != null)
-            {
-                ts = System.Diagnostics.Stopwatch.GetTimestamp();
-                _gunSync?.Update(localAircraft);        ts = Accum("gunSync", ts);
-                _collisionSync?.Update(localAircraft);  ts = Accum("collisionSync", ts);
-            }
+            ts = System.Diagnostics.Stopwatch.GetTimestamp();
+            SafeSubsystemTick("collisionSync", () => _collisionSync?.Update(localAircraft)); ts = Accum("collisionSync", ts);
 
             ReportPerfIfDue();
+        }
+
+        private readonly Dictionary<string, float> _subsystemErrorLastLog = new Dictionary<string, float>();
+
+        private void SafeSubsystemTick(string name, Action tick)
+        {
+            try { tick(); }
+            catch (Exception ex)
+            {
+                float now = Time.unscaledTime;
+                if (!_subsystemErrorLastLog.TryGetValue(name, out float last) || now - last >= 5f)
+                {
+                    _subsystemErrorLastLog[name] = now;
+                    Log.Error(Tag, $"Subsystem '{name}' update failed: {ex.GetType().Name}: {ex.Message}");
+                }
+            }
         }
 
         private void ReportPerfIfDue()
@@ -473,124 +520,71 @@ namespace TCAMultiplayer
             return true;
         }
 
-        private void StartUpdater()
-        {
-            if (ModConfig.CheckForUpdatesOnLaunch?.Value != true)
-            {
-                Log.Info("UPDATER", "Update check disabled by config");
-                return;
-            }
-
-            _updater = new ModUpdater(new UpdateSettings
-            {
-                LatestReleaseApiUrl = ModConfig.UpdateApiUrl?.Value,
-                CurrentVersion = PluginMetadata.Version,
-                CurrentPluginPath = Assembly.GetExecutingAssembly().Location,
-                TimeoutMilliseconds = 15000
-            });
-            _updater.OnStatusChanged += HandleUpdaterStatusChanged;
-            _updater.OnUpdateAvailable += HandleUpdateAvailable;
-            _updater.OnUpdateReady += HandleUpdateReady;
-            _updater.CheckForUpdatesAsync().Forget();
-        }
-
-        private void HandleUpdaterStatusChanged(string message)
-        {
-            lock (_updaterLock)
-            {
-                _updaterStatusMessage = message ?? "";
-                _updaterStatusDirty = true;
-            }
-        }
-
-        private void HandleUpdateAvailable(ModUpdateAvailable update)
-        {
-            lock (_updaterLock)
-            {
-                _pendingUpdateAvailable = update;
-                _updaterStatusMessage = update != null
-                    ? $"TCAMP {update.TagName} is available"
-                    : "";
-                _updaterStatusDirty = true;
-            }
-        }
-
-        private void HandleUpdateReady(ModUpdateResult result)
-        {
-            lock (_updaterLock)
-            {
-                _pendingUpdateNotice = result;
-                _updaterStatusMessage = result?.Message ?? "";
-                _updaterStatusDirty = true;
-            }
-        }
-
         private void ProcessUpdaterUi()
         {
-            bool refreshMenu;
-            ModUpdateAvailable available;
-            ModUpdateResult notice;
-            lock (_updaterLock)
+            var updates = UpdateHost.Instance;
+            if (updates == null || ModProfileRuntime.IsProfileActive) return;
+            if (_updaterStatusMessage != updates.Status)
             {
-                refreshMenu = _updaterStatusDirty;
-                _updaterStatusDirty = false;
-                available = _pendingUpdateAvailable;
-                notice = _pendingUpdateNotice;
-            }
-
-            if (refreshMenu)
+                _updaterStatusMessage = updates.Status;
                 _menu?.RefreshIfVisible();
-
-            if (!_updateAvailablePromptShown && available != null && UIFactory.HasPrefabs && _activeSession == null)
+            }
+            if (!UIFactory.HasPrefabs || _activeSession != null) return;
+            var available = updates.Available;
+            if (available != null && _shownUpdate != available)
             {
-                _updateAvailablePromptShown = true;
-                string current = string.IsNullOrWhiteSpace(available.CurrentVersion)
-                    ? PluginMetadata.Version
-                    : available.CurrentVersion;
-                string intro = available.IsNewerVersion
-                    ? "There is a newer version of TCAMP available."
-                    : "There is an updated TCAMP build available.";
-                string availableMessage =
-                    $"{intro}\n\nCurrent: v{current}\nLatest: {available.TagName}\n\nUpdate now?";
-                UIFactory.ShowConfirmDialog(
-                    "TCAMP UPDATE AVAILABLE",
-                    availableMessage,
-                    "UPDATE NOW",
-                    "NOT NOW",
-                    () => _updater?.DownloadAndStageUpdateAsync(available).Forget(),
-                    () => SetUpdaterStatus("Update skipped"));
+                _shownUpdate = available;
+                string title = available.Action == UpdateAction.CompatibilitySwitch ? "TCAMP COMPATIBILITY SWITCH"
+                    : available.Action == UpdateAction.Repair ? "TCAMP REPAIR" : "TCAMP UPDATE AVAILABLE";
+                UIFactory.ShowConfirmDialog(title,
+                    available.Message + "\n\nInstalled: " + PluginMetadata.Version + "\nSelected: " + available.Package.Version,
+                    "DOWNLOAD", "NOT NOW", () => updates.Download(available), updates.DismissAvailable);
                 return;
             }
-
-            if (_updateNoticeShown || notice == null || !UIFactory.HasPrefabs || _activeSession != null)
-                return;
-
-            _updateNoticeShown = true;
-            string message = $"TCAMP {notice.TagName} downloaded and verified."
-                + "\n\nRestart now to apply it. The game will close, replace the plugin, and reopen automatically.";
-            UIFactory.ShowConfirmDialog(
-                "TCAMP UPDATE READY",
-                message,
-                "RESTART NOW",
-                "LATER",
-                () => RestartForUpdate(notice),
-                () => SetUpdaterStatus("Update staged; restart later to apply"),
-                destructive: true);
-        }
-
-        private void RestartForUpdate(ModUpdateResult notice)
-        {
-            if (_updater?.TryApplyStagedUpdateAndRestart(notice) == true)
-                Application.Quit();
-        }
-
-        private void SetUpdaterStatus(string message)
-        {
-            lock (_updaterLock)
+            var stage = updates.Staged;
+            if (stage != null && _shownStage != stage)
             {
-                _updaterStatusMessage = message ?? "";
-                _updaterStatusDirty = true;
+                _shownStage = stage;
+                UIFactory.ShowConfirmDialog("TCAMP UPDATE READY",
+                    "TCAMP " + stage.Version + " is verified. Restart to apply it after the game closes. A backup will be kept.",
+                    "RESTART NOW", "LATER", updates.Restart,
+                    () => updates.SetStatus("Update staged. It will be offered again on your next launch."), destructive: false);
             }
+        }
+
+        private void DriveModRejoin()
+        {
+            if (_modRejoinSession != 0 && _activeSession?.SessionId > 0)
+            {
+                if (_activeSession.SessionId != _modRejoinSession)
+                {
+                    _modRejoinSession = 0;
+                    _connection.Disconnect();
+                    _connection.SetStatusMessage("The original lobby ended. Choose a lobby again; your mod downloads are cached.");
+                    return;
+                }
+                _modRejoinSession = 0;
+            }
+            if (_modRejoinAttempted || ModProfileRuntime.Rejoin == null || !ModProfileRuntime.LoadComplete || !UIFactory.HasPrefabs) return;
+            if (_connection.HasSession) { _modRejoinAttempted = true; return; }
+            var intent = ModProfileRuntime.Rejoin;
+            if (intent.Transport == "SteamLobby" && !Steamworks.SteamClient.IsValid)
+            {
+                if (Time.realtimeSinceStartup < 30) return;
+                _modRejoinAttempted = true; _connection.SetStatusMessage("Steam is unavailable. Your lobby mods are cached; reconnect when Steam is ready."); return;
+            }
+            _modRejoinAttempted = true;
+            try
+            {
+                if (string.IsNullOrWhiteSpace(intent.Address) || intent.Session == 0 || intent.Manifest != ModProfileRuntime.Active?.Hash)
+                    throw new InvalidOperationException("Saved lobby information is no longer valid.");
+                SetNativeMainMenuUIVisible(false);
+                _connection.JoinSession(intent.Address, intent.Port);
+                _menu?.ShowLobby();
+                _modRejoinSession = intent.Session;
+                if (_liveTest?.Enabled == true) _liveSessionStarted = true;
+            }
+            catch (Exception ex) { _modRejoinSession = 0; _connection.SetStatusMessage("Could not rejoin: " + ex.Message + " Your downloaded mods are cached."); }
         }
 
         private void DriveLiveTest()
@@ -604,6 +598,10 @@ namespace TCAMultiplayer
             }
 
             if (_activeSession == null || _lobby == null) return;
+
+            var liveLocal = _activeSession.GetLocalPlayer();
+            if (liveLocal == null) return;
+            if (!_activeSession.IsHost && !liveLocal.IsModsVerified) return;
 
             if (!_liveDefaultsApplied)
             {
@@ -778,6 +776,9 @@ namespace TCAMultiplayer
             catch (System.Exception ex)
             {
                 _liveSessionStarted = true;
+                // Autostart hid these buttons before attempting the connection.
+                // A failed attempt must leave the player with a usable menu.
+                SetNativeMainMenuUIVisible(true);
                 Log.Error("LIVE-TEST", $"Autostart failed: {ex}");
             }
         }
@@ -874,8 +875,7 @@ namespace TCAMultiplayer
             if (config == null) return;
 
             config.LocalBindAddress = ModConfig.LocalBindAddress?.Value ?? "";
-            config.AutoVpnBind = true;
-            config.ModVersion = PluginMetadata.Version;
+            config.ModVersion = PluginMetadata.NetworkVersionFor(Application.version, typeof(UniAircraft).Assembly.ManifestModule.ModuleVersionId);
             bool lowBandwidth = ModConfig.LowBandwidthMode?.Value ?? false;
             if (lowBandwidth)
             {
@@ -916,27 +916,83 @@ namespace TCAMultiplayer
             _lastReliableDrops = reliability.ReliableDropped;
 
             float configuredRate = ModConfig.StateSendRateHz?.Value ?? DefaultStateSendRateHz;
-            float targetRate = Mathf.Clamp(configuredRate, MinStateSendRateHz, MaxStateSendRateHz);
+            float baseRate = Mathf.Clamp(configuredRate, MinStateSendRateHz, MaxStateSendRateHz);
             bool lowBandwidth = ModConfig.LowBandwidthMode?.Value ?? false;
-
             if (lowBandwidth)
+                baseRate = Mathf.Min(baseRate, LowBandwidthStateSendRateHz);
+
+            var currentState = _activeSession.StateMachine.CurrentState;
+            bool inGameplay = currentState == GameState.InGame
+                || currentState == GameState.Spawning
+                || currentState == GameState.Respawning;
+            if (!inGameplay || _connection.ConnectedPeers.Count == 0)
             {
-                targetRate = Mathf.Min(targetRate, LowBandwidthStateSendRateHz);
+                // Outside active gameplay (lobby, loading, solo), only 2s keepalives
+                // flow. Do not misclassify idle keepalive gaps or scene-load pauses as
+                // link degradation — keep the clean base rate ready for match start.
+                _adaptiveStateSendRateHz = baseRate;
+                _adaptiveRecoveryStreak = 0;
+                return;
             }
-            else if (dropDelta > 0 || reliability.PendingCount >= 12 || retransmitDelta >= 16
-                || quality.SmoothedRttMs >= 450f || quality.SecondsSinceLastReceive >= 3.5f)
+
+            float targetRate = baseRate;
+            if (!lowBandwidth)
             {
-                targetRate = Mathf.Min(targetRate, BadQualityStateSendRateHz);
-            }
-            else if (reliability.PendingCount >= 5 || retransmitDelta >= 6
-                || quality.SmoothedRttMs >= 220f || quality.SecondsSinceLastReceive >= 2.0f)
-            {
-                targetRate = Mathf.Min(targetRate, PoorQualityStateSendRateHz);
+                bool multiPeerHost = _activeSession.IsHost && _connection.ConnectedPeers.Count > 1;
+                if (multiPeerHost)
+                {
+                    // In multi-client lobbies, one laggy Wi-Fi peer must NEVER throttle Host's
+                    // pose broadcast rate for healthy peers. Only step down Host's global send
+                    // rate when Host's own uplink appears congested across ALL connected peers.
+                    bool anyHealthyPeer = false;
+                    bool allBadPeers = true;
+                    foreach (ulong peerId in _connection.ConnectedPeers)
+                    {
+                        int peerPending = _connection.GetReliablePendingCount(peerId);
+                        float peerRttMs = _connection.GetPeerSmoothedRttMs(peerId);
+                        if (peerPending < 5 && (peerRttMs < 0f || peerRttMs < 220f))
+                            anyHealthyPeer = true;
+                        if (peerPending < 12 && (peerRttMs < 0f || peerRttMs < 450f))
+                            allBadPeers = false;
+                    }
+                    if (!anyHealthyPeer)
+                    {
+                        if (dropDelta > 0 || allBadPeers)
+                            targetRate = Mathf.Min(targetRate, BadQualityStateSendRateHz);
+                        else
+                            targetRate = Mathf.Min(targetRate, PoorQualityStateSendRateHz);
+                    }
+                }
+                else
+                {
+                    if (dropDelta > 0 || reliability.PendingCount >= 12 || retransmitDelta >= 16
+                        || quality.SmoothedRttMs >= 450f || quality.SecondsSinceLastReceive >= 5.0f)
+                    {
+                        targetRate = Mathf.Min(targetRate, BadQualityStateSendRateHz);
+                    }
+                    else if (reliability.PendingCount >= 5 || retransmitDelta >= 6
+                        || quality.SmoothedRttMs >= 220f || quality.SecondsSinceLastReceive >= 3.0f)
+                    {
+                        targetRate = Mathf.Min(targetRate, PoorQualityStateSendRateHz);
+                    }
+                }
             }
 
             targetRate = Mathf.Clamp(targetRate, MinStateSendRateHz, MaxStateSendRateHz);
             if (Mathf.Abs(targetRate - _adaptiveStateSendRateHz) < 0.5f)
+            {
+                _adaptiveRecoveryStreak = 0;
                 return;
+            }
+
+            if (targetRate > _adaptiveStateSendRateHz)
+            {
+                // Hysteresis: step down immediately on congestion, but require 2 consecutive
+                // clean 2-second windows before stepping back up so WAN send rates stay steady.
+                if (++_adaptiveRecoveryStreak < 2)
+                    return;
+            }
+            _adaptiveRecoveryStreak = 0;
 
             _adaptiveStateSendRateHz = targetRate;
             Log.Info(Tag,
@@ -988,18 +1044,18 @@ namespace TCAMultiplayer
 
         private void OnSessionEnded()
         {
+            _modRejoinSession = 0;
             TeardownSession();
         }
 
         private void FixedUpdate()
         {
-            // Gun bullet spawning must run at physics rate for consistent tracers
-            _gunSync?.FixedUpdate();
             SendLocalAircraftState(Time.fixedDeltaTime);
         }
 
         private void SendLocalAircraftState(float deltaTime)
         {
+            if (LocalAircraftRepairPending) return;
             if (_activeSession == null || _stateReader == null)
                 return;
 
@@ -1012,8 +1068,18 @@ namespace TCAMultiplayer
             if (!ShouldSendAircraftState(deltaTime))
                 return;
 
-            _lastStateSendTime = Time.time;
             var statePacket = _stateReader.ReadState(localAircraft, _activeSession.LocalPeerId, Time.fixedTime);
+
+            // Stationary parked-on-ramp throttle: when completely motionless on wheels
+            // with unchanged controls/flags for >= 0.5 s, send at 10 Hz instead of 60 Hz.
+            // Any flight, rolling, rotation, control input, or flag edge wakes to full 60 Hz immediately.
+            if (ShouldThrottleParkedAircraftSend(localAircraft, in statePacket, Time.fixedTime))
+                return;
+
+            _lastStateSendTime = Time.time;
+            _lastSentPose = statePacket;
+            _lastSentPoseAircraft = localAircraft;
+            _hasLastSentPose = true;
 
             // Gear flag edges are rare and important — log them so sender-side flag
             // corruption (the cause of remote gear cycling on its own) is visible.
@@ -1024,16 +1090,55 @@ namespace TCAMultiplayer
                               $"(native={localAircraft.LandingGear?.IsGearLowered.ToString() ?? "<null>"})");
             }
 
-            // Single-buffer frame path: [PacketType][payload] is serialized once
-            // into a pooled writer with front headroom, and the transport stamps
-            // its wire header in place instead of copying payload+frame arrays.
-            // Wire bytes are identical to the old Serialize + Broadcast path.
-            var writer = PacketSerializer.SerializeAircraftStateFrame(statePacket);
-            _connection?.BroadcastUnreliableFrame(writer.FrameBuffer, writer.DataOffset, writer.DataLength);
-            writer.Release();
+            _world?.SubmitAircraft(statePacket);
+        }
+
+        private bool ShouldThrottleParkedAircraftSend(UniAircraft aircraft, in AircraftStatePacket next, float nowFixed)
+        {
+            if (!_hasLastSentPose || !ReferenceEquals(aircraft, _lastSentPoseAircraft)
+                || !next.IsWeightOnWheels || !_lastSentPose.IsWeightOnWheels)
+            {
+                _parkedIdleSince = -1f;
+                return false;
+            }
+            float speedSq = next.VelX * next.VelX + next.VelY * next.VelY + next.VelZ * next.VelZ;
+            float angSq = next.AngVelX * next.AngVelX + next.AngVelY * next.AngVelY + next.AngVelZ * next.AngVelZ;
+            double dx = next.PosX - _lastSentPose.PosX;
+            double dy = next.PosY - _lastSentPose.PosY;
+            double dz = next.PosZ - _lastSentPose.PosZ;
+            float rotDot = Math.Abs(next.RotX * _lastSentPose.RotX + next.RotY * _lastSentPose.RotY
+                + next.RotZ * _lastSentPose.RotZ + next.RotW * _lastSentPose.RotW);
+            bool unchanged = speedSq < 0.0025f && angSq < 0.0001f
+                && (dx * dx + dy * dy + dz * dz) < 0.0001
+                && rotDot > 0.999999f
+                && next.Flags == _lastSentPose.Flags
+                && Math.Abs(next.Throttle - _lastSentPose.Throttle) < 0.004f
+                && Math.Abs(next.Pitch - _lastSentPose.Pitch) < 0.01f
+                && Math.Abs(next.Roll - _lastSentPose.Roll) < 0.01f
+                && Math.Abs(next.Yaw - _lastSentPose.Yaw) < 0.01f
+                && Math.Abs(next.BrakeState - _lastSentPose.BrakeState) < 0.004f
+                && Math.Abs(next.NozzleAngle - _lastSentPose.NozzleAngle) < 0.5f
+                && string.Equals(next.AircraftType, _lastSentPose.AircraftType, StringComparison.Ordinal);
+            if (!unchanged)
+            {
+                _parkedIdleSince = -1f;
+                return false;
+            }
+            if (_parkedIdleSince < 0f)
+            {
+                _parkedIdleSince = nowFixed;
+                return false;
+            }
+            if (nowFixed - _parkedIdleSince < 0.5f)
+                return false;
+            return (nowFixed - _lastSentPose.Timestamp) < 0.095f;
         }
 
         private bool _lastSentGearDown = true;
+        private bool _hasLastSentPose;
+        private UniAircraft _lastSentPoseAircraft;
+        private AircraftStatePacket _lastSentPose;
+        private float _parkedIdleSince = -1f;
 
         // ── Session lifecycle ───────────────────────────────────────────
 
@@ -1062,6 +1167,7 @@ namespace TCAMultiplayer
                 session.SpawnType = (Core.LobbySpawnType)(ModConfig.HostSpawnType?.Value ?? 1);
                 session.TimeOfDay = (Core.TimeOfDaySetting)(ModConfig.HostTimeOfDay?.Value ?? 1);
                 session.AircraftCollisionsEnabled = ModConfig.HostAircraftCollisions?.Value ?? true;
+                session.AllowMidSessionJoin = ModConfig.HostAllowMidSessionJoin?.Value ?? true;
                 session.CampaignAllowCustomLoadouts = ModConfig.HostCampaignCustomLoadouts?.Value ?? false;
                 session.MaxPlayersTotal = GameSession.ClampMaxPlayersTotal(ModConfig.HostMaxPlayersTotal?.Value ?? 8);
                 session.TeamCount = GameSession.ClampTeamCount(ModConfig.HostTeamCount?.Value ?? 2);
@@ -1074,12 +1180,13 @@ namespace TCAMultiplayer
                 _connection.Config.MaxConnections = Math.Max(0, session.MaxPlayersTotal - 1);
             }
             _presence?.ShowForSession(session);
-            _hostRelay = new HostPacketRelay(session, _connection, router);
             _campaignPvE = new CampaignPvEManager(session, _connection, router);
-            _campaignEntities = new CampaignEntityStateManager(session, _connection, _aircraftSpawner, _originService);
+            _campaignEntities = new CampaignEntityStateManager(session, _aircraftSpawner, _originService);
             _campaignPvE.EntityStateManager = _campaignEntities;
             _campaignPvE.OnMissionStarted += HandleCampaignMissionStarted;
             _campaignPvE.OnMissionCompleted += HandleCampaignMissionCompleted;
+            _campaignPvE.OnObjectiveCompleted += (objName, isPrimary, display) =>
+                _scoreTracker?.RecordObjectiveCompleted(objName, isPrimary, display);
             // Game flow managers
             _lobby = new LobbyManager(session, _connection, router);
             _lobby.OnAllPlayersLoaded += OnAllPlayersLoaded;
@@ -1095,20 +1202,10 @@ namespace TCAMultiplayer
             _remoteManager = new RemoteAircraftManager(session, _aircraftSpawner, _originService);
             _stateReader = new LocalAircraftStateReader(_originService);
             _modManifest = new ModManifestCollector(session, _connection, router);
-            _modManifest.ModCheckingEnabled = ModConfig.HostCheckMods?.Value ?? true;
             _modManifest.OnCompatibilityAccepted += HandleModCompatibilityAccepted;
             _modManifest.OnCompatibilityMismatch += HandleModCompatibilityMismatch;
             _modManifest.OnSyncStatus += HandleModSyncStatus;
             _modManifest.OnCompatibilityStateChanged += HandleModCompatibilityStateChanged;
-
-            // Register AircraftState packet handler — routes incoming state to RemoteAircraftManager
-            router.Register(PacketType.AircraftState, HandleAircraftStateRaw);
-
-            // Handle AircraftChanged — update player info when a peer changes aircraft (e.g., respawn)
-            router.Register(PacketType.AircraftChanged, HandleAircraftChangedRaw);
-
-            // A peer voluntarily ended their sortie — drop their clone (no death).
-            router.Register(PacketType.CampaignEndSortie, HandleEndSortieRaw);
 
             // Clients' perf reports — host logs them as [PERF-PEER].
             router.Register(PacketType.PerfReport, HandlePerfReportRaw);
@@ -1129,31 +1226,30 @@ namespace TCAMultiplayer
             // Combat sync systems
             _radarSync = new RadarSyncSystem(session, _connection, router, _remoteManager,
                 () => _spawnManager?.LocalAircraft, _campaignEntities);
-            _missileSync = new MissileSyncSystem(session, _connection, router, _remoteManager, _originService, _campaignEntities);
-            _gunSync = new GunSyncSystem(session, _connection, router, _remoteManager);
-            _damageSync = new DamageSyncSystem(session, _connection, router, _remoteManager, _campaignEntities, _originService,
+            SamTargetLossPatch.IsHostCampaign = () => session.IsHost && session.IsCampaignPvE;
+            _explosionSync = new ExplosionSyncSystem(session, _connection, router, _originService, _remoteManager);
+            _collisionSync = new CollisionSyncManager(session, _remoteManager, _originService,
                 () => _spawnManager?.LocalAircraft);
-            _explosionSync = new ExplosionSyncSystem(session, _connection, router, _eventBridge, _originService, _remoteManager);
-            _explosionSync.IsCampaignEntityDamageable =
-                d => _campaignEntities?.IsCampaignEntityDamageable(d) ?? false;
-            _collisionSync = new CollisionSyncManager(session, _connection, router, _remoteManager, _originService,
-                () => _spawnManager?.LocalAircraft);
-            _bombSync = new BombSyncSystem(session, _connection, router, _remoteManager, _originService, _campaignEntities);
             _deathCoordinator = new DeathEventCoordinator(
                 session,
                 _remoteManager,
                 _eventBridge,
                 () => _spawnManager?.LocalAircraft,
                 GetCurrentLocalLifeId,
-                _scoreTracker.HandleLocalDeathReport);
-            _damageSync.OnRemoteDamageApplied += _deathCoordinator.RememberRemoteDamage;
+                report =>
+                {
+                    if (session.IsHost && _world?.Active == true) _world.HandleRemoteDeathReport(report);
+                    else _scoreTracker.HandleLocalDeathReport(report);
+                });
             // Host-authoritative campaign AI/entity kill credit (Campaign PvE).
             _campaignKillTracker = new CampaignKillTracker(
                 session,
                 _campaignEntities,
                 _remoteManager,
                 () => _spawnManager?.LocalAircraft,
-                _scoreTracker);
+                _scoreTracker,
+                target => _world?.ResolveCampaignAttackerPeer(target) ?? 0,
+                (entityId, killerId) => _world?.ResolveCampaignAssists(entityId, killerId));
             _scoreTracker.OnCampaignKillRecorded += HandleCampaignKillRecorded;
 
             // Wire UI to session-scoped systems
@@ -1179,14 +1275,6 @@ namespace TCAMultiplayer
             _pendingManifestSend = !session.IsHost;
 
             // Wire Harmony patch delegates
-            DamagePatch.IsRemoteClone = d =>
-                (_remoteManager?.IsRemoteCloneDamageable(d) ?? false)
-                || (!session.IsHost && (_campaignEntities?.IsCampaignEntityDamageable(d) ?? false));
-            DamagePatch.IsRemoteSourceTarget = t =>
-                (_remoteManager?.IsRemoteTarget(t) ?? false)
-                || (!session.IsHost && (_campaignEntities?.IsCampaignEntityTarget(t) ?? false));
-            DamagePatch.AllowRemoteCloneNativeDamage =
-                (d, source) => _remoteManager?.ShouldAllowRemoteDeathSequenceDamage(d, source) ?? false;
             // Client-side simulated AI rounds vanish quietly at end of life
             // instead of self-destructing in synchronized max-range airbursts.
             BulletTimeoutPatch.IsClientSimulatedAiSource = t =>
@@ -1198,15 +1286,15 @@ namespace TCAMultiplayer
             SortieEndPatch.CanEndSortie = CanEndLocalSortie;
             SortieEndPatch.OnEndSortie = RequestEndLocalSortie;
             SortieEndPatch.OnLoadoutRearmed = HandleLocalLoadoutRearmed;
+            SortieEndPatch.CaptureRearmContinuation = CaptureNativeRearmContinuation;
             GamePausePatch.IsMultiplayerSession = () => session.StateMachine.CurrentState != GameState.Disconnected;
             EnvironmentPatch.IsMultiplayerSession = () => session.StateMachine.CurrentState != GameState.Disconnected;
             EnvironmentPatch.GetDeterministicSeed = () => 42;
-            // Perf (Phase 2.4): the native FireControl polls these delegates every
+            // Perf (Phase 2.4): the native FireControl polls this delegate every
             // Update tick per gun-equipped aircraft. The component-tree walks
             // (UniAircraft parent, Target child, RemoteAircraftController) are
-            // cached per FireControl instance ID; the remote/firing *decisions*
-            // (IsRemoteTarget / IsRemoteFiring / controller.IsFiring) stay
-            // per-call so behavior is unchanged.
+            // cached per FireControl instance ID; the remote decision
+            // (IsRemoteTarget) stays per-call.
             _fireControlCache.Clear();
             FireControlPatch.IsRemote = fc =>
             {
@@ -1220,17 +1308,6 @@ namespace TCAMultiplayer
                     && entry.Aircraft != null
                     && entry.Controller != null;
             };
-            FireControlPatch.GetRemoteFiring = fc =>
-            {
-                if (fc == null) return false;
-                var entry = GetFireControlCacheEntry(fc);
-                if (_gunSync != null && _remoteManager != null && entry.Target != null && _remoteManager.IsRemoteTarget(entry.Target))
-                    return _gunSync.IsRemoteFiring(entry.Target);
-                // Campaign AI clones drive their gun from the synced firing flag
-                // (CampaignEntityStatePacket flag 0x08) tracked by their controller.
-                return entry.Controller != null && entry.Controller.IsFiring;
-            };
-            FireControlPatch.ConfigureRemoteGun = fc => _gunSync?.ConfigureRemoteGunSafety(fc);
 
             // In co-op the mod owns the shared campaign pilot pool. Suppress the
             // native runtime's per-death pilot decrement + premature mission-fail
@@ -1244,10 +1321,42 @@ namespace TCAMultiplayer
                 session.GameMode == Core.MultiplayerGameMode.CampaignPvE
                 && (_campaignPvE?.IsActive ?? false);
             ArenaMissionRuntimePatch.IsAttritionAuthority = () => session.IsHost;
+            ArenaMissionRuntimePatch.IsRemotePlayerTarget = target => _remoteManager?.IsRemoteTarget(target) == true;
 
             // Campaign re-sortie gate: respawn allowed while the shared pilot pool lasts.
             _respawnManager.CampaignRespawnAllowed = () => _campaignPvE?.CanRespawn ?? false;
 
+            _world = new NativeWorldReplication(session, _connection, _remoteManager, _campaignEntities,
+                _originService, () => _spawnManager?.LocalAircraft, _campaignPvE,
+                life => _spawnManager?.GetLocalAircraftForLife(life));
+            _spawnManager.ReturningAircraftRecord = () => _world?.GetLocalAircraftRecord();
+            _world.RebuildLivingLocalAircraft = RequestLocalAircraftRepair;
+            _world.LocalRepairPending = () => LocalAircraftRepairPending;
+            _world.LocalLoadoutEditing = () => SortieEndPatch.IsRearmOpenFor(_spawnManager?.LocalAircraft);
+            WorldCombatPatch.RadarHudReady = CanDrawNativeRadarHud;
+            _world.LocalRadarRestore = _radarSync.RestoreLocalWorldRadar;
+            _world.Fault += reason => _connection?.FailSession(reason);
+            _world.SetScoreTracker(_scoreTracker);
+            _lobby.CaptureJoinBaseline = _world.CaptureJoinBaseline;
+            _lobby.AcceptJoinBaseline = _world.AcceptJoinBaseline;
+            _lobby.JoinBaselineApplied = _world.JoinBaselineApplied;
+            _lobby.ValidateMissionEntry = _world.ValidateMissionEntry;
+            _lobby.ResetReturningInput = _world.ResetReturningInput;
+            _lobby.OnRejoinedDead += () =>
+            {
+                CloseMultiplayerMenuForGameplay();
+                _loadingScreen?.Close(true).Forget(); _loadingScreen = null;
+                _respawnManager?.ResumeAfterReconnect();
+            };
+            _respawnManager.IsLossConfirmed = (peer, life) => !_world.Active || _world.IsLossConfirmed(peer, life);
+            _world.RadarState += _radarSync.ApplyWorldRadar;
+            _radarSync.UseWorldAuthority(_world.GetAircraftInputStream);
+            _world.LocalDamageConfirmed += _deathCoordinator.RememberRemoteDamage;
+            _world.LocalAircraftLossConfirmed += life => HandleCanonicalLocalAircraftLoss(session, life);
+            _world.AuthoritativeDeath += _scoreTracker.HandleLocalDeathReport;
+            _scoreTracker.RemoteDeathReported = _world.HandleRemoteDeathReport;
+            _campaignEntities.TargetIdResolver = _world.ResolveTargetId;
+            _campaignEntities.TargetResolver = _world.ResolveTarget;
             Log.Info(Tag, "Session systems wired up");
         }
 
@@ -1394,86 +1503,96 @@ namespace TCAMultiplayer
 
         private async void OnGameStarting(string mapName)
         {
-            Log.Info(Tag, $"Game starting on map: {mapName}");
-            _presence?.ShowForSession(_activeSession);
-
+            var ticket = _sceneLoads.Begin();
+            var loadingSession = _activeSession;
+            var loadingLobby = _lobby;
+            var campaign = _campaignPvE;
+            var respawnMenu = _mapRespawnMenu;
+            uint match = loadingLobby?.MatchId ?? 0;
+            LoadingScreen screen = null;
+            bool ownsLoad = false, completed = false, publishedScreen = false;
+            Func<bool> current = () => ticket.IsCurrent && ReferenceEquals(_activeSession, loadingSession)
+                && ReferenceEquals(_lobby, loadingLobby) && loadingLobby?.MatchId == match
+                && loadingSession?.StateMachine.CurrentState == GameState.Loading;
             try
             {
-                // Hide the multiplayer menu without restoring the native main menu buttons.
-                CloseMultiplayerMenuForGameplay();
-
-                // Fully hide native MainMenu (cameras + UI) during gameplay
-                // Matches GameLogic.StartQuickMission pattern: ShowMainMenu(false) when entering flight
-                SetNativeMainMenuVisible(false);
-
+                await ticket.Previous;
+                if (!current()) return;
+                ownsLoad = true;
                 await WaitForFlightGameTeardown("before new game start");
+                if (!current()) return;
+                if (_flightUnloading || IsFlightGameSceneLoaded() || IsFlightGameInstanceAlive() || IsArenaSceneLoaded())
+                    throw new InvalidOperationException("The previous flight has not finished unloading");
 
-                string resolvedMapName = string.IsNullOrWhiteSpace(mapName)
-                    ? MapHelper.GetDefaultMapName()
-                    : mapName;
+                Log.Info(Tag, $"Game starting on map: {mapName} (match={match})");
+                _presence?.ShowForSession(loadingSession);
+                CloseMultiplayerMenuForGameplay();
+                SetNativeMainMenuVisible(false);
+                _menu?.ShowSessionProgress();
+                string resolvedMapName = string.IsNullOrWhiteSpace(mapName) ? MapHelper.GetDefaultMapName() : mapName;
+                screen = await LoadMapViaGameLogic(resolvedMapName, current);
+                if (!current()) return;
+                if (screen == null) throw new InvalidOperationException($"Failed to load multiplayer map '{resolvedMapName}'");
+                _loadingScreen = screen;
+                publishedScreen = true;
 
-                _loadingScreen = await LoadMapViaGameLogic(resolvedMapName);
-                if (_loadingScreen == null)
+                var loadOp = UnityEngine.SceneManagement.SceneManager.LoadSceneAsync(GameScenes.G2FlightGame,
+                    UnityEngine.SceneManagement.LoadSceneMode.Additive);
+                while (!loadOp.isDone)
                 {
-                    Log.Error(Tag, $"Failed to load multiplayer map '{resolvedMapName}'");
-                    _connection?.Disconnect();
-                    return;
+                    if (current() && screen != null) screen.SetProgress(loadOp.progress, "FLIGHT");
+                    await UniTask.Yield(); // Always finish the native operation before releasing scene ownership.
                 }
-
-                Log.Info(Tag, "Loading FlightGame scene...");
-                var loadOp = UnityEngine.SceneManagement.SceneManager.LoadSceneAsync(GameScenes.G2FlightGame, UnityEngine.SceneManagement.LoadSceneMode.Additive);
-                float simulatedLoading = 0f;
-                while (!loadOp.isDone || simulatedLoading < 1f)
-                {
-                    simulatedLoading += Time.deltaTime * 2f;
-                    _loadingScreen.SetProgress(loadOp.progress, "FLIGHT");
-                    await UniTask.Yield();
-                }
-                _loadingScreen.SetProgress(1f, "FLIGHT");
-
+                if (!current()) return;
+                screen.SetProgress(1f, "FLIGHT");
                 var flightScene = UnityEngine.SceneManagement.SceneManager.GetSceneByName(GameScenes.G2FlightGame);
-                if (flightScene.IsValid())
-                    UnityEngine.SceneManagement.SceneManager.SetActiveScene(flightScene);
-
-                Log.Info(Tag, "Waiting for FlightGame initialization...");
-                float timeout = Time.realtimeSinceStartup + 10f;
-                while (!IsFlightGameInstanceInScene(flightScene) && Time.realtimeSinceStartup < timeout)
+                if (flightScene.IsValid()) UnityEngine.SceneManagement.SceneManager.SetActiveScene(flightScene);
+                float deadline = Time.realtimeSinceStartup + 10f;
+                while (!IsFlightGameInstanceInScene(flightScene) && Time.realtimeSinceStartup < deadline && current())
                     await UniTask.Yield();
-
-                if (!IsFlightGameInstanceInScene(flightScene))
-                {
-                    Log.Error(Tag, "FlightGame.Instance timed out!");
-                    _connection?.Disconnect();
-                    return;
-                }
-
+                if (!current()) return;
+                if (!IsFlightGameInstanceInScene(flightScene)) throw new InvalidOperationException("FlightGame initialization timed out");
                 ApplySessionEnvironment();
-                if (_activeSession?.GameMode == Core.MultiplayerGameMode.CampaignPvE)
+                if (loadingSession.IsCampaignPvE)
                 {
-                    bool arenaReady = await _campaignPvE.LoadArenaSceneAndInitialize(_loadingScreen);
-                    if (!arenaReady)
-                    {
-                        Log.Error(Tag, "Campaign PvE Arena initialization failed");
-                        _connection?.Disconnect();
-                        return;
-                    }
-                    // Now that the arena mission is loaded (host and client both run
-                    // this), apply its designed time-of-day, overriding the lobby
-                    // preset that ApplySessionEnvironment set above. Matches native.
+                    bool arenaReady = await campaign.LoadArenaSceneAndInitialize(screen, current);
+                    if (!current()) return;
+                    if (!arenaReady) throw new InvalidOperationException("Campaign arena initialization failed");
                     ApplyCampaignTimeOfDay();
                 }
-
-                Log.Info(Tag, "FlightGame initialized — sending loading complete");
-                _lobby?.SendLoadingComplete();
+                else
+                {
+                    await respawnMenu.PreloadArenaScene(current);
+                    if (!current()) return;
+                }
+                completed = true;
+                loadingLobby.SendLoadingComplete(match);
+                Log.Info(Tag, $"FlightGame initialized for match {match}");
             }
-            catch (System.Exception ex)
+            catch (Exception ex)
             {
-                Log.Error(Tag, $"Scene loading failed: {ex}");
-                _connection?.Disconnect();
+                Log.Error(Tag, $"Scene loading failed (match={match}, current={current()}): {ex}");
+                if (current()) _connection?.FailSession(ex.Message);
+            }
+            finally
+            {
+                try
+                {
+                    if (ownsLoad && !completed)
+                    {
+                        if (screen != null && (!publishedScreen || ReferenceEquals(_loadingScreen, screen)))
+                            screen.Close(true).Forget();
+                        if (ReferenceEquals(_loadingScreen, screen)) _loadingScreen = null;
+                        campaign?.ResetForLobby();
+                        await UnloadFlightGameScene("abandoned match load");
+                    }
+                }
+                catch (Exception ex) { Log.Warning(Tag, $"Abandoned load cleanup failed: {ex.Message}"); }
+                finally { ticket.Complete(); }
             }
         }
 
-        private async UniTask<LoadingScreen> LoadMapViaGameLogic(string mapName)
+        private async UniTask<LoadingScreen> LoadMapViaGameLogic(string mapName, Func<bool> isCurrent)
         {
             var gameLogic = Falcon.Game2.GameLogic.Instance;
             if (gameLogic == null)
@@ -1499,7 +1618,7 @@ namespace TCAMultiplayer
 
             var taskObj = loadMapMethod.Invoke(gameLogic, new object[] { mapName });
             var loadingScreen = await (UniTask<LoadingScreen>)taskObj;
-            _loadedMapSceneName = mapData.SceneName;
+            if (!isCurrent()) return loadingScreen;
 
             var loadedMap = gameLogic.LoadedMap;
             if (loadedMap == null || loadedMap.MapName != mapName)
@@ -1510,6 +1629,7 @@ namespace TCAMultiplayer
             }
 
             Log.Info(Tag, $"Map initialized: {loadedMap.MapName} ({loadedMap.DisplayName}), airfields={loadedMap.Airfields?.Count ?? 0}");
+            _world?.CaptureMapIdentityAnchors(mapData.SceneName);
             return loadingScreen;
         }
 
@@ -1579,6 +1699,9 @@ namespace TCAMultiplayer
 
         private void OnAllPlayersLoaded()
         {
+            CloseMultiplayerMenuForGameplay();
+            if (_activeSession?.RestoreAircraftOnJoin == true)
+            { SpawnLocalPlayerIntoFlight(); return; }
             // Campaign PvE shows the native Arena briefing menu (map, objectives,
             // loadout, START SORTIE) and defers the spawn until the player presses
             // START SORTIE — matching native single-player. Other modes spawn now.
@@ -1592,22 +1715,85 @@ namespace TCAMultiplayer
                 return;
             }
 
-            // Dogfight modes: preload the native Arena scene in the background so
-            // the map respawn menu is ready by the first death.
-            _mapRespawnMenu?.PreloadArenaScene();
-
             SpawnLocalPlayerIntoFlight();
         }
 
-        private void SpawnLocalPlayerIntoFlight()
+        private void HandleCanonicalLocalAircraftLoss(GameSession session, uint life)
         {
+            CompleteCanonicalLocalAircraftLoss(_activeSession, session, life, endedLife =>
+            {
+                _loadingScreen?.Close(true).Forget();
+                _loadingScreen = null;
+                _spawnManager?.ConfirmLocalAircraftLoss(endedLife);
+            }, () => _respawnManager?.HandleLocalDeath(null));
+        }
+
+        internal static void CompleteCanonicalLocalAircraftLoss(GameSession activeSession, GameSession session,
+            uint life, Action<uint> cleanup, Action resumeDeath)
+        {
+            var local = session?.GetLocalPlayer();
+            if (session == null || life == 0 || !ReferenceEquals(session, activeSession) || session.StateMachine.CurrentState != GameState.InGame
+                || local == null || local.LifeId != life || local.IsAlive || !local.IsAwaitingRespawn) return;
+            cleanup?.Invoke(life);
+            // Native destruction may already have notified SpawnManager while
+            // Spawning, when RespawnManager could not transition. A repeated
+            // cleanup is accepted but emits no event; finish that deferred flow.
+            if (session.StateMachine.CurrentState == GameState.InGame && local.LifeId == life
+                && !local.IsAlive && local.IsAwaitingRespawn) resumeDeath?.Invoke();
+        }
+
+        // Used before and after every restore yield, before attaching controls and
+        // before entering flight. A terminal actor may already be marked applied:
+        // restoration must recheck the life rather than wait for another adapter call.
+        internal static bool ContinueLocalAircraftSpawn(GameSession activeSession, GameSession spawningSession,
+            WorldScope spawningScope, uint spawningLife, Action<uint> localLoss)
+        {
+            if (spawningSession == null || !ReferenceEquals(activeSession, spawningSession)
+                || !spawningScope.IsValid || !spawningScope.Equals(new WorldScope(spawningSession.SessionId, spawningSession.MatchId))
+                || spawningLife == 0 || spawningSession.GetLocalPlayer()?.LifeId != spawningLife
+                || spawningSession.StateMachine.CurrentState != GameState.Spawning) return false;
+            if (spawningSession.IsCurrentLiveLife(spawningSession.LocalPeerId, spawningLife)) return true;
+            var local = spawningSession.GetLocalPlayer();
+            if (!local.IsAlive && local.IsAwaitingRespawn)
+            {
+                spawningSession.RestoreAircraftOnJoin = false;
+                // The existing cleanup/respawn route starts in InGame. Enter that
+                // phase only to finish the ended life, without attaching controls,
+                // unblocking input, reporting a death or granting another life.
+                if (spawningSession.StateMachine.TryTransition(GameState.InGame)) localLoss?.Invoke(spawningLife);
+            }
+            return false;
+        }
+
+        private async void SpawnLocalPlayerIntoFlight()
+        {
+            var spawningSession = _activeSession;
+            var spawningWorld = _world;
+            var spawningScope = new WorldScope(spawningSession?.SessionId ?? 0, spawningSession?.MatchId ?? 0);
+            uint spawningLife = spawningSession?.GetLocalPlayer()?.LifeId ?? 0;
+            Action<uint> localLoss = life => HandleCanonicalLocalAircraftLoss(spawningSession, life);
+            if (!ContinueLocalAircraftSpawn(_activeSession, spawningSession, spawningScope, spawningLife, localLoss)) return;
             Log.Info(Tag, "Spawning local aircraft");
             var aircraft = _spawnManager?.SpawnLocalPlayer();
             if (aircraft == null)
             {
+                if (!ContinueLocalAircraftSpawn(_activeSession, spawningSession, spawningScope, spawningLife, localLoss)) return;
                 HandleLocalSpawnFailure("Failed to spawn local aircraft");
                 return;
             }
+            if (spawningSession?.RestoreAircraftOnJoin == true)
+            {
+                bool posed = spawningWorld?.RestoreLocalAircraftPose() == true;
+                float restoreDeadline = Time.realtimeSinceStartup + 15;
+                while (posed && ContinueLocalAircraftSpawn(_activeSession, spawningSession, spawningScope, spawningLife, localLoss)
+                    && !spawningWorld.EnsureLocalAircraftRestored() && Time.realtimeSinceStartup < restoreDeadline)
+                    await UniTask.Yield();
+                if (!ContinueLocalAircraftSpawn(_activeSession, spawningSession, spawningScope, spawningLife, localLoss)) return;
+                if (!posed || !spawningWorld.EnsureLocalAircraftRestored())
+                { HandleLocalSpawnFailure("Could not restore your aircraft. Reconnect to try again."); return; }
+                spawningSession.RestoreAircraftOnJoin = false;
+            }
+            if (!ContinueLocalAircraftSpawn(_activeSession, spawningSession, spawningScope, spawningLife, localLoss)) return;
             _sortieStartTime = Time.time;
             _sortieCampaignKills.Clear();
 
@@ -1620,6 +1806,7 @@ namespace TCAMultiplayer
                 return;
             }
 
+            PlayerCameraSetup.PrepareViewable(aircraft);
             flightGame.SetNewPlayerAircraft(aircraft);
             Log.Info(Tag, "FlightGame.SetNewPlayerAircraft — camera + controls attached");
 
@@ -1672,6 +1859,7 @@ namespace TCAMultiplayer
             }
 
             // 4. Ensure weapon input is not blocked
+            if (!ContinueLocalAircraftSpawn(_activeSession, spawningSession, spawningScope, spawningLife, localLoss)) return;
             if (flightGame.PlayerInput != null)
             {
                 flightGame.PlayerInput.IsInputBlockedFromGame = false;
@@ -1714,7 +1902,8 @@ namespace TCAMultiplayer
             _loadingScreen?.Close(true).Forget();
             _loadingScreen = null;
 
-            _activeSession?.StateMachine.TryTransition(GameState.InGame);
+            if (!ContinueLocalAircraftSpawn(_activeSession, spawningSession, spawningScope, spawningLife, localLoss)) return;
+            spawningSession.StateMachine.TryTransition(GameState.InGame);
             _presence?.ShowInGame(_activeSession, aircraft?.Data?.Name);
 
             // Lock the cursor for flight (native StartFlight callers do this —
@@ -1751,9 +1940,12 @@ namespace TCAMultiplayer
         /// </summary>
         private void HandleSessionStateChanged(GameState oldState, GameState newState)
         {
+            if (newState == GameState.ReturningToLobby || newState == GameState.Disconnected)
+                _sceneLoads.Invalidate();
+            _world?.OnStateChanged(newState);
             _presence?.ShowForSession(_activeSession);
 
-            bool leftGameplay = oldState == GameState.Loading
+            bool leftGameplay = oldState == GameState.CatchingUp || oldState == GameState.Loading
                 || oldState == GameState.Spawning
                 || oldState == GameState.InGame
                 || oldState == GameState.Respawning;
@@ -1785,7 +1977,11 @@ namespace TCAMultiplayer
                 _campaignPvE?.ResetForLobby();
 
             _spawnManager?.CleanupForLobbyReturn();
+            _radarSync?.ResetForLobbyReturn();
             _remoteManager?.RemoveAllPeers();
+            _deathCoordinator?.MarkLocalRespawned();
+            _localAircraftRepair = null;
+            _adaptiveStateSendRateHz = DefaultStateSendRateHz;
             _originService?.Reset();
 
             // Reset the game's static FloatingOrigin.TotalOffset so the next match
@@ -2098,50 +2294,8 @@ namespace TCAMultiplayer
 
         private void BroadcastEndSortie(ulong peerId)
         {
-            try
-            {
-                var payload = BitConverter.GetBytes(peerId);
-                var frame = PacketSerializer.Serialize(PacketType.CampaignEndSortie, payload);
-                _connection?.BroadcastReliable(frame);
-            }
-            catch (Exception ex)
-            {
-                Log.Warning(Tag, $"Failed to broadcast end-sortie: {ex.Message}");
-            }
-        }
-
-        // A peer ended their sortie: drop their stale clone and mark them awaiting
-        // respawn so a later re-sortie is accepted. No kill credited, no pilot lost.
-        private void HandleEndSortieRaw(ulong fromPeerId, byte[] data)
-        {
-            if (_activeSession == null) return;
-            var (_, payload) = PacketSerializer.Deserialize(data);
-            if (payload == null || payload.Length < sizeof(ulong)) return;
-
-            ulong peerId = BitConverter.ToUInt64(payload, 0);
-
-            // Authority: a sortie can only be ended by its own owner. On the host,
-            // a client sends its end-sortie directly, so the claimed peer must match
-            // the transport sender — otherwise a malicious client could end another
-            // player's life. Clients receive the packet relayed by the host
-            // (fromPeerId = host) and trust the payload actor, matching how
-            // HandleAircraftStateRaw treats relayed vs direct packets.
-            if (_activeSession.IsHost)
-            {
-                if (fromPeerId == _activeSession.LocalPeerId) return; // ignore our own echo
-                if (peerId != fromPeerId)
-                {
-                    Log.Warning(Tag, $"Rejected CampaignEndSortie from peer {fromPeerId} targeting peer {peerId}");
-                    return;
-                }
-            }
-
-            if (peerId == _activeSession.LocalPeerId) return; // our own end-sortie is handled locally
-
-            Log.Info(Tag, $"Peer {peerId} ended their sortie — removing clone");
-            _remoteManager?.MarkPeerDead(peerId);
-            _radarSync?.HandlePeerDeath(peerId);
-            _activeSession.EndPlayerLife(peerId);
+            // The host's world ends the life and retires the aircraft for every peer.
+            if (_world?.Active == true) _world.SubmitEndSortie();
         }
 
         // Loadout callback for the briefing LOADOUT button — only when custom
@@ -2216,6 +2370,7 @@ namespace TCAMultiplayer
             var flightGame = Falcon.Game2.FlightGame.Instance;
             if (flightGame != null)
             {
+                PlayerCameraSetup.PrepareViewable(aircraft);
                 flightGame.SetNewPlayerAircraft(aircraft);
                 Log.Info(Tag, "Re-attached camera and controls after respawn");
 
@@ -2333,6 +2488,12 @@ namespace TCAMultiplayer
             return Falcon.Game2.FlightGame.Instance != null;
         }
 
+        private static bool IsArenaSceneLoaded()
+        {
+            var scene = UnityEngine.SceneManagement.SceneManager.GetSceneByName(GameScenes.G2Arena);
+            return scene.IsValid() && scene.isLoaded;
+        }
+
         private static bool IsFlightGameInstanceInScene(UnityEngine.SceneManagement.Scene scene)
         {
             var flightGame = Falcon.Game2.FlightGame.Instance;
@@ -2345,13 +2506,13 @@ namespace TCAMultiplayer
         {
             float deadline = Time.realtimeSinceStartup + timeoutSeconds;
 
-            while ((IsFlightGameSceneLoaded() || IsFlightGameInstanceAlive())
+            while ((_flightUnloading || IsFlightGameSceneLoaded() || IsFlightGameInstanceAlive() || IsArenaSceneLoaded())
                 && Time.realtimeSinceStartup < deadline)
             {
                 await UniTask.Yield();
             }
 
-            if (IsFlightGameSceneLoaded() || IsFlightGameInstanceAlive())
+            if (_flightUnloading || IsFlightGameSceneLoaded() || IsFlightGameInstanceAlive() || IsArenaSceneLoaded())
             {
                 Log.Warning(Tag,
                     $"Timed out waiting for FlightGame teardown ({reason}); " +
@@ -2361,22 +2522,25 @@ namespace TCAMultiplayer
 
         private async UniTask UnloadFlightGameScene(string reason)
         {
+            if (_flightUnloading)
+            {
+                await WaitForFlightGameTeardown(reason);
+                return;
+            }
+            _flightUnloading = true;
             try
             {
-                var flightScene = UnityEngine.SceneManagement.SceneManager.GetSceneByName(GameScenes.G2FlightGame);
-                if (flightScene.IsValid() && flightScene.isLoaded)
+                foreach (string sceneName in new[] { GameScenes.G2Arena, GameScenes.G2FlightGame })
                 {
-                    Log.Info(Tag, $"Unloading FlightGame scene ({reason})");
-                    var unloadOp = UnityEngine.SceneManagement.SceneManager.UnloadSceneAsync(flightScene);
-                    while (unloadOp != null && !unloadOp.isDone)
-                        await UniTask.Yield();
+                    var scene = UnityEngine.SceneManagement.SceneManager.GetSceneByName(sceneName);
+                    if (!scene.IsValid() || !scene.isLoaded) continue;
+                    Log.Info(Tag, $"Unloading {sceneName} scene ({reason})");
+                    var unloadOp = UnityEngine.SceneManagement.SceneManager.UnloadSceneAsync(scene);
+                    while (unloadOp != null && !unloadOp.isDone) await UniTask.Yield();
                 }
             }
-            catch (System.Exception ex)
-            {
-                Log.Warning(Tag, $"FlightGame unload error ({reason}): {ex.Message}");
-            }
-
+            catch (Exception ex) { Log.Warning(Tag, $"FlightGame unload error ({reason}): {ex.Message}"); }
+            finally { _flightUnloading = false; }
             await WaitForFlightGameTeardown(reason);
         }
 
@@ -2438,13 +2602,14 @@ namespace TCAMultiplayer
         private void HandleKillConfirmed(KillConfirmPacket packet)
         {
             if (_activeSession == null) return;
+            // The validated current-life host score can be the only terminal
+            // signal when retirement overtakes every local actor/damage record.
+            if (!_activeSession.IsHost && packet.VictimId == _activeSession.LocalPeerId)
+                HandleCanonicalLocalAircraftLoss(_activeSession, packet.DeathSequence);
+            // Dead peer: drop their remote radar, stale pending locks, and
+            // warn-throttle state until their next respawn.
             if (packet.VictimId != _activeSession.LocalPeerId)
-            {
-                _gunSync?.SetPeerFiring(packet.VictimId, false);
-                // Dead peer: drop their remote radar, stale pending locks, and
-                // warn-throttle state until their next respawn.
                 _radarSync?.HandlePeerDeath(packet.VictimId);
-            }
 
             HandleCampaignPlayerDeath(packet.VictimId, packet.DeathSequence);
         }
@@ -2452,17 +2617,20 @@ namespace TCAMultiplayer
         private void HandleDeathConfirmed(AircraftDestroyedPacket packet)
         {
             if (_activeSession == null) return;
+            if (!_activeSession.IsHost && packet.VictimId == _activeSession.LocalPeerId)
+                HandleCanonicalLocalAircraftLoss(_activeSession, packet.DeathSequence);
             if (packet.VictimId != _activeSession.LocalPeerId)
-            {
-                _gunSync?.SetPeerFiring(packet.VictimId, false);
                 _radarSync?.HandlePeerDeath(packet.VictimId);
-            }
 
             // Native ejection: the aircraft is lost but the pilot survives —
             // the shared campaign pilot pool is NOT consumed (kills never carry
             // the ejected reason, so only this uncredited-death path checks it).
+            // The last flyer ejecting with an empty pool still ends the mission.
             if (DeathReportPacket.IsEjectionReason(packet.Reason))
+            {
+                CheckCampaignMissionFailure();
                 return;
+            }
 
             HandleCampaignPlayerDeath(packet.VictimId, packet.DeathSequence);
         }
@@ -2521,17 +2689,24 @@ namespace TCAMultiplayer
             }
 
             _campaignPvE.NotifyAuthoritativePlayerDeath();
+            CheckCampaignMissionFailure();
+        }
 
+        private void CheckCampaignMissionFailure()
+        {
+            if (_activeSession == null || !_activeSession.IsHost
+                || _activeSession.GameMode != Core.MultiplayerGameMode.CampaignPvE || _campaignPvE == null) return;
             if (_campaignPvE.PilotsAvailable <= 0 && AreAllCampaignPlayersDead())
-            {
                 _campaignPvE.FailMissionFromAllPlayersDead();
-            }
         }
 
         private void HandleCampaignMissionCompleted(bool success)
         {
             if (_activeSession?.GameMode != Core.MultiplayerGameMode.CampaignPvE)
                 return;
+
+            if (success && _activeSession.IsHost)
+                _scoreTracker?.RecordMissionVictory();
 
             if (!success)
             {
@@ -2567,156 +2742,51 @@ namespace TCAMultiplayer
             if (session == null || player == null)
                 return 0;
 
-            return player.LifeId != 0
-                ? player.LifeId
-                : session.BeginPlayerLife(player.PeerId);
+            return player.LifeId;
         }
 
-        private void HandleAircraftStateRaw(ulong fromPeerId, byte[] data)
+        private Func<bool> CaptureNativeRearmContinuation(UniAircraft aircraft)
         {
-            var (_, payload) = PacketSerializer.Deserialize(data);
-            if (payload == null) return;
-            var packet = PacketSerializer.DeserializeAircraftState(payload);
-            ulong ownerPeerId = packet.PlayerId != 0 ? packet.PlayerId : fromPeerId;
-
-            // Host: always accept state packets from clients to relay to other clients.
-            // Client: only accept during gameplay states to prevent lobby clones.
-            if (_activeSession != null)
-            {
-                if (_activeSession.IsHost)
-                {
-                    // Host processes all client state packets and relays them to other clients.
-                    if (fromPeerId == _activeSession.LocalPeerId)
-                        return; // Don't process our own packets
-
-                    // A client only sends its own aircraft state directly to the host,
-                    // so the claimed owner must match the sender. Reject spoofed owners
-                    // (HostPacketRelay validates the same before forwarding to peers).
-                    if (ownerPeerId != fromPeerId)
-                    {
-                        Log.Warning(Tag, $"Rejected AircraftState from peer {fromPeerId} for peer {ownerPeerId}");
-                        return;
-                    }
-                }
-                else
-                {
-                    // Client: only track during gameplay
-                    var state = _activeSession.StateMachine.CurrentState;
-                    if (state != GameState.Spawning
-                        && state != GameState.InGame
-                        && state != GameState.Respawning)
-                    {
-                        if (Log.DebugEnabled)
-                            Log.Debug(Tag, $"Ignored AircraftState: state={state}, fromPeer={fromPeerId}");
-                        return;
-                    }
-                }
-            }
-
-            if (ownerPeerId == _activeSession?.LocalPeerId) return;
-            if (Log.DebugEnabled)
-                Log.Debug(Tag, $"Received AircraftState from peer {ownerPeerId} (via {fromPeerId}), seq={packet.SequenceNumber}, type={packet.AircraftType}");
-            _remoteManager?.HandleStatePacket(ownerPeerId, packet);
-
+            var session = _activeSession;
+            var world = _world;
+            var spawner = _spawnManager;
+            ulong sessionId = session?.SessionId ?? 0;
+            uint match = session?.MatchId ?? 0, life = session?.GetLocalPlayer()?.LifeId ?? 0;
+            return () => session != null && world != null && life != 0
+                && ReferenceEquals(_activeSession, session) && session.SessionId == sessionId && session.MatchId == match
+                && ReferenceEquals(_world, world) && world.Active && ReferenceEquals(_spawnManager, spawner)
+                && session.StateMachine.CurrentState == GameState.InGame
+                && session.IsCurrentLiveLife(session.LocalPeerId, life) && !LocalAircraftRepairPending
+                && !ReferenceEquals(aircraft, null) && aircraft != null && ReferenceEquals(spawner?.LocalAircraft, aircraft);
         }
 
-        private void HandleAircraftChangedRaw(ulong fromPeerId, byte[] data)
+        private bool CanDrawNativeRadarHud()
         {
-            var (_, payload) = PacketSerializer.Deserialize(data);
-            if (payload == null) return;
-            var packet = PacketSerializer.DeserializeAircraftChanged(payload);
-            if (_activeSession != null
-                && _activeSession.IsHost
-                && fromPeerId != _activeSession.LocalPeerId
-                && packet.PlayerId != fromPeerId)
-            {
-                Log.Warning(Tag, $"Rejected AircraftChanged from peer {fromPeerId} for peer {packet.PlayerId}");
-                return;
-            }
-            var player = _activeSession?.GetPlayer(packet.PlayerId);
-            if (player != null)
-            {
-                player.SelectedAircraft = packet.AircraftType;
-                player.IsAlive = packet.IsAlive;
-                // Trailing (backward-compat) loadout: adopt it so future spawns
-                // use it, and re-arm an already-spawned remote clone in place
-                // (runway rearm does not respawn the aircraft). Apply even when
-                // the name is unchanged — a same-loadout restock refills the
-                // sender's stores/ammo without renaming the loadout.
-                if (!string.IsNullOrEmpty(packet.LoadoutName))
-                {
-                    player.SelectedLoadout = packet.LoadoutName;
-                    if (packet.PlayerId != _activeSession.LocalPeerId)
-                        _remoteManager?.ApplyLoadoutToSpawnedPeer(packet.PlayerId, packet.LoadoutName);
-                }
-                Log.Info(Tag, $"Peer {packet.PlayerId} aircraft changed to {packet.AircraftType}" +
-                              (string.IsNullOrEmpty(packet.LoadoutName) ? "" : $" (loadout {packet.LoadoutName})"));
-                _presence?.ShowForSession(_activeSession);
-            }
+            if (_world?.Active != true) return true;
+            if (LocalAircraftRepairPending) return false;
+            var aircraft = UniAircraft.Player;
+            // Preserve the native empty-player clearing path. A present player
+            // needs its own live sensor and fire control before these reads.
+            return aircraft == null || (aircraft.Radar != null && aircraft.Target != null
+                && ReferenceEquals(aircraft.Radar.OwnTarget, aircraft.Target) && aircraft.FireControl != null);
         }
 
-        /// <summary>
-        /// Local player completed a runway rearm (SortieEndPatch.OnLoadoutRearmed;
-        /// only fired for real rearms, never plain Resume/cancel). Refresh part
-        /// hooks, then adopt and broadcast the loadout so every peer re-arms our
-        /// clone in place — even when the loadout NAME is unchanged: a native
-        /// rearm restores stores/pylons/fuel/ammo without renaming the loadout,
-        /// and peers' clones would otherwise stay empty-winged. The host relay
-        /// fans client-origin AircraftChanged out to other clients.
-        /// </summary>
+        // Local player completed a runway rearm (SortieEndPatch.OnLoadoutRearmed;
+        // only fired for real rearms). The host's world validates the loadout and
+        // publishes the new epoch to every peer.
         private void HandleLocalLoadoutRearmed(string loadoutName)
         {
-            if (string.IsNullOrEmpty(loadoutName)) return;
-            var session = _activeSession;
-            if (session == null || _connection == null) return;
-
-            // Re-hook destructible parts and clear the per-life part-report
-            // dedupe so parts lost after the rearm are still broadcast. Note
-            // the native rearm (LoadLoadout) restores stores/pylons/fuel/ammo
-            // but does NOT repair destroyed WingDamage parts — the refresh
-            // just realigns hooks with the post-rearm part set; it is
-            // idempotent and cheap.
-            _damageSync?.RefreshLocalPartHooks();
-
-            var local = session.GetLocalPlayer();
-            if (local == null) return;
-            bool loadoutChanged = !string.Equals(
-                local.SelectedLoadout, loadoutName, StringComparison.Ordinal);
-            local.SelectedLoadout = loadoutName;
-            // Preserve the current aircraft type — receivers adopt AircraftType
-            // verbatim, so "Unknown" would clobber their view of our aircraft.
-            string aircraftType = local.SelectedAircraft;
-            if (string.IsNullOrEmpty(aircraftType))
-                aircraftType = _spawnManager?.LocalAircraft?.Data?.Name;
-            if (string.IsNullOrEmpty(aircraftType))
-            {
-                Log.Warning(Tag, $"Runway rearm: adopted loadout '{loadoutName}' but aircraft type unresolved — skipping broadcast");
-                return;
-            }
-            var packet = new AircraftChangedPacket
-            {
-                PlayerId = session.LocalPeerId,
-                AircraftType = aircraftType,
-                // Real local state, not hardcoded true — a dead/awaiting-respawn
-                // player must not be resurrected in peers' bookkeeping.
-                IsAlive = local.IsAlive,
-                LoadoutName = loadoutName
-            };
-            var payload = PacketSerializer.SerializeAircraftChanged(packet);
-            _connection.BroadcastReliable(PacketSerializer.Serialize(PacketType.AircraftChanged, payload));
-            Log.Info(Tag, loadoutChanged
-                ? $"Runway rearm: broadcast loadout change '{loadoutName}' (aircraft={aircraftType}, alive={local.IsAlive})"
-                : $"Runway rearm: broadcast same-loadout restock '{loadoutName}' (aircraft={aircraftType}, alive={local.IsAlive})");
+            if (_world?.Active == true) _world.SubmitRearm(loadoutName);
         }
 
         private void HandlePeerLeft(ulong peerId)
         {
             _modManifest?.CleanupPeer(peerId);
             _radarSync?.CleanupPeerRadar(peerId);
-            _missileSync?.CleanupPeerMissiles(peerId);
-            _bombSync?.CleanupPeerBombs(peerId);
-            _gunSync?.RemovePeer(peerId);
-            _remoteManager?.RemovePeer(peerId);
+            // Reserved pilots keep their authoritative aircraft (and its vulnerability)
+            // until they reconnect or their reservation expires.
+            if (_activeSession?.IsHost != true || _activeSession.GetPlayer(peerId) == null)
+                _remoteManager?.RemovePeer(peerId);
             Log.Info(Tag, $"Cleaned up disconnected peer {peerId}");
             _presence?.ShowForSession(_activeSession);
         }
@@ -2768,15 +2838,13 @@ namespace TCAMultiplayer
         private void TeardownSession()
         {
             if (_tearingDown) return;  // Prevent re-entrant teardown
+            _sceneLoads.Invalidate();
             _tearingDown = true;
             try
             {
             if (_connection != null)
             {
                 _connection.OnPeerLeft -= HandlePeerLeft;
-                _connection.Router.Unregister(PacketType.AircraftState, HandleAircraftStateRaw);
-                _connection.Router.Unregister(PacketType.AircraftChanged, HandleAircraftChangedRaw);
-                _connection.Router.Unregister(PacketType.CampaignEndSortie, HandleEndSortieRaw);
                 _connection.Router.Unregister(PacketType.PerfReport, HandlePerfReportRaw);
             }
 
@@ -2814,19 +2882,15 @@ namespace TCAMultiplayer
                 _campaignPvE.OnMissionStarted -= HandleCampaignMissionStarted;
                 _campaignPvE.OnMissionCompleted -= HandleCampaignMissionCompleted;
             }
+            _localAircraftRepair = null;
+            _adaptiveStateSendRateHz = DefaultStateSendRateHz;
+            _world?.Dispose(); _world = null;
             _campaignPvE?.Dispose(); _campaignPvE = null;
             _campaignEntities?.Dispose(); _campaignEntities = null;
-            _hostRelay?.Dispose(); _hostRelay = null;
             _collisionSync?.Dispose(); _collisionSync = null;
             _explosionSync?.Dispose(); _explosionSync = null;
-            if (_damageSync != null && _deathCoordinator != null)
-                _damageSync.OnRemoteDamageApplied -= _deathCoordinator.RememberRemoteDamage;
             _campaignKillTracker?.Dispose(); _campaignKillTracker = null;
             _deathCoordinator?.Dispose(); _deathCoordinator = null;
-            _damageSync?.Dispose(); _damageSync = null;
-            _gunSync?.Dispose(); _gunSync = null;
-            _bombSync?.Dispose(); _bombSync = null;
-            _missileSync?.Dispose(); _missileSync = null;
             _radarSync?.Dispose(); _radarSync = null;
 
             // Game flow
@@ -2849,6 +2913,7 @@ namespace TCAMultiplayer
                 _scoreTracker.OnScoresChanged -= HandleScoresChanged;
                 _scoreTracker.OnCampaignKillRecorded -= HandleCampaignKillRecorded;
             }
+            _scoreboard?.Init(null, null);
             _scoreTracker?.Dispose(); _scoreTracker = null;
             _consumedCampaignDeaths.Clear();
             _sortieCampaignKills.Clear();
@@ -2895,10 +2960,8 @@ namespace TCAMultiplayer
             _respawnScreen?.HideForSessionEnd();
 
             // Clear Harmony delegates
-            DamagePatch.IsRemoteClone = null;
-            DamagePatch.IsRemoteSourceTarget = null;
+            SamTargetLossPatch.IsHostCampaign = null;
             BulletTimeoutPatch.IsClientSimulatedAiSource = null;
-            DamagePatch.AllowRemoteCloneNativeDamage = null;
             DamagePatch.NetworkDamageDepth = 0;
             SortieEndPatch.IsMultiplayerSession = null;
             SortieEndPatch.IsHost = null;
@@ -2907,15 +2970,16 @@ namespace TCAMultiplayer
             SortieEndPatch.CanEndSortie = null;
             SortieEndPatch.OnEndSortie = null;
             SortieEndPatch.OnLoadoutRearmed = null;
+            SortieEndPatch.CaptureRearmContinuation = null;
+            WorldCombatPatch.RadarHudReady = null;
             ArenaMissionRuntimePatch.SuppressNativePilotLoss = null;
             ArenaMissionRuntimePatch.IsAttritionAuthority = null;
+            ArenaMissionRuntimePatch.IsRemotePlayerTarget = null;
             GamePausePatch.IsMultiplayerSession = null;
             UnregisterPauseMenuInput();
             EnvironmentPatch.IsMultiplayerSession = null;
             EnvironmentPatch.GetDeterministicSeed = null;
             FireControlPatch.IsRemote = null;
-            FireControlPatch.GetRemoteFiring = null;
-            FireControlPatch.ConfigureRemoteGun = null;
             _fireControlCache.Clear();
             ArenaMissionRuntimePatch.SuppressNativePilotLoss = null;
 
@@ -2939,8 +3003,7 @@ namespace TCAMultiplayer
                 _loadingScreen?.Close(true).Forget();
                 _loadingScreen = null;
 
-                var flightScene = UnityEngine.SceneManagement.SceneManager.GetSceneByName(GameScenes.G2FlightGame);
-                if (flightScene.IsValid() && flightScene.isLoaded)
+                if (IsFlightGameSceneLoaded() || IsArenaSceneLoaded())
                 {
                     UnloadFlightGameScene("session teardown").Forget();
                 }
@@ -2952,7 +3015,6 @@ namespace TCAMultiplayer
                     // multiplayer start calls GameLogic.LoadMap, which unloads/replaces it correctly.
                     Log.Info(Tag, $"Keeping map scene loaded for menu background: {gameLogic.LoadedMap.MapName}");
                 }
-                _loadedMapSceneName = null;
             }
             catch (System.Exception ex)
             {
@@ -2974,12 +3036,8 @@ namespace TCAMultiplayer
             _eventBridge?.Dispose();
             _aircraftSpawner?.Dispose();
             _originService?.Dispose();
-            if (_updater != null)
-            {
-                _updater.OnStatusChanged -= HandleUpdaterStatusChanged;
-                _updater.OnUpdateAvailable -= HandleUpdateAvailable;
-                _updater.OnUpdateReady -= HandleUpdateReady;
-            }
+            MainMenuPatch.OnMultiplayerClicked = null;
+            if (UpdateHost.Instance != null) UpdateHost.Instance.CanPrompt = null;
             if (_connection != null)
             {
                 _connection.OnSessionCreated -= OnSessionCreated;
@@ -3001,9 +3059,9 @@ namespace TCAMultiplayer
             Shutdown();
         }
 
-        private enum LiveTestRole { None, Host, Client }
+        internal enum LiveTestRole { None, Host, Client }
 
-        private sealed class LiveTestOptions
+        internal sealed class LiveTestOptions
         {
             public bool Enabled;
             public bool AutoStart;
@@ -3012,6 +3070,7 @@ namespace TCAMultiplayer
             public bool CampaignPvE;
             public string CampaignMission = "";
             public LiveTestRole Role = LiveTestRole.None;
+            public TransportType? TransportOverride;
             public string Address = "127.0.0.1";
             public int Port = 7777;
             public float StartDelaySeconds = 2f;
@@ -3023,10 +3082,20 @@ namespace TCAMultiplayer
             // RWR threat warning sync chain end-to-end.
             public float LockCycleSeconds;
 
-            public static LiveTestOptions FromCommandLine()
+            internal TransportType ResolveTransport(TransportType configured, string rejoinTransport = null)
+            {
+                // A managed Mod Sync restart must retain its approved session's
+                // transport. Otherwise an explicit launcher choice wins without
+                // rewriting the player's saved preference.
+                if (rejoinTransport != null)
+                    return rejoinTransport == "SteamLobby" ? TransportType.SteamLobby : TransportType.DirectIP;
+                return TransportOverride ?? configured;
+            }
+
+            public static LiveTestOptions FromCommandLine(string[] arguments = null)
             {
                 var options = new LiveTestOptions();
-                foreach (var arg in System.Environment.GetCommandLineArgs())
+                foreach (var arg in arguments ?? System.Environment.GetCommandLineArgs())
                 {
                     if (!arg.StartsWith("--tca-live", System.StringComparison.OrdinalIgnoreCase))
                         continue;
@@ -3040,6 +3109,12 @@ namespace TCAMultiplayer
                         options.StartGame = true;
                     else if (EqualsArg(arg, "--tca-live-campaign-pve"))
                         options.CampaignPvE = true;
+                    else if (TryGetValue(arg, "--tca-live-transport", out var transport))
+                    {
+                        if (transport.Equals("DirectIP", StringComparison.OrdinalIgnoreCase)) options.TransportOverride = TransportType.DirectIP;
+                        else if (transport.Equals("SteamLobby", StringComparison.OrdinalIgnoreCase)) options.TransportOverride = TransportType.SteamLobby;
+                        else throw new ArgumentException("Live-test transport must be DirectIP or SteamLobby.");
+                    }
                     else if (TryGetValue(arg, "--tca-live-campaign-mission", out var campaignMission))
                     {
                         options.CampaignPvE = true;

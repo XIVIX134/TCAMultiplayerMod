@@ -9,14 +9,13 @@ using TCAMultiplayer.Game;
 namespace TCAMultiplayer.UI
 {
     /// <summary>
-    /// Native Canvas+TextMeshPro respawn screen shown when the player dies.
-    /// Uses UIFactory for native game look: quiet dark panel, native text, and
-    /// the same button clone style used by the game's pause/loadout dialogs.
+    /// Native Tiny Combat Arena respawn / mission-failed / spectate screen.
+    /// Shows live Points, Kills, Assists, and Deaths in avionics stat cards,
+    /// clean next-life aircraft/loadout selection, and an anchored footer action bar.
     /// </summary>
     public class RespawnScreen : MonoBehaviour
     {
         private const string Tag = "RESPAWN-UI";
-        private const string Green = "#00FF40";
 
         private RespawnManager _respawnManager;
         private SpawnManager _spawnManager;
@@ -25,16 +24,19 @@ namespace TCAMultiplayer.UI
 
         private GameObject _canvas;
         private GameObject _contentRoot;
-        private TextMeshProUGUI _scoreText;
+        private TextMeshProUGUI _pointsValueText;
+        private TextMeshProUGUI _killsValueText;
+        private TextMeshProUGUI _assistsValueText;
+        private TextMeshProUGUI _deathsValueText;
         private Button _respawnButton;
         private Button _aircraftButton;
 
         private bool _active;
         private bool _selectorOpen;
         private bool _campaignMissionFailed;
-        private bool _builtRespawnAllowed; // what the current canvas was built for
+        private bool _builtRespawnAllowed;
 
-        // ── Initialization ──────────────────────────────────────────
+        // ── Initialization ──────────────────────────────────────────────
 
         public void Init(RespawnManager respawnManager, SpawnManager spawnManager,
                          GameSession session, LobbyManager lobby)
@@ -43,26 +45,20 @@ namespace TCAMultiplayer.UI
             _spawnManager = spawnManager;
             _session = session;
             _lobby = lobby;
-            // Reset per-session: this component is reused across missions, so a
-            // stale mission-failed flag must not leak into the next mission.
             _campaignMissionFailed = false;
-
-            // Death/respawn events are routed by the Plugin: the native map
-            // respawn menu is preferred, and this legacy overlay is the fallback
-            // when the arena menu isn't available.
         }
 
-        // ── Show / Hide ─────────────────────────────────────────────
+        // ── Show / Hide ─────────────────────────────────────────────────
 
         public void Show()
         {
-            _campaignMissionFailed = false; // a normal respawn is never a mission-failed screen
+            _campaignMissionFailed = false;
             Show(respawnAllowed: true);
         }
 
         public void ShowSpectateOnly()
         {
-            _campaignMissionFailed = false; // plain spectate, not the mission-failed screen
+            _campaignMissionFailed = false;
             Show(respawnAllowed: false);
         }
 
@@ -76,13 +72,9 @@ namespace TCAMultiplayer.UI
 
         private void Show(bool respawnAllowed)
         {
-            // A canvas built without the respawn/aircraft buttons can't grow them
-            // later (ConfigureForRespawnAllowed only toggles existing ones) — if
-            // the requested mode differs from what was built, rebuild from scratch.
             if (_canvas != null && _builtRespawnAllowed != respawnAllowed)
                 Hide(lockCursorForFlight: false);
 
-            // If canvas exists, just re-show with refreshed data
             if (_canvas != null)
             {
                 _canvas.SetActive(true);
@@ -104,10 +96,6 @@ namespace TCAMultiplayer.UI
 
         public void Hide() => Hide(lockCursorForFlight: true);
 
-        /// <summary>
-        /// Dismiss the screen when the session leaves gameplay (return to lobby,
-        /// disconnect). Leaves the cursor unlocked — we're heading to menus.
-        /// </summary>
         public void HideForSessionEnd() => Hide(lockCursorForFlight: false);
 
         private void Hide(bool lockCursorForFlight)
@@ -119,14 +107,14 @@ namespace TCAMultiplayer.UI
                 UnityEngine.Object.Destroy(_canvas);
                 _canvas = null;
                 _contentRoot = null;
-                _scoreText = null;
+                _pointsValueText = null;
+                _killsValueText = null;
+                _assistsValueText = null;
+                _deathsValueText = null;
                 _respawnButton = null;
                 _aircraftButton = null;
                 _selectorOpen = false;
 
-                // Native pattern: only the lock state changes; Cursor.visible stays
-                // true (Locked hides the pointer by itself). Setting visible=false
-                // here used to leave the cursor invisible in every menu afterwards.
                 Cursor.lockState = lockCursorForFlight
                     ? CursorLockMode.Locked
                     : CursorLockMode.None;
@@ -136,17 +124,12 @@ namespace TCAMultiplayer.UI
             }
         }
 
-        public bool IsVisible => _canvas != null && _active;
-
-        // ── Update ──────────────────────────────────────────────────
+        // ── Update ──────────────────────────────────────────────────────
 
         private void Update()
         {
             if (!_active || _canvas == null) return;
 
-            // Auto-dismiss when the session leaves gameplay underneath us
-            // (host returned everyone to lobby, or the session ended) so the
-            // overlay and its cursor-unlock loop don't leak into the next match.
             var state = _session?.StateMachine?.CurrentState;
             if (state != GameState.Respawning)
             {
@@ -155,28 +138,20 @@ namespace TCAMultiplayer.UI
                 return;
             }
 
-            // Force cursor visible while respawn screen is up (game may re-lock it)
             if (Cursor.lockState != CursorLockMode.None || !Cursor.visible)
-            {
                 UnlockCursor();
-            }
+
             RefreshScore();
 
-            // Respawn shortcut: keyboard R or controller submit (Xbox A / PlayStation X)
             if (IsRespawnInputPressed())
-            {
                 DoRespawn();
-            }
         }
 
         private static bool IsRespawnInputPressed()
         {
             if (Input.GetKeyDown(KeyCode.R)) return true;
-
-            // Legacy Unity mapping: JoystickButton0 is controller submit on common layouts
             if (Input.GetKeyDown(KeyCode.JoystickButton0)) return true;
 
-            // Fallback to Input Manager "Submit" binding if available
             try
             {
                 if (Input.GetButtonDown("Submit")) return true;
@@ -186,19 +161,18 @@ namespace TCAMultiplayer.UI
             return false;
         }
 
-        // ── Cursor Management ───────────────────────────────────────
-
         private static void UnlockCursor()
         {
             Cursor.lockState = CursorLockMode.None;
             Cursor.visible = true;
         }
 
-        // ── Respawn Action ──────────────────────────────────────────
+        // ── Actions ─────────────────────────────────────────────────────
 
         private void DoRespawn()
         {
             if (_selectorOpen) return;
+            if (!_builtRespawnAllowed) return;
             if (_respawnButton != null && !_respawnButton.interactable) return;
 
             Log.Info(Tag, "Respawn requested");
@@ -206,13 +180,11 @@ namespace TCAMultiplayer.UI
             Hide();
         }
 
-        // ── Aircraft / Loadout Selection ────────────────────────────
-
-        private static string GetAircraftButtonText(string aircraft, string loadout)
+        private static string GetAircraftValueText(string aircraft, string loadout)
         {
             if (string.IsNullOrEmpty(aircraft)) aircraft = "F-16C";
             if (string.IsNullOrEmpty(loadout)) loadout = "Clean";
-            return $"CHANGE AIRCRAFT > {aircraft} - {loadout}";
+            return $"{aircraft}  —  {loadout}";
         }
 
         private void OpenAircraftSelector()
@@ -231,8 +203,6 @@ namespace TCAMultiplayer.UI
             curAircraft = LoadoutHelper.ResolveAvailableAircraft(curAircraft, "F-16C");
             curLoadout = LoadoutHelper.ResolveLoadoutForAircraft(curAircraft, curLoadout);
 
-            // Hide the respawn overlay while the native selector is up so the
-            // dialog isn't buried under this canvas (sortingOrder 1000)
             _selectorOpen = true;
             _canvas?.SetActive(false);
 
@@ -255,37 +225,50 @@ namespace TCAMultiplayer.UI
 
                     var pl = _session?.GetLocalPlayer();
                     if (_aircraftButton != null)
-                    {
-                        var label = _aircraftButton.GetComponentInChildren<TextMeshProUGUI>();
-                        if (label != null)
-                            label.text = GetAircraftButtonText(pl?.SelectedAircraft, pl?.SelectedLoadout);
-                    }
+                        UIFactory.SetButtonText(_aircraftButton, GetAircraftValueText(pl?.SelectedAircraft, pl?.SelectedLoadout));
                     Log.Info(Tag, $"Next-life selection: {pl?.SelectedAircraft} / {pl?.SelectedLoadout}");
+                },
+                () =>
+                {
+                    _selectorOpen = false;
+                    if (_canvas != null && _active) _canvas.SetActive(true);
                 });
         }
 
         public void EnableRespawnButton()
         {
-            if (_respawnButton != null) _respawnButton.interactable = true;
+            if (_respawnButton != null)
+            {
+                UIFactory.SetButtonText(_respawnButton, "RESPAWN [R] >>>");
+                UIFactory.SetButtonInteractable(_respawnButton, true, ButtonStyle.Primary);
+            }
             Log.Info(Tag, "Respawn available");
         }
 
-        // ── Score Refresh ───────────────────────────────────────────
+        // ── Live Stat Refresh ───────────────────────────────────────────
 
         private void RefreshScore()
         {
             var local = _session?.GetLocalPlayer();
-            if (local != null && _scoreText != null)
+            int points = local?.Points ?? 0;
+            int kills = local?.Kills ?? 0;
+            int assists = local?.Assists ?? 0;
+            int deaths = local?.Deaths ?? 0;
+
+            if (_pointsValueText != null)
             {
-                _scoreText.text = $"Kills > <color={Green}>{local.Kills}</color>    Deaths > <color={Green}>{local.Deaths}</color>";
+                _pointsValueText.text = points.ToString();
+                _pointsValueText.color = points < 0 ? UIFactory.DangerColor : UIFactory.GoldColor;
             }
+            if (_killsValueText != null) _killsValueText.text = kills.ToString("00");
+            if (_assistsValueText != null) _assistsValueText.text = assists.ToString("00");
+            if (_deathsValueText != null) _deathsValueText.text = deaths.ToString("00");
         }
 
-        // ── UI Construction ─────────────────────────────────────────
+        // ── UI Construction ─────────────────────────────────────────────
 
         private void BuildUI(bool respawnAllowed)
         {
-            // Create Canvas (DontDestroyOnLoad, above everything)
             _builtRespawnAllowed = respawnAllowed;
             _canvas = new GameObject("RespawnScreen_Canvas", typeof(RectTransform));
             UnityEngine.Object.DontDestroyOnLoad(_canvas);
@@ -293,7 +276,7 @@ namespace TCAMultiplayer.UI
 
             var canvas = _canvas.AddComponent<Canvas>();
             canvas.renderMode = RenderMode.ScreenSpaceOverlay;
-            canvas.sortingOrder = 1000; // Above everything
+            canvas.sortingOrder = 1000;
 
             var scaler = _canvas.AddComponent<CanvasScaler>();
             scaler.uiScaleMode = CanvasScaler.ScaleMode.ScaleWithScreenSize;
@@ -303,124 +286,150 @@ namespace TCAMultiplayer.UI
 
             _canvas.AddComponent<GraphicRaycaster>();
 
-            // Full-screen dark overlay background
             var bg = new GameObject("Background", typeof(RectTransform), typeof(Image));
             bg.transform.SetParent(_canvas.transform, false);
-            bg.GetComponent<Image>().color = new Color(0, 0, 0, 0.64f);
+            bg.GetComponent<Image>().color = UIFactory.BackdropColor;
             var bgRect = bg.GetComponent<RectTransform>();
             bgRect.anchorMin = Vector2.zero;
             bgRect.anchorMax = Vector2.one;
             bgRect.sizeDelta = Vector2.zero;
 
-            // Centered content panel
-            _contentRoot = new GameObject("Content", typeof(RectTransform));
-            _contentRoot.transform.SetParent(_canvas.transform, false);
-            var contentRect = _contentRoot.GetComponent<RectTransform>();
-            contentRect.anchorMin = new Vector2(0.5f, 0.5f);
-            contentRect.anchorMax = new Vector2(0.5f, 0.5f);
-            contentRect.pivot = new Vector2(0.5f, 0.5f);
-            contentRect.sizeDelta = new Vector2(560, respawnAllowed ? 350 : 390);
+            string title = respawnAllowed
+                ? "AIRCRAFT DESTROYED"
+                : (_campaignMissionFailed ? "MISSION FAILED" : "SPECTATING");
 
-            // VerticalLayoutGroup
-            var layout = _contentRoot.AddComponent<VerticalLayoutGroup>();
-            layout.childControlHeight = true;
-            layout.childControlWidth = true;
-            layout.childForceExpandHeight = false;
-            layout.childForceExpandWidth = true;
-            layout.spacing = 12;
-            layout.padding = new RectOffset(40, 40, 40, 40);
-            layout.childAlignment = TextAnchor.UpperCenter;
+            var frame = UIFactory.CreateWindowFrame(
+                _canvas.transform,
+                width: 740f,
+                height: respawnAllowed ? 405f : 375f,
+                title: title,
+                includeFooter: true,
+                headerHeight: 56f,
+                footerHeight: 66f,
+                bodyPadH: 24,
+                bodyPadV: 18,
+                bodySpacing: 14f);
+            _contentRoot = frame.Root;
 
-            // Panel background (native QMB style)
-            var panelBg = _contentRoot.AddComponent<Image>();
-            panelBg.color = UIFactory.GetPanelFillColor();
-            UIFactory.AddNativeBorder(_contentRoot);
+            // Header badge
+            if (_campaignMissionFailed)
+            {
+                frame.TitleText.color = UIFactory.DangerColor;
+                UIFactory.AddNativeBorder(frame.Root, 1f, UIFactory.DangerColor);
+                UIFactory.CreateBadge(frame.HeaderRight, "DEFEAT",
+                    new Color(0.26f, 0.04f, 0.04f, 0.95f), UIFactory.DangerColor, UIFactory.DangerColor);
+            }
+            else if (respawnAllowed)
+            {
+                UIFactory.CreateBadge(frame.HeaderRight, "SHOT DOWN",
+                    new Color(0.24f, 0.05f, 0.04f, 0.95f), UIFactory.DangerColor, UIFactory.DangerColor);
+            }
+            else
+            {
+                UIFactory.CreateBadge(frame.HeaderRight, "NO LIVES",
+                    new Color(0.20f, 0.14f, 0.02f, 0.95f), UIFactory.AmberColor, UIFactory.AmberColor);
+            }
 
-            UIFactory.CreateNativeText(
-                respawnAllowed ? "AIRCRAFT DESTROYED >" : (_campaignMissionFailed ? "MISSION FAILED >" : "SPECTATING >"),
-                _contentRoot.transform, 30, TextAlignmentOptions.Left);
+            // 4 Avionics Stat Cards (POINTS | KILLS | ASSISTS | DEATHS)
+            UIFactory.CreateSectionHeader(frame.Body, "SORTIE PERFORMANCE");
 
-            // Spacer
-            CreateSpacer(_contentRoot.transform, 8);
+            var statsRow = UIFactory.CreateHorizontalGroup(frame.Body, 10f);
+            statsRow.GetComponent<HorizontalLayoutGroup>().childForceExpandWidth = true;
+            var statsLe = statsRow.GetComponent<LayoutElement>();
+            statsLe.minHeight = 76f;
+            statsLe.preferredHeight = 76f;
+            statsLe.flexibleHeight = 0f;
 
-            // Score display (kills / deaths)
-            var local = _session?.GetLocalPlayer();
-            string scoreStr = local != null
-                ? $"Kills > <color={Green}>{local.Kills}</color>    Deaths > <color={Green}>{local.Deaths}</color>"
-                : $"Kills > <color={Green}>0</color>    Deaths > <color={Green}>0</color>";
-            _scoreText = UIFactory.CreateNativeText(scoreStr, _contentRoot.transform, 20, TextAlignmentOptions.Left);
-
-            // Spacer
-            CreateSpacer(_contentRoot.transform, 16);
+            _pointsValueText = CreateStatCard(statsRow.transform, "POINTS", UIFactory.GoldColor);
+            _killsValueText = CreateStatCard(statsRow.transform, "KILLS", UIFactory.NativeGreen);
+            _assistsValueText = CreateStatCard(statsRow.transform, "ASSISTS", UIFactory.CyanColor);
+            _deathsValueText = CreateStatCard(statsRow.transform, "DEATHS", UIFactory.DangerColor);
+            RefreshScore();
 
             if (respawnAllowed)
             {
-                // Aircraft / loadout for the next life (native selector dialog)
-                var local2 = _session?.GetLocalPlayer();
-                _aircraftButton = UIFactory.CreateNativeButton(
-                    GetAircraftButtonText(local2?.SelectedAircraft, local2?.SelectedLoadout),
-                    _contentRoot.transform, 40);
-                if (_aircraftButton != null)
-                    _aircraftButton.onClick.AddListener(OpenAircraftSelector);
+                UIFactory.CreateSectionHeader(frame.Body, "NEXT SORTIE");
+                var local = _session?.GetLocalPlayer();
+                _aircraftButton = UIFactory.CreateLabeledButton(
+                    "AIRCRAFT / LOADOUT:",
+                    GetAircraftValueText(local?.SelectedAircraft, local?.SelectedLoadout),
+                    frame.Body,
+                    OpenAircraftSelector,
+                    height: 44f,
+                    labelWidth: 245f);
+
+                UIFactory.CreateSpacer(frame.Body, 4f, 1f);
+
+                var hint = UIFactory.CreateWrappedText("Press [R] or click Respawn once cleared.",
+                    frame.Footer, 14.5f, TextAlignmentOptions.MidlineLeft, UIFactory.SectionLabelColor, useBodyFont: true);
+                UIFactory.SetFlexible(hint.gameObject, 1f);
+
+                _respawnButton = UIFactory.CreateStyledButton(
+                    "PREPARING RESPAWN...",
+                    frame.Footer,
+                    ButtonStyle.Primary,
+                    48f,
+                    fontSize: 18f,
+                    interactable: false);
+                UIFactory.SetLayoutWidth(_respawnButton.gameObject, 265f, 285f);
+                _respawnButton.onClick.AddListener(DoRespawn);
             }
             else
             {
                 _aircraftButton = null;
-                UIFactory.CreateNativeText(
-                    _campaignMissionFailed
-                        ? "<color=#00FF40>Mission lost. Host can retry or return to lobby.</color>"
-                        : "<color=#00FF40>Out of pilots. Spectating until the mission ends or host action.</color>",
-                    _contentRoot.transform, 18, TextAlignmentOptions.Left);
-            }
-
-            CreateSpacer(_contentRoot.transform, 8);
-
-            // Respawn button (big, green)
-            if (respawnAllowed)
-            {
-                _respawnButton = UIFactory.CreateNativeButton("RESPAWN >>>", _contentRoot.transform, 60);
-                if (_respawnButton != null)
-                {
-                    _respawnButton.onClick.AddListener(DoRespawn);
-                    _respawnButton.interactable = false; // Disabled until cooldown elapses
-
-                    // Auto-select for controller support
-                    if (EventSystem.current != null)
-                    {
-                        EventSystem.current.SetSelectedGameObject(null);
-                        EventSystem.current.SetSelectedGameObject(_respawnButton.gameObject);
-                    }
-                }
-            }
-            else
-            {
                 _respawnButton = null;
-                if (_session?.IsHost == true)
-                {
-                    if (_campaignMissionFailed)
-                    {
-                        var retryButton = UIFactory.CreateNativeButton("RETRY MISSION >>>", _contentRoot.transform, 52);
-                        if (retryButton != null)
-                            retryButton.onClick.AddListener(() => _lobby?.RetryCampaignMission());
 
-                        var lobbyButton = UIFactory.CreateNativeButton("RETURN TO LOBBY >", _contentRoot.transform, 52);
-                        if (lobbyButton != null)
-                            lobbyButton.onClick.AddListener(() => _lobby?.ReturnToLobby());
-                    }
-                    else
-                    {
-                        UIFactory.CreateNativeText(
-                            "<color=#00FF40>Waiting for host...</color>",
-                            _contentRoot.transform, 18, TextAlignmentOptions.Left);
-                    }
+                var noteCard = UIFactory.CreateCard(frame.Body, 16, 14, 6f,
+                    new Color(0.02f, 0.06f, 0.04f, 0.90f), 0.50f,
+                    _campaignMissionFailed ? UIFactory.DangerColor : UIFactory.RuleColor);
+                UIFactory.CreateWrappedText(
+                    _campaignMissionFailed
+                        ? "All squadron aircraft were lost and the campaign mission has failed. The host can retry this mission or return everyone to the lobby."
+                        : "You have no remaining lives for this sortie. You are spectating until the mission concludes or the host takes action.",
+                    noteCard.transform, 16f, TextAlignmentOptions.TopLeft, UIFactory.LightBodyColor, useBodyFont: true);
+
+                UIFactory.CreateSpacer(frame.Body, 4f, 1f);
+
+                if (_session?.IsHost == true && _campaignMissionFailed)
+                {
+                    var lobbyButton = UIFactory.CreateStyledButton("<<< RETURN TO LOBBY", frame.Footer, ButtonStyle.Secondary, 46f, fontSize: 17f);
+                    UIFactory.SetLayoutWidth(lobbyButton.gameObject, 275f, 290f);
+                    lobbyButton.onClick.AddListener(() => _lobby?.ReturnToLobby());
+
+                    UIFactory.CreateHorizontalSpacer(frame.Footer, 12f, 1f);
+
+                    var retryButton = UIFactory.CreateStyledButton("RETRY MISSION >>>", frame.Footer, ButtonStyle.Primary, 46f, fontSize: 17f);
+                    UIFactory.SetLayoutWidth(retryButton.gameObject, 265f, 280f);
+                    retryButton.onClick.AddListener(() => _lobby?.RetryCampaignMission());
                 }
                 else
                 {
-                    UIFactory.CreateNativeText(
-                        "<color=#00FF40>Waiting for host...</color>",
-                        _contentRoot.transform, 18, TextAlignmentOptions.Left);
+                    var wait = UIFactory.CreateWrappedText("Waiting for host action...",
+                        frame.Footer, 15.5f, TextAlignmentOptions.Center, UIFactory.AmberColor, useBodyFont: true);
+                    UIFactory.SetFlexible(wait.gameObject, 1f);
                 }
             }
+
+            if (EventSystem.current != null)
+                EventSystem.current.SetSelectedGameObject(null);
+        }
+
+        private static TextMeshProUGUI CreateStatCard(Transform parent, string label, Color accent)
+        {
+            var card = UIFactory.CreateCard(parent, 10, 8, 2f,
+                new Color(accent.r * 0.09f, accent.g * 0.09f, accent.b * 0.09f, 0.90f),
+                0.65f, accent);
+
+            var lbl = UIFactory.CreateNativeText(label, card.transform, 13f, TextAlignmentOptions.Center);
+            lbl.color = UIFactory.SectionLabelColor;
+            lbl.GetComponent<LayoutElement>().minHeight = 18f;
+
+            var val = UIFactory.CreateNativeText("0", card.transform, 28f, TextAlignmentOptions.Center);
+            UIFactory.ApplyNativeFont(val, bodyFont: false, bold: true);
+            val.fontStyle = FontStyles.Bold;
+            val.color = accent;
+            val.GetComponent<LayoutElement>().minHeight = 34f;
+            return val;
         }
 
         private void ConfigureForRespawnAllowed(bool respawnAllowed)
@@ -431,15 +440,7 @@ namespace TCAMultiplayer.UI
                 _aircraftButton.gameObject.SetActive(respawnAllowed);
         }
 
-        private static void CreateSpacer(Transform parent, float height)
-        {
-            var spacer = new GameObject("Spacer", typeof(RectTransform), typeof(LayoutElement));
-            spacer.transform.SetParent(parent, false);
-            spacer.GetComponent<LayoutElement>().minHeight = height;
-            spacer.GetComponent<LayoutElement>().preferredHeight = height;
-        }
-
-        // ── Cleanup ─────────────────────────────────────────────────
+        // ── Cleanup ─────────────────────────────────────────────────────
 
         private void OnDestroy()
         {

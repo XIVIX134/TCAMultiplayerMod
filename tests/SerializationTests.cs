@@ -356,360 +356,6 @@ namespace TCAMultiplayer.Tests
         }
 
         // ═══════════════════════════════════════════════════════════
-        //  MissileLaunchPacket — doubles + strings + backward compat
-        // ═══════════════════════════════════════════════════════════
-
-        [Test]
-        public void MissileLaunch_Roundtrip()
-        {
-            var original = new MissileLaunchPacket
-            {
-                ShooterId = 100,
-                TargetId = 200,
-                IsTracking = true,
-                MissileType = "AIM-120C",
-                SeekerType = 1, // Radar
-                LaunchPosX = 5000.123,
-                LaunchPosY = 1000.456,
-                LaunchPosZ = 7000.789,
-                LaunchDirX = 0.5f,
-                LaunchDirY = 0.1f,
-                LaunchDirZ = 0.85f,
-                MissileInstanceId = 42
-            };
-
-            byte[] data = PacketSerializer.SerializeMissileLaunch(original);
-            var result = PacketSerializer.DeserializeMissileLaunch(data);
-
-            Assert.AreEqual(original.ShooterId, result.ShooterId);
-            Assert.AreEqual(original.TargetId, result.TargetId);
-            Assert.AreEqual(original.IsTracking, result.IsTracking);
-            Assert.AreEqual(original.MissileType, result.MissileType);
-            Assert.AreEqual(original.SeekerType, result.SeekerType);
-            Assert.AreEqual(original.LaunchPosX, result.LaunchPosX, 0.001);
-            Assert.AreEqual(original.LaunchPosY, result.LaunchPosY, 0.001);
-            Assert.AreEqual(original.LaunchPosZ, result.LaunchPosZ, 0.001);
-            Assert.AreEqual(original.LaunchDirX, result.LaunchDirX, 0.0001f);
-            Assert.AreEqual(original.LaunchDirY, result.LaunchDirY, 0.0001f);
-            Assert.AreEqual(original.LaunchDirZ, result.LaunchDirZ, 0.0001f);
-            Assert.AreEqual(original.MissileInstanceId, result.MissileInstanceId);
-        }
-
-        [Test]
-        public void MissileLaunch_NullMissileType_SerializesAsUnknown()
-        {
-            var original = new MissileLaunchPacket
-            {
-                ShooterId = 1,
-                TargetId = 2,
-                MissileType = null
-            };
-
-            byte[] data = PacketSerializer.SerializeMissileLaunch(original);
-            var result = PacketSerializer.DeserializeMissileLaunch(data);
-
-            Assert.AreEqual("Unknown", result.MissileType);
-        }
-
-        [Test]
-        public void MissileLaunch_EmptyString_Roundtrip()
-        {
-            var original = new MissileLaunchPacket
-            {
-                ShooterId = 1,
-                TargetId = 2,
-                MissileType = ""
-            };
-
-            byte[] data = PacketSerializer.SerializeMissileLaunch(original);
-            var result = PacketSerializer.DeserializeMissileLaunch(data);
-
-            Assert.AreEqual("", result.MissileType);
-        }
-
-        [Test]
-        public void MissileLaunch_Truncated_ReturnsDefault()
-        {
-            // minBytes = 55
-            var result = PacketSerializer.DeserializeMissileLaunch(new byte[10]);
-            Assert.AreEqual(0UL, result.ShooterId);
-        }
-
-        [Test]
-        public void MissileLaunch_NullData_ReturnsDefault()
-        {
-            var result = PacketSerializer.DeserializeMissileLaunch(null);
-            Assert.AreEqual(0UL, result.ShooterId);
-        }
-
-        // ═══════════════════════════════════════════════════════════
-        //  DamagePacket (PacketType.DamageDealt)
-        // ═══════════════════════════════════════════════════════════
-
-        [Test]
-        public void Damage_Roundtrip()
-        {
-            var original = new DamagePacket
-            {
-                VictimId = 10,
-                AttackerId = 20,
-                AttackerLifeId = 3,
-                DamageSequence = 77,
-                Damage = 500,
-                Penetration = 100,
-                CriticalHitChance = 30,
-                MaxCriticalHits = 2,
-                DamageType = DamageApplicationType.Impact,
-                WeaponCategory = DamageWeaponCategory.Gun,
-                VictimCampaignEntityId = 42,
-                AttackerCampaignEntityId = 7,
-                HitPosX = 1234.5678,
-                HitPosY = 2345.6789,
-                HitPosZ = 3456.7890,
-                WeaponName = "M61A1",
-                HitPartName = "WingLeft",
-                HitColliderPath = "Damage/WingLeft/Hitbox"
-            };
-
-            byte[] data = PacketSerializer.SerializeDamage(original);
-            var result = PacketSerializer.DeserializeDamage(data);
-
-            Assert.AreEqual(original.VictimId, result.VictimId);
-            Assert.AreEqual(original.AttackerId, result.AttackerId);
-            Assert.AreEqual(original.AttackerLifeId, result.AttackerLifeId);
-            Assert.AreEqual(original.DamageSequence, result.DamageSequence);
-            Assert.AreEqual(original.Damage, result.Damage);
-            Assert.AreEqual(original.Penetration, result.Penetration);
-            Assert.AreEqual(original.CriticalHitChance, result.CriticalHitChance);
-            Assert.AreEqual(original.MaxCriticalHits, result.MaxCriticalHits);
-            Assert.AreEqual(original.DamageType, result.DamageType);
-            Assert.AreEqual(original.WeaponCategory, result.WeaponCategory);
-            Assert.AreEqual(original.VictimCampaignEntityId, result.VictimCampaignEntityId);
-            Assert.AreEqual(original.AttackerCampaignEntityId, result.AttackerCampaignEntityId);
-            Assert.AreEqual(original.HitPosX, result.HitPosX, 0.0001);
-            Assert.AreEqual(original.HitPosY, result.HitPosY, 0.0001);
-            Assert.AreEqual(original.HitPosZ, result.HitPosZ, 0.0001);
-            Assert.AreEqual(original.WeaponName, result.WeaponName);
-            Assert.AreEqual(original.HitPartName, result.HitPartName);
-            Assert.AreEqual(original.HitColliderPath, result.HitColliderPath);
-        }
-
-        [Test]
-        public void Damage_LegacyPayloadWithoutPartName_Deserializes()
-        {
-            var original = new DamagePacket
-            {
-                VictimId = 10,
-                AttackerId = 20,
-                AttackerLifeId = 3,
-                DamageSequence = 77,
-                WeaponName = "M61A1",
-                HitPartName = "WingLeft"
-            };
-            byte[] full = PacketSerializer.SerializeDamage(original);
-
-            // Strip the trailing part-name string (1 length byte + 8 chars)
-            // and the later critical-hit, collider/category, and campaign-ID fields.
-            byte[] legacy = new byte[full.Length - 27];
-            System.Array.Copy(full, legacy, legacy.Length);
-
-            var result = PacketSerializer.DeserializeDamage(legacy);
-            Assert.AreEqual(10UL, result.VictimId);
-            Assert.AreEqual(3U, result.AttackerLifeId);
-            Assert.AreEqual(77U, result.DamageSequence);
-            Assert.IsTrue(string.IsNullOrEmpty(result.HitPartName));
-            Assert.AreEqual(0, result.CriticalHitChance);
-            Assert.AreEqual(0, result.MaxCriticalHits);
-            Assert.AreEqual(DamageWeaponCategory.Unknown, result.WeaponCategory);
-            Assert.AreEqual(0u, result.VictimCampaignEntityId);
-            Assert.AreEqual(0u, result.AttackerCampaignEntityId);
-        }
-
-        [Test]
-        public void Damage_LegacyPayloadWithoutCriticalFields_Deserializes()
-        {
-            var original = new DamagePacket
-            {
-                VictimId = 10,
-                AttackerId = 20,
-                AttackerLifeId = 3,
-                DamageSequence = 77,
-                Damage = 500,
-                Penetration = 100,
-                CriticalHitChance = 30,
-                MaxCriticalHits = 2,
-                WeaponName = "M61A1",
-                HitPartName = "WingLeft"
-            };
-            byte[] full = PacketSerializer.SerializeDamage(original);
-
-            // Strip the appended critical-hit fields and later empty collider/category/campaign IDs.
-            byte[] legacy = new byte[full.Length - 18];
-            System.Array.Copy(full, legacy, legacy.Length);
-
-            var result = PacketSerializer.DeserializeDamage(legacy);
-            Assert.AreEqual(10UL, result.VictimId);
-            Assert.AreEqual("WingLeft", result.HitPartName);
-            Assert.AreEqual(0, result.CriticalHitChance);
-            Assert.AreEqual(0, result.MaxCriticalHits);
-            Assert.AreEqual(DamageWeaponCategory.Unknown, result.WeaponCategory);
-            Assert.AreEqual(0u, result.VictimCampaignEntityId);
-            Assert.AreEqual(0u, result.AttackerCampaignEntityId);
-        }
-
-        [Test]
-        public void Damage_LegacyPayloadWithoutColliderPath_Deserializes()
-        {
-            var original = new DamagePacket
-            {
-                VictimId = 10,
-                AttackerId = 20,
-                AttackerLifeId = 3,
-                DamageSequence = 77,
-                Damage = 500,
-                Penetration = 100,
-                CriticalHitChance = 30,
-                MaxCriticalHits = 2,
-                WeaponCategory = DamageWeaponCategory.Missile,
-                WeaponName = "M61A1",
-                HitPartName = "WingLeft",
-                HitColliderPath = "Damage/WingLeft/Hitbox"
-            };
-            byte[] full = PacketSerializer.SerializeDamage(original);
-
-            // Short ASCII string: one 7-bit length byte plus the path bytes,
-            // followed by the later weapon-category and campaign-ID fields.
-            byte[] legacy = new byte[full.Length - (10 + original.HitColliderPath.Length)];
-            System.Array.Copy(full, legacy, legacy.Length);
-
-            var result = PacketSerializer.DeserializeDamage(legacy);
-            Assert.AreEqual(10UL, result.VictimId);
-            Assert.AreEqual("WingLeft", result.HitPartName);
-            Assert.AreEqual(30, result.CriticalHitChance);
-            Assert.AreEqual(2, result.MaxCriticalHits);
-            Assert.IsTrue(string.IsNullOrEmpty(result.HitColliderPath));
-            Assert.AreEqual(DamageWeaponCategory.Unknown, result.WeaponCategory);
-            Assert.AreEqual(0u, result.VictimCampaignEntityId);
-            Assert.AreEqual(0u, result.AttackerCampaignEntityId);
-        }
-
-        [Test]
-        public void Damage_LegacyPayloadWithoutWeaponCategory_Deserializes()
-        {
-            var original = new DamagePacket
-            {
-                VictimId = 10,
-                AttackerId = 20,
-                AttackerLifeId = 3,
-                DamageSequence = 77,
-                Damage = 500,
-                Penetration = 100,
-                CriticalHitChance = 30,
-                MaxCriticalHits = 2,
-                WeaponCategory = DamageWeaponCategory.Bomb,
-                WeaponName = "GBU-12",
-                HitPartName = "WingLeft",
-                HitColliderPath = "Damage/WingLeft/Hitbox"
-            };
-            byte[] full = PacketSerializer.SerializeDamage(original);
-
-            byte[] legacy = new byte[full.Length - 9];
-            System.Array.Copy(full, legacy, legacy.Length);
-
-            var result = PacketSerializer.DeserializeDamage(legacy);
-            Assert.AreEqual(10UL, result.VictimId);
-            Assert.AreEqual("WingLeft", result.HitPartName);
-            Assert.AreEqual(30, result.CriticalHitChance);
-            Assert.AreEqual(2, result.MaxCriticalHits);
-            Assert.AreEqual("Damage/WingLeft/Hitbox", result.HitColliderPath);
-            Assert.AreEqual(DamageWeaponCategory.Unknown, result.WeaponCategory);
-            Assert.AreEqual(0u, result.VictimCampaignEntityId);
-            Assert.AreEqual(0u, result.AttackerCampaignEntityId);
-        }
-
-        [Test]
-        public void PartDestroyed_Roundtrip()
-        {
-            var original = new PartDestroyedPacket
-            {
-                VictimId = 42,
-                PartName = "StabilizerVertical"
-            };
-
-            byte[] data = PacketSerializer.SerializePartDestroyed(original);
-            var result = PacketSerializer.DeserializePartDestroyed(data);
-
-            Assert.AreEqual(original.VictimId, result.VictimId);
-            Assert.AreEqual(original.PartName, result.PartName);
-        }
-
-        [Test]
-        public void Damage_NullWeaponName_SerializesAsUnknown()
-        {
-            var original = new DamagePacket
-            {
-                VictimId = 1,
-                AttackerId = 2,
-                WeaponName = null
-            };
-
-            byte[] data = PacketSerializer.SerializeDamage(original);
-            var result = PacketSerializer.DeserializeDamage(data);
-
-            Assert.AreEqual("Unknown", result.WeaponName);
-        }
-
-        [Test]
-        public void Damage_MaxValues_Roundtrip()
-        {
-            var original = new DamagePacket
-            {
-                VictimId = ulong.MaxValue,
-                AttackerId = ulong.MaxValue,
-                Damage = int.MaxValue,
-                Penetration = int.MaxValue,
-                CriticalHitChance = int.MaxValue,
-                MaxCriticalHits = int.MaxValue,
-                DamageType = byte.MaxValue,
-                WeaponCategory = byte.MaxValue,
-                HitPosX = double.MaxValue,
-                HitPosY = double.MaxValue,
-                HitPosZ = double.MaxValue,
-                WeaponName = "TestWeapon",
-                HitColliderPath = "Root/Hitbox"
-            };
-
-            byte[] data = PacketSerializer.SerializeDamage(original);
-            var result = PacketSerializer.DeserializeDamage(data);
-
-            Assert.AreEqual(ulong.MaxValue, result.VictimId);
-            Assert.AreEqual(ulong.MaxValue, result.AttackerId);
-            Assert.AreEqual(int.MaxValue, result.Damage);
-            Assert.AreEqual(int.MaxValue, result.Penetration);
-            Assert.AreEqual(int.MaxValue, result.CriticalHitChance);
-            Assert.AreEqual(int.MaxValue, result.MaxCriticalHits);
-            Assert.AreEqual(byte.MaxValue, result.DamageType);
-            Assert.AreEqual(byte.MaxValue, result.WeaponCategory);
-            Assert.AreEqual(double.MaxValue, result.HitPosX);
-            Assert.AreEqual("Root/Hitbox", result.HitColliderPath);
-        }
-
-        [Test]
-        public void Damage_Truncated_ReturnsDefault()
-        {
-            // minBytes = 50
-            var result = PacketSerializer.DeserializeDamage(new byte[10]);
-            Assert.AreEqual(0UL, result.VictimId);
-        }
-
-        [Test]
-        public void Damage_NullData_ReturnsDefault()
-        {
-            var result = PacketSerializer.DeserializeDamage(null);
-            Assert.AreEqual(0UL, result.VictimId);
-        }
-
-        // ═══════════════════════════════════════════════════════════
         //  LobbyStatePacket — nested array of LobbyPlayerInfo
         // ═══════════════════════════════════════════════════════════
 
@@ -896,72 +542,6 @@ namespace TCAMultiplayer.Tests
         }
 
         // ═══════════════════════════════════════════════════════════
-        //  ExplosionSyncPacket — two strings + mixed types
-        // ═══════════════════════════════════════════════════════════
-
-        [Test]
-        public void ExplosionSync_Roundtrip()
-        {
-            var original = new ExplosionSyncPacket
-            {
-                ShooterId = 55,
-                PosX = 10000.0, PosY = 500.0, PosZ = 20000.0,
-                BlastRadius = 25.0f,
-                ImpactDamage = 1000,
-                WeaponName = "GBU-12",
-                EffectPath = "Effects/Explosions/Large",
-                ExplosionType = 1, // large/bomb
-                ImpactSurface = 1  // ground
-            };
-
-            byte[] data = PacketSerializer.SerializeExplosionSync(original);
-            var result = PacketSerializer.DeserializeExplosionSync(data);
-
-            Assert.AreEqual(original.ShooterId, result.ShooterId);
-            Assert.AreEqual(original.PosX, result.PosX, 0.001);
-            Assert.AreEqual(original.PosY, result.PosY, 0.001);
-            Assert.AreEqual(original.PosZ, result.PosZ, 0.001);
-            Assert.AreEqual(original.BlastRadius, result.BlastRadius, 0.001f);
-            Assert.AreEqual(original.ImpactDamage, result.ImpactDamage);
-            Assert.AreEqual(original.WeaponName, result.WeaponName);
-            Assert.AreEqual(original.EffectPath, result.EffectPath);
-            Assert.AreEqual(original.ExplosionType, result.ExplosionType);
-            Assert.AreEqual(original.ImpactSurface, result.ImpactSurface);
-        }
-
-        [Test]
-        public void ExplosionSync_NullStrings_SerializeDefaults()
-        {
-            var original = new ExplosionSyncPacket
-            {
-                ShooterId = 1,
-                WeaponName = null,
-                EffectPath = null
-            };
-
-            byte[] data = PacketSerializer.SerializeExplosionSync(original);
-            var result = PacketSerializer.DeserializeExplosionSync(data);
-
-            Assert.AreEqual("Unknown", result.WeaponName); // null → "Unknown"
-            Assert.AreEqual("", result.EffectPath);         // null → ""
-        }
-
-        [Test]
-        public void ExplosionSync_Truncated_ReturnsDefault()
-        {
-            // minBytes = 44
-            var result = PacketSerializer.DeserializeExplosionSync(new byte[10]);
-            Assert.AreEqual(0UL, result.ShooterId);
-        }
-
-        [Test]
-        public void ExplosionSync_NullData_ReturnsDefault()
-        {
-            var result = PacketSerializer.DeserializeExplosionSync(null);
-            Assert.AreEqual(0UL, result.ShooterId);
-        }
-
-        // ═══════════════════════════════════════════════════════════
         //  LobbyPlayerJoinedPacket — simple struct
         // ═══════════════════════════════════════════════════════════
 
@@ -1032,34 +612,6 @@ namespace TCAMultiplayer.Tests
         // ═══════════════════════════════════════════════════════════
 
         [Test]
-        public void WeaponFire_Roundtrip()
-        {
-            var original = new WeaponFirePacket
-            {
-                PlayerId = 77,
-                WeaponType = 1,  // Missile
-                WeaponIndex = 3,
-                TargetId = 88
-            };
-
-            byte[] data = PacketSerializer.SerializeWeaponFire(original);
-            var result = PacketSerializer.DeserializeWeaponFire(data);
-
-            Assert.AreEqual(original.PlayerId, result.PlayerId);
-            Assert.AreEqual(original.WeaponType, result.WeaponType);
-            Assert.AreEqual(original.WeaponIndex, result.WeaponIndex);
-            Assert.AreEqual(original.TargetId, result.TargetId);
-        }
-
-        [Test]
-        public void WeaponFire_Truncated_ReturnsDefault()
-        {
-            // minBytes = 18
-            var result = PacketSerializer.DeserializeWeaponFire(new byte[5]);
-            Assert.AreEqual(0UL, result.PlayerId);
-        }
-
-        [Test]
         public void RadarLock_Roundtrip()
         {
             var original = new RadarLockPacket
@@ -1067,7 +619,8 @@ namespace TCAMultiplayer.Tests
                 LockerId = 10,
                 TargetId = 20,
                 IsLocked = true,
-                LockType = 0 // radar
+                LockType = 0, // radar
+                AircraftStream = 37
             };
 
             byte[] data = PacketSerializer.SerializeRadarLock(original);
@@ -1077,81 +630,7 @@ namespace TCAMultiplayer.Tests
             Assert.AreEqual(original.TargetId, result.TargetId);
             Assert.AreEqual(original.IsLocked, result.IsLocked);
             Assert.AreEqual(original.LockType, result.LockType);
-        }
-
-        [Test]
-        public void KillConfirm_Roundtrip()
-        {
-            var original = new KillConfirmPacket
-            {
-                KillerId = 100,
-                VictimId = 200,
-                DeathSequence = 3,
-                WeaponName = "AIM-9L"
-            };
-
-            byte[] data = PacketSerializer.SerializeKillConfirm(original);
-            var result = PacketSerializer.DeserializeKillConfirm(data);
-
-            Assert.AreEqual(original.KillerId, result.KillerId);
-            Assert.AreEqual(original.VictimId, result.VictimId);
-            Assert.AreEqual(original.DeathSequence, result.DeathSequence);
-            Assert.AreEqual(original.WeaponName, result.WeaponName);
-        }
-
-        [Test]
-        public void KillConfirm_NullWeaponName_SerializesAsUnknown()
-        {
-            var original = new KillConfirmPacket
-            {
-                KillerId = 1,
-                VictimId = 2,
-                WeaponName = null
-            };
-
-            byte[] data = PacketSerializer.SerializeKillConfirm(original);
-            var result = PacketSerializer.DeserializeKillConfirm(data);
-
-            Assert.AreEqual("Unknown", result.WeaponName);
-        }
-
-        [Test]
-        public void KillConfirm_LegacyWithoutDeathSequence_DefaultsToZero()
-        {
-            byte[] data;
-            using (var ms = new System.IO.MemoryStream())
-            using (var w = new System.IO.BinaryWriter(ms))
-            {
-                w.Write(1UL);
-                w.Write(2UL);
-                w.Write("Legacy");
-                data = ms.ToArray();
-            }
-
-            var result = PacketSerializer.DeserializeKillConfirm(data);
-
-            Assert.AreEqual(1UL, result.KillerId);
-            Assert.AreEqual(2UL, result.VictimId);
-            Assert.AreEqual("Legacy", result.WeaponName);
-            Assert.AreEqual(0u, result.DeathSequence);
-        }
-
-        [Test]
-        public void AircraftDestroyed_Roundtrip()
-        {
-            var original = new AircraftDestroyedPacket
-            {
-                VictimId = 42,
-                DeathSequence = 5,
-                Reason = "terrain/self"
-            };
-
-            byte[] data = PacketSerializer.SerializeAircraftDestroyed(original);
-            var result = PacketSerializer.DeserializeAircraftDestroyed(data);
-
-            Assert.AreEqual(original.VictimId, result.VictimId);
-            Assert.AreEqual(original.DeathSequence, result.DeathSequence);
-            Assert.AreEqual(original.Reason, result.Reason);
+            Assert.AreEqual(original.AircraftStream, result.AircraftStream);
         }
 
         [Test]
@@ -1297,185 +776,11 @@ namespace TCAMultiplayer.Tests
         }
 
         [Test]
-        public void BombDrop_Roundtrip()
-        {
-            var original = new BombDropPacket
-            {
-                ShooterId = 33,
-                BombType = "Mk-82",
-                BombInstanceId = 12,
-                LaunchPosX = 1000.0,
-                LaunchPosY = 5000.0,
-                LaunchPosZ = 2000.0,
-                VelX = 100f,
-                VelY = -50f,
-                VelZ = 200f,
-                Timestamp = 42.5f,
-                IsActive = true,
-                RemovalReason = 1
-            };
-
-            byte[] data = PacketSerializer.SerializeBombDrop(original);
-            var result = PacketSerializer.DeserializeBombDrop(data);
-
-            Assert.AreEqual(original.ShooterId, result.ShooterId);
-            Assert.AreEqual(original.BombType, result.BombType);
-            Assert.AreEqual(original.BombInstanceId, result.BombInstanceId);
-            Assert.AreEqual(original.LaunchPosX, result.LaunchPosX, 0.001);
-            Assert.AreEqual(original.LaunchPosY, result.LaunchPosY, 0.001);
-            Assert.AreEqual(original.LaunchPosZ, result.LaunchPosZ, 0.001);
-            Assert.AreEqual(original.VelX, result.VelX, 0.001f);
-            Assert.AreEqual(original.VelY, result.VelY, 0.001f);
-            Assert.AreEqual(original.VelZ, result.VelZ, 0.001f);
-            Assert.AreEqual(original.Timestamp, result.Timestamp, 0.001f);
-            Assert.AreEqual(original.IsActive, result.IsActive);
-            Assert.AreEqual(original.RemovalReason, result.RemovalReason);
-        }
-
-        [Test]
-        public void BombDrop_LegacyWithoutInstanceId_DefaultsToActive()
-        {
-            byte[] data;
-            using (var ms = new System.IO.MemoryStream())
-            using (var w = new System.IO.BinaryWriter(ms))
-            {
-                w.Write(33UL);
-                w.Write("Mk-82");
-                w.Write(1000.0);
-                w.Write(5000.0);
-                w.Write(2000.0);
-                w.Write(100f);
-                w.Write(-50f);
-                w.Write(200f);
-                w.Write(42.5f);
-                data = ms.ToArray();
-            }
-
-            var result = PacketSerializer.DeserializeBombDrop(data);
-
-            Assert.AreEqual(33UL, result.ShooterId);
-            Assert.AreEqual("Mk-82", result.BombType);
-            Assert.AreEqual(0, result.BombInstanceId);
-            Assert.AreEqual(1000.0, result.LaunchPosX, 0.001);
-            Assert.AreEqual(42.5f, result.Timestamp, 0.001f);
-            Assert.IsTrue(result.IsActive);
-            Assert.AreEqual(0, result.RemovalReason);
-        }
-
-        [Test]
-        public void MissileUpdate_Roundtrip()
-        {
-            var original = new MissileUpdatePacket
-            {
-                ShooterId = 10,
-                MissileInstanceId = 5,
-                TargetId = 20,
-                IsTracking = true
-            };
-
-            byte[] data = PacketSerializer.SerializeMissileUpdate(original);
-            var result = PacketSerializer.DeserializeMissileUpdate(data);
-
-            Assert.AreEqual(original.ShooterId, result.ShooterId);
-            Assert.AreEqual(original.MissileInstanceId, result.MissileInstanceId);
-            Assert.AreEqual(original.TargetId, result.TargetId);
-            Assert.AreEqual(original.IsTracking, result.IsTracking);
-        }
-
-        [Test]
-        public void MissilePositionSync_Roundtrip()
-        {
-            var original = new MissilePositionSyncPacket
-            {
-                MissileInstanceId = 7,
-                PosX = 5000.5, PosY = 1000.5, PosZ = 8000.5,
-                VelX = 300f, VelY = 10f, VelZ = -50f,
-                IsActive = true,
-                RemovalReason = 2,
-                MotorActive = false,
-                ShooterId = 99
-            };
-
-            byte[] data = PacketSerializer.SerializeMissilePositionSync(original);
-            var result = PacketSerializer.DeserializeMissilePositionSync(data);
-
-            Assert.AreEqual(original.MissileInstanceId, result.MissileInstanceId);
-            Assert.AreEqual(original.PosX, result.PosX, 0.001);
-            Assert.AreEqual(original.PosY, result.PosY, 0.001);
-            Assert.AreEqual(original.PosZ, result.PosZ, 0.001);
-            Assert.AreEqual(original.VelX, result.VelX, 0.001f);
-            Assert.AreEqual(original.VelY, result.VelY, 0.001f);
-            Assert.AreEqual(original.VelZ, result.VelZ, 0.001f);
-            Assert.AreEqual(original.IsActive, result.IsActive);
-            Assert.AreEqual(original.RemovalReason, result.RemovalReason);
-            Assert.AreEqual(original.MotorActive, result.MotorActive);
-            Assert.AreEqual(original.ShooterId, result.ShooterId);
-        }
-
-        [Test]
-        public void MissilePositionSync_LegacyWithoutMotorActive_DefaultsToActiveState()
-        {
-            byte[] data;
-            using (var ms = new System.IO.MemoryStream())
-            using (var w = new System.IO.BinaryWriter(ms))
-            {
-                w.Write(7);
-                w.Write(5000.5);
-                w.Write(1000.5);
-                w.Write(8000.5);
-                w.Write(300f);
-                w.Write(10f);
-                w.Write(-50f);
-                w.Write(true);
-                w.Write((byte)2);
-                data = ms.ToArray();
-            }
-
-            var result = PacketSerializer.DeserializeMissilePositionSync(data);
-
-            Assert.AreEqual(7, result.MissileInstanceId);
-            Assert.IsTrue(result.IsActive);
-            Assert.AreEqual(2, result.RemovalReason);
-            Assert.IsTrue(result.MotorActive);
-            Assert.AreEqual(0UL, result.ShooterId);
-        }
-
-        [Test]
-        public void AircraftCollision_Roundtrip()
-        {
-            var original = new AircraftCollisionPacket
-            {
-                PlayerA = 10,
-                PlayerB = 20,
-                PosX = 5000.0, PosY = 1000.0, PosZ = 3000.0,
-                NormalX = 1f, NormalY = 0f, NormalZ = 0f,
-                DamageA = 500,
-                DamageB = 300,
-                RelativeSpeed = 250.5f
-            };
-
-            byte[] data = PacketSerializer.SerializeAircraftCollision(original);
-            var result = PacketSerializer.DeserializeAircraftCollision(data);
-
-            Assert.AreEqual(original.PlayerA, result.PlayerA);
-            Assert.AreEqual(original.PlayerB, result.PlayerB);
-            Assert.AreEqual(original.PosX, result.PosX, 0.001);
-            Assert.AreEqual(original.PosY, result.PosY, 0.001);
-            Assert.AreEqual(original.PosZ, result.PosZ, 0.001);
-            Assert.AreEqual(original.NormalX, result.NormalX, 0.001f);
-            Assert.AreEqual(original.NormalY, result.NormalY, 0.001f);
-            Assert.AreEqual(original.NormalZ, result.NormalZ, 0.001f);
-            Assert.AreEqual(original.DamageA, result.DamageA);
-            Assert.AreEqual(original.DamageB, result.DamageB);
-            Assert.AreEqual(original.RelativeSpeed, result.RelativeSpeed, 0.001f);
-        }
-
-        [Test]
         public void AircraftChanged_Roundtrip()
         {
             var original = new AircraftChangedPacket
             {
-                PlayerId = 42,
+                PlayerId = 42, SessionId = 77, MatchId = 4, LifeId = 9,
                 AircraftType = "F-16C",
                 IsAlive = true,
                 LoadoutName = "Air Superiority"
@@ -1488,29 +793,25 @@ namespace TCAMultiplayer.Tests
             Assert.AreEqual(original.AircraftType, result.AircraftType);
             Assert.AreEqual(original.IsAlive, result.IsAlive);
             Assert.AreEqual(original.LoadoutName, result.LoadoutName);
+            Assert.AreEqual(original.SessionId, result.SessionId);
+            Assert.AreEqual(original.MatchId, result.MatchId);
+            Assert.AreEqual(original.LifeId, result.LifeId);
         }
 
         [Test]
-        public void AircraftChanged_LegacyPayloadWithoutLoadout_Deserializes()
+        public void AircraftChanged_PreviousWireRevision_IsRejected()
         {
             var original = new AircraftChangedPacket
             {
-                PlayerId = 5,
-                AircraftType = "AV8B",
-                IsAlive = true,
-                LoadoutName = "Clean"
+                PlayerId = 5, AircraftType = "AV8B", IsAlive = true, LoadoutName = "Clean",
+                SessionId = 77, MatchId = 4, LifeId = 9
             };
             byte[] full = PacketSerializer.SerializeAircraftChanged(original);
-
-            // Strip the trailing loadout string (1 length byte + 5 chars)
-            byte[] legacy = new byte[full.Length - 6];
+            byte[] legacy = new byte[full.Length - 16]; // /3 had no session, match or life scope.
             System.Array.Copy(full, legacy, legacy.Length);
-
             var result = PacketSerializer.DeserializeAircraftChanged(legacy);
-            Assert.AreEqual(5UL, result.PlayerId);
-            Assert.AreEqual("AV8B", result.AircraftType);
-            Assert.IsTrue(result.IsAlive);
-            Assert.IsTrue(string.IsNullOrEmpty(result.LoadoutName));
+            Assert.AreEqual(0UL, result.PlayerId);
+            Assert.IsFalse(result.IsAlive);
         }
 
         [Test]
@@ -1581,73 +882,6 @@ namespace TCAMultiplayer.Tests
             Assert.AreEqual(0f, result.VelZ);
         }
 
-        [Test]
-        public void CraterSpawn_Roundtrip()
-        {
-            var original = new CraterSpawnPacket
-            {
-                PosX = 9999.9, PosY = 100.0, PosZ = 5555.5,
-                CraterSize = 3 // Huge
-            };
-
-            byte[] data = PacketSerializer.SerializeCraterSpawn(original);
-            var result = PacketSerializer.DeserializeCraterSpawn(data);
-
-            Assert.AreEqual(original.PosX, result.PosX, 0.001);
-            Assert.AreEqual(original.PosY, result.PosY, 0.001);
-            Assert.AreEqual(original.PosZ, result.PosZ, 0.001);
-            Assert.AreEqual(original.CraterSize, result.CraterSize);
-        }
-
-        [Test]
-        public void BuildingDestroy_Roundtrip()
-        {
-            var original = new BuildingDestroyPacket
-            {
-                BuildingInstanceId = 12345,
-                PosX = 1000.0, PosY = 0.0, PosZ = 2000.0,
-                ObjectName = "Hangar A",
-                TargetType = 9,
-                ObjectKind = 1
-            };
-
-            byte[] data = PacketSerializer.SerializeBuildingDestroy(original);
-            var result = PacketSerializer.DeserializeBuildingDestroy(data);
-
-            Assert.AreEqual(original.BuildingInstanceId, result.BuildingInstanceId);
-            Assert.AreEqual(original.PosX, result.PosX, 0.001);
-            Assert.AreEqual(original.PosY, result.PosY, 0.001);
-            Assert.AreEqual(original.PosZ, result.PosZ, 0.001);
-            Assert.AreEqual(original.ObjectName, result.ObjectName);
-            Assert.AreEqual(original.TargetType, result.TargetType);
-            Assert.AreEqual(original.ObjectKind, result.ObjectKind);
-        }
-
-        [Test]
-        public void BuildingDestroy_LegacyWithoutHints_Roundtrip()
-        {
-            byte[] data;
-            using (var ms = new System.IO.MemoryStream())
-            using (var w = new System.IO.BinaryWriter(ms))
-            {
-                w.Write(12345);
-                w.Write(1000.0);
-                w.Write(0.0);
-                w.Write(2000.0);
-                data = ms.ToArray();
-            }
-
-            var result = PacketSerializer.DeserializeBuildingDestroy(data);
-
-            Assert.AreEqual(12345, result.BuildingInstanceId);
-            Assert.AreEqual(1000.0, result.PosX, 0.001);
-            Assert.AreEqual(0.0, result.PosY, 0.001);
-            Assert.AreEqual(2000.0, result.PosZ, 0.001);
-            Assert.AreEqual("", result.ObjectName);
-            Assert.AreEqual(255, result.TargetType);
-            Assert.AreEqual(0, result.ObjectKind);
-        }
-
         // ═══════════════════════════════════════════════════════════
         //  Lobby sub-packets
         // ═══════════════════════════════════════════════════════════
@@ -1681,7 +915,7 @@ namespace TCAMultiplayer.Tests
             var original = new LobbyWelcomePacket
             {
                 AssignedPeerId = 999,
-                HostName = "TopGunHost"
+                HostName = "TopGunHost", SessionId = 123456
             };
 
             byte[] data = PacketSerializer.SerializeLobbyWelcome(original);
@@ -1689,6 +923,7 @@ namespace TCAMultiplayer.Tests
 
             Assert.AreEqual(original.AssignedPeerId, result.AssignedPeerId);
             Assert.AreEqual(original.HostName, result.HostName);
+            Assert.AreEqual(original.SessionId, result.SessionId);
         }
 
         [Test]
@@ -1712,6 +947,7 @@ namespace TCAMultiplayer.Tests
         {
             var original = new LobbyStartGamePacket
             {
+                MatchId = 17,
                 MapName = "Valley",
                 SpawnType = LobbySpawnType.Air,
                 TimeOfDay = TimeOfDay.Night
@@ -1719,6 +955,7 @@ namespace TCAMultiplayer.Tests
 
             byte[] data = PacketSerializer.SerializeLobbyStartGame(original);
             var result = PacketSerializer.DeserializeLobbyStartGame(data);
+            Assert.AreEqual(original.MatchId, result.MatchId);
 
             Assert.AreEqual(original.MapName, result.MapName);
             Assert.AreEqual(original.SpawnType, result.SpawnType);
@@ -1876,55 +1113,6 @@ namespace TCAMultiplayer.Tests
         {
             var result = PacketSerializer.DeserializeRadarLock(new byte[5]);
             Assert.AreEqual(0UL, result.LockerId);
-        }
-
-        [Test]
-        public void MissileUpdate_Truncated_ReturnsDefault()
-        {
-            var result = PacketSerializer.DeserializeMissileUpdate(new byte[5]);
-            Assert.AreEqual(0UL, result.ShooterId);
-        }
-
-        [Test]
-        public void MissilePositionSync_Truncated_ReturnsDefault()
-        {
-            var result = PacketSerializer.DeserializeMissilePositionSync(new byte[10]);
-            Assert.AreEqual(0, result.MissileInstanceId);
-        }
-
-        [Test]
-        public void AircraftCollision_Truncated_ReturnsDefault()
-        {
-            var result = PacketSerializer.DeserializeAircraftCollision(new byte[10]);
-            Assert.AreEqual(0UL, result.PlayerA);
-        }
-
-        [Test]
-        public void BombDrop_Truncated_ReturnsDefault()
-        {
-            var result = PacketSerializer.DeserializeBombDrop(new byte[10]);
-            Assert.AreEqual(0UL, result.ShooterId);
-        }
-
-        [Test]
-        public void CraterSpawn_Truncated_ReturnsDefault()
-        {
-            var result = PacketSerializer.DeserializeCraterSpawn(new byte[5]);
-            Assert.AreEqual(0.0, result.PosX);
-        }
-
-        [Test]
-        public void BuildingDestroy_Truncated_ReturnsDefault()
-        {
-            var result = PacketSerializer.DeserializeBuildingDestroy(new byte[5]);
-            Assert.AreEqual(0, result.BuildingInstanceId);
-        }
-
-        [Test]
-        public void KillConfirm_Truncated_ReturnsDefault()
-        {
-            var result = PacketSerializer.DeserializeKillConfirm(new byte[5]);
-            Assert.AreEqual(0UL, result.KillerId);
         }
 
         [Test]

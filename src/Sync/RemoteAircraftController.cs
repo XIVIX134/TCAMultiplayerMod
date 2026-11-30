@@ -21,6 +21,7 @@ namespace TCAMultiplayer.Sync
 
         private InterpolationBuffer _buffer;
         private FloatingOriginService _originService;
+        private Func<double> _hostClock;
         private Rigidbody _rb;
         private UniAircraft _aircraft;
         private float _lastInterpDiagnosticTime;
@@ -60,7 +61,7 @@ namespace TCAMultiplayer.Sync
         private Quaternion _smoothedRotation = Quaternion.identity;
         private bool _hasSmoothedPose;
         private Vector3 _lastSampleVelocity;
-        private float _lastPresentationUpdateTime;
+        private double _lastPresentationUpdateTime;
         private Vector3 _lastCameraRelativePosition;
         private bool _hasCameraRelativePosition;
         private float _lastCameraRelativeAlongVelocity;
@@ -82,9 +83,6 @@ namespace TCAMultiplayer.Sync
         private int _lastFlapUpdateFrame = -1;
         private bool _isWeightOnWheels;
 
-        public bool IsFiring => _isFiring;
-        public bool IsFlareFiring => _isFlareFiring;
-        public bool IsChaffFiring => _isChaffFiring;
 
         // EngineFX access (Falcon.Effects.EngineFX is a public class, referenced at
         // compile time like the other Falcon types in this file). Public members
@@ -137,13 +135,15 @@ namespace TCAMultiplayer.Sync
         private bool _wasChaffFiringPrevFrame;
 
         private CountermeasureLauncher _countermeasures;
+        internal bool WorldCountermeasures;
         private bool _cmInitialized, _reflectionInitialized;
 
         /// <summary>Called by RemoteAircraftManager after instantiation.</summary>
-        public void Initialize(InterpolationBuffer buffer, FloatingOriginService originService)
+        public void Initialize(InterpolationBuffer buffer, FloatingOriginService originService, Func<double> hostClock = null)
         {
             _buffer = buffer ?? throw new ArgumentNullException(nameof(buffer));
             _originService = originService ?? throw new ArgumentNullException(nameof(originService));
+            _hostClock = hostClock;
             _originService.OriginShifted += HandleOriginShift;
 
             _rb = GetComponent<Rigidbody>();
@@ -175,6 +175,11 @@ namespace TCAMultiplayer.Sync
             SetAfterburnerState(false);
             LogVisualDiagnostics();
             Log.Info(Tag, "RemoteAircraftController initialized");
+        }
+
+        internal void SetHostClock(Func<double> hostClock)
+        {
+            _hostClock = hostClock;
         }
 
         private void HandleOriginShift(Vector3 shiftAmount)
@@ -229,7 +234,7 @@ namespace TCAMultiplayer.Sync
             // sweeps forward and snaps back relative to that stepping camera — a sawtooth
             // of (speed x fixedDeltaTime) meters along the velocity axis, perceived as
             // severe fore/aft jitter even though its world-space motion is perfectly smooth.
-            UpdateInterpolatedPose(Time.fixedTime);
+            UpdateInterpolatedPose(Time.fixedTimeAsDouble);
             UpdateNativeFlightState();
         }
 
@@ -292,11 +297,12 @@ namespace TCAMultiplayer.Sync
             UpdateEngineThrottle();
         }
 
-        private void UpdateInterpolatedPose(float localTime)
+        private void UpdateInterpolatedPose(double localTime)
         {
             if (_buffer == null || _originService == null) return;
 
-            var sample = _buffer.GetInterpolatedState(localTime);
+            double hostNow = _hostClock != null ? _hostClock() : 0.0;
+            var sample = _buffer.GetInterpolatedState(localTime, hostNow);
             var localPos = _originService.AbsoluteToLocal(sample.PosX, sample.PosY, sample.PosZ);
             var rotation = NormalizeRotation(new Quaternion(sample.RotX, sample.RotY, sample.RotZ, sample.RotW));
             var sampleVelocity = new Vector3(sample.VelX, sample.VelY, sample.VelZ);
@@ -370,7 +376,7 @@ namespace TCAMultiplayer.Sync
             ApplyFlags(sample.Flags);
         }
 
-        private float GetPresentationDeltaTime(float localTime)
+        private float GetPresentationDeltaTime(double localTime)
         {
             if (_lastPresentationUpdateTime <= 0f)
             {
@@ -378,7 +384,7 @@ namespace TCAMultiplayer.Sync
                 return Time.deltaTime > 0f ? Time.deltaTime : 1f / 60f;
             }
 
-            float dt = localTime - _lastPresentationUpdateTime;
+            float dt = (float)(localTime - _lastPresentationUpdateTime);
             _lastPresentationUpdateTime = localTime;
             if (dt <= 0f || float.IsNaN(dt) || float.IsInfinity(dt))
                 return Time.deltaTime > 0f ? Time.deltaTime : 1f / 60f;
@@ -945,6 +951,9 @@ namespace TCAMultiplayer.Sync
                                  $"renderLag={(stats.NewestRemoteTime - _buffer.LastRenderTime) * 1000f:F0}ms " +
                                  $"effDelay={_buffer.LastEffectiveInterpolationDelay * 1000f:F0}ms " +
                                  $"lead={_buffer.LastBufferedLeadSeconds * 1000f:F0}ms " +
+                                 $"compLead={_buffer.LastLatencyCompensationSeconds * 1000f:F0}ms " +
+                                 $"conf={_buffer.LastManeuverConfidence:F2} " +
+                                 $"jitter={_buffer.LastEstimatedJitterSeconds * 1000f:F0}ms " +
                                  $"maxRemoteGap={stats.MaxRemoteGap * 1000f:F0}ms maxRecvGap={stats.MaxLocalGap * 1000f:F0}ms " +
                                  $"extrap={extrapMs:F0}ms avgStep={avgStep:F2}m maxStep={_maxAppliedStep:F2}m " +
                                  $"avgExpected={avgExpectedStep:F2}m maxExpected={_maxExpectedStep:F2}m " +
@@ -1163,6 +1172,20 @@ namespace TCAMultiplayer.Sync
                 }
                 catch { }
             }
+
+            // UniAircraft.Update (which runs RunSensorsAndSignature) is disabled on
+            // remote puppets, so mirror engine/afterburner/radar state onto Target.Signature
+            // directly. Otherwise IR missile lock distance and flare saturation contrast
+            // see stale default throttle=0 / afterburner=false / radar=false values.
+            var signature = _aircraft?.Target?.Signature;
+            if (signature != null)
+            {
+                bool alive = _aircraft.Damage == null || !_aircraft.Damage.IsDestroyed;
+                signature.IsEngineRunning = alive;
+                signature.EngineThrottle = alive ? Mathf.Clamp01(_throttle) : 0f;
+                signature.IsEngineAfterburning = alive && afterburnerThrottle > 0.1f;
+                signature.IsRadarEmitting = alive && (_aircraft.Radar?.IsActive ?? false);
+            }
         }
 
         private bool HasAfterburner()
@@ -1296,6 +1319,7 @@ namespace TCAMultiplayer.Sync
 
         private void UpdateCountermeasures()
         {
+            if (WorldCountermeasures) return;
             if (!_cmInitialized)
                 InitializeCountermeasures();
             if (_countermeasures == null) return;

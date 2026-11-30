@@ -49,6 +49,16 @@ namespace TCAMultiplayer.Patches
         /// Loadout alone does not mean anything changed.
         /// </summary>
         public static Action<string> OnLoadoutRearmed;
+        public static Func<UniAircraft, Func<bool>> CaptureRearmContinuation;
+        private sealed class NativeRearmOperation
+        {
+            internal UniAircraft Aircraft;
+            internal Func<bool> IsCurrent;
+        }
+        private static NativeRearmOperation _rearmOperation;
+        internal static bool IsRearmOpenFor(UniAircraft aircraft)
+            => !ReferenceEquals(aircraft, null) && ReferenceEquals(_rearmOperation?.Aircraft, aircraft)
+                && _rearmOperation.IsCurrent?.Invoke() == true;
 
         private static readonly FieldInfo PauseFinishBtn =
             AccessTools.Field(typeof(PauseMenu), "FinishMissionButton");
@@ -189,7 +199,16 @@ namespace TCAMultiplayer.Patches
             AddClickFlag(RearmRefuelBtn, dialog, () => rearmApplied = true);
             AddClickFlag(RearmSelectLoadoutBtn, dialog, () => rearmApplied = true);
 
-            var result = await original;
+            // Native loadout selection takes effect before the dialog closes.
+            // The owner must retain that local operation until its completion
+            // callback submits the host request; ordinary old-budget audits defer.
+            var operation = new NativeRearmOperation { Aircraft = player, IsCurrent = CaptureRearmContinuation?.Invoke(player) };
+            _rearmOperation = operation;
+            RearmRefuelDialog.RearmResult result;
+            bool ownsContinuation;
+            try { result = await original; ownsContinuation = ReferenceEquals(_rearmOperation, operation); }
+            finally { if (ReferenceEquals(_rearmOperation, operation)) _rearmOperation = null; }
+            if (!ownsContinuation || operation.IsCurrent?.Invoke() != true) return result;
 
             // The post-await block runs inside the game's own await of the
             // dialog — an exception here (subscriber code in
@@ -234,7 +253,7 @@ namespace TCAMultiplayer.Patches
                 // cursor and unblocks input the instant we return, assuming a
                 // return to flight. Defer the end-sortie one frame so that runs
                 // first, then our despawn -> results -> briefing takes over cleanly.
-                RunDeferredEndSortie().Forget();
+                RunDeferredEndSortie(operation.IsCurrent).Forget();
             }
             else if (host)
             {
@@ -248,10 +267,10 @@ namespace TCAMultiplayer.Patches
             return result;
         }
 
-        private static async UniTaskVoid RunDeferredEndSortie()
+        private static async UniTaskVoid RunDeferredEndSortie(Func<bool> isCurrent)
         {
             await UniTask.Yield(PlayerLoopTiming.Update);
-            OnEndSortie?.Invoke();
+            if (isCurrent?.Invoke() == true) OnEndSortie?.Invoke();
         }
 
         /// <summary>

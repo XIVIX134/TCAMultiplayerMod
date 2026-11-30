@@ -1,0 +1,766 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using Falcon.Damage;
+using Falcon.Targeting;
+using Falcon.UniversalAircraft;
+using Falcon.Vehicles;
+using HarmonyLib;
+using TCAMultiplayer.Patches;
+using TCAMultiplayer.Protocol;
+using UnityEngine;
+
+namespace TCAMultiplayer.Sync
+{
+    internal sealed partial class NativeWorldReplication
+    {
+        private sealed class DamagePart
+        {
+            internal string Key;
+            internal Damageable Damage;
+            internal WingDamage Wing;
+            internal bool WasWing;
+            internal ushort Index;
+            internal DamageBody Body;
+            internal int LastHp;
+            internal bool LastDestroyed;
+            internal bool LastDetached;
+        }
+        private sealed class DamageBody
+        {
+            internal Component Root;
+            internal Target Target;
+            internal ulong Actor, RecordId;
+            internal DamagePart[] Parts;
+            internal Dictionary<string, DamagePart> ByKey;
+            internal byte[] LastState;
+            internal WorldDamageState LastDamageState;
+            internal bool HasCaptured;
+            internal bool LastPrimaryDestroyed;
+            internal int CreatedFrame;
+            internal Damageable Primary;
+            internal ulong LastAttacker;
+            internal string LastWeapon;
+            internal double LastHitAt;
+            internal bool TookCombatDamage;
+            internal Dictionary<ulong, double> RecentAttackers;
+            internal bool RestorePending;
+        }
+        private readonly Dictionary<ulong, DamageBody> _damageBodies = new Dictionary<ulong, DamageBody>();
+        private readonly Dictionary<Damageable, DamagePart> _damageParts = new Dictionary<Damageable, DamagePart>();
+        private readonly Dictionary<WingDamage, DamagePart> _damageWings = new Dictionary<WingDamage, DamagePart>();
+        private readonly List<DamageBody> _damageBodyScratch = new List<DamageBody>(64);
+        private readonly List<ulong> _criticalDamagePeerScratch = new List<ulong>(16);
+        private static readonly System.Reflection.MethodInfo DestroyRandomParts = AccessTools.Method(typeof(UniAircraft), "DestroyPartsAtRandom");
+        private static readonly System.Reflection.FieldInfo AircraftDestroyedBy = AccessTools.Field(typeof(UniAircraft), "destroyedBy");
+        internal event Action<ulong, string> LocalDamageConfirmed;
+        internal event Action<DeathReportPacket> AuthoritativeDeath;
+        // The campaign adapter owns native retirement/reacquisition. A repair
+        // request must retain its accepted entity state and must not tombstone it.
+        internal Func<WorldRecord, bool> RebuildLivingCampaignBody;
+        internal Func<WorldRecord, UniAircraft, bool> RebuildLivingLocalAircraft;
+        private readonly HashSet<(ulong, uint)> _reportedDeaths = new HashSet<(ulong, uint)>();
+
+        // A canonical terminal actor is enough to end its exact life even if the
+        // final native damage snapshot has not arrived. Native damage application
+        // remains separate: the session owner routes this notification through
+        // SpawnManager's existing husk cleanup and RespawnManager's normal flow.
+        internal static bool ApplyCanonicalAircraftLoss(Core.GameSession session, WorldRecord record, Action<uint> localLoss,
+            bool retired = false)
+        {
+            if (session.IsHost || record == null || record.Life == 0 || record.Kind != WorldObjectKind.Aircraft
+                || !record.Scope.Equals(new WorldScope(session.SessionId, session.MatchId))) return false;
+            var actor = WorldActorState.Deserialize(record.Payload);
+            var player = session.GetPlayer(record.Owner);
+            // Authoritative retirement is terminal too: its unordered delivery can
+            // overtake the last Alive=false/damage record and tombstone that record.
+            if (actor == null || (actor.Alive && !retired) || actor.Motion.PlayerId != record.Owner
+                || player == null || player.LifeId != record.Life) return false;
+            session.EndPlayerLife(record.Owner);
+            // Spawning restores revalidate this scoped life in PluginRunner's
+            // continuation before attaching controls, even if this view is already
+            // stamped applied and never invokes this terminal branch again.
+            if (record.Owner == session.LocalPeerId && session.StateMachine.CurrentState == Core.GameState.InGame)
+                localLoss?.Invoke(record.Life);
+            return true;
+        }
+
+        private void BindDamage(ulong id, Target target)
+        {
+            if (target == null) return;
+            Component root = target.GetComponentInParent<UniAircraft>();
+            if (root == null) root = target.GetComponentInParent<JVehicle2>();
+            if (root == null) root = target;
+            if (_damageBodies.TryGetValue(id, out var old) && old.Root != null
+                && ReferenceEquals(old.Root, root) && ReferenceEquals(old.Target, target)) return;
+            if (old != null)
+                foreach (var part in old.Parts)
+                {
+                    if (!ReferenceEquals(part.Damage, null)) _damageParts.Remove(part.Damage);
+                    if (!ReferenceEquals(part.Wing, null)) _damageWings.Remove(part.Wing);
+                }
+            var parts = root.GetComponentsInChildren<Damageable>(true);
+            if (parts.Length == 0 || parts.Length > 256)
+                throw new InvalidOperationException("Unsupported damage hierarchy: " + parts.Length + " parts on " + root.name);
+            var body = new DamageBody { Actor = id, Root = root, Target = target, RecordId = old?.RecordId ?? 0, CreatedFrame = Time.frameCount,
+                LastState = old?.LastState,
+                RestorePending = _session.IsHost && old != null, LastAttacker = old?.LastAttacker ?? 0,
+                LastWeapon = old?.LastWeapon, LastHitAt = old?.LastHitAt ?? 0,
+                TookCombatDamage = old?.TookCombatDamage ?? false,
+                RecentAttackers = old?.RecentAttackers };
+            if (root is UniAircraft aircraft)
+            {
+                body.Primary = aircraft.Damage;
+                ApplyOnlineCombatSettings(aircraft);
+            }
+            else if (root is JVehicle2 vehicle)
+                body.Primary = parts.FirstOrDefault(d => ReferenceEquals(d, vehicle.Damage));
+            body.Parts = parts.Select(d => new DamagePart { Body = body, Damage = d,
+                Key = PartKey(root.transform, d.transform) + "#" + Array.IndexOf(d.GetComponents<Damageable>(), d),
+                Wing = d.GetComponent<WingDamage>() }).OrderBy(p => p.Key, StringComparer.Ordinal).ToArray();
+            body.ByKey = new Dictionary<string, DamagePart>();
+            for (ushort i = 0; i < body.Parts.Length; i++)
+            {
+                var part = body.Parts[i]; part.Index = i; part.WasWing = part.Wing != null;
+                body.ByKey.Add(part.Key, part); _damageParts[part.Damage] = part;
+                if (part.Wing != null) _damageWings[part.Wing] = part;
+            }
+            _damageBodies[id] = body;
+        }
+
+        private void ForgetDamage(ulong actor)
+        {
+            if (!_damageBodies.TryGetValue(actor, out var body)) return;
+            _damageBodies.Remove(actor);
+            foreach (var part in body.Parts)
+            {
+                if (!ReferenceEquals(part.Damage, null)) _damageParts.Remove(part.Damage);
+                if (!ReferenceEquals(part.Wing, null)) _damageWings.Remove(part.Wing);
+            }
+            if (_session.IsHost && body.RecordId != 0) World.Remove(Scope, body.RecordId);
+        }
+
+        private static string PartKey(Transform root, Transform part)
+        {
+            // Cache before any detach changes sibling ordinals. Names alone are not unique.
+            var path = new List<string>();
+            while (part != root && part != null)
+            { path.Add(part.name + "[" + part.GetSiblingIndex() + "]"); part = part.parent; }
+            path.Reverse();
+            return string.Join("/", path);
+        }
+
+        private bool ApplyNativeDamage(Damageable damage, DamageSource source, bool explosion)
+        {
+            if (!Active) return true;
+            if (!ReferenceEquals(damage, null) && _damageParts.TryGetValue(damage, out var restoringPart)
+                && World.Objects.TryGetValue(restoringPart.Body.Actor, out var restoringActor)
+                && IsNativeActorRestoring(restoringActor.Owner)) return false;
+            if (_session.IsHost)
+            {
+                if (WorldCombatPatch.InRemoteContact) return false;
+                if (_damageParts.TryGetValue(damage, out var victimPart) && World.Objects.TryGetValue(victimPart.Body.Actor, out var victim))
+                {
+                    ulong attacker = ResolveAttackerPeer(source.SourceTarget);
+                    if (victim.Kind == WorldObjectKind.Aircraft && _session.ShouldSuppressFriendlyPlayerDamage(attacker, victim.Owner))
+                    {
+                        if (source.IsCausedByWeapon && attacker != 0 && attacker != victim.Owner)
+                            _scores?.RecordFriendlyFireHit(attacker, victim.Id);
+                        return false;
+                    }
+                    if (source.IsCausedByWeapon && attacker != 0 && attacker != victim.Owner)
+                    {
+                        bool friendlyHit = victim.Kind == WorldObjectKind.Aircraft
+                            && _session.ShouldTreatPlayerKillAsFriendly(attacker, victim.Owner);
+                        if (friendlyHit)
+                        {
+                            _scores?.RecordFriendlyFireHit(attacker, victim.Id);
+                        }
+                        else
+                        {
+                            string resolvedWeapon = ResolveTrackedWeapon(
+                                victimPart.Body.LastAttacker, victimPart.Body.LastWeapon,
+                                _inputs.HostTime - victimPart.Body.LastHitAt,
+                                attacker, source.Weapon);
+                            victimPart.Body.LastAttacker = attacker;
+                            victimPart.Body.LastWeapon = resolvedWeapon;
+                            victimPart.Body.LastHitAt = _inputs.HostTime;
+                            victimPart.Body.TookCombatDamage = true;
+                            if (victimPart.Body.RecentAttackers == null)
+                                victimPart.Body.RecentAttackers = new Dictionary<ulong, double>(4);
+                            victimPart.Body.RecentAttackers[attacker] = _inputs.HostTime;
+
+                            if (victim.Kind == WorldObjectKind.Aircraft)
+                            {
+                                float hpRatio = ReadBodyHpRatio(victimPart.Body);
+                                Airmanship.RecordActivity(victim.Owner, victim.Life, combatDamage: true, hpRatio: hpRatio);
+                            }
+                            var attackerPlayer = _session.GetPlayer(attacker);
+                            if (attackerPlayer != null && attackerPlayer.LifeId != 0)
+                                Airmanship.RecordActivity(attacker, attackerPlayer.LifeId);
+
+                            if (victim.Owner == _session.LocalPeerId) LocalDamageConfirmed?.Invoke(attacker, resolvedWeapon);
+                        }
+                    }
+                    else if (source.IsCausedByWeapon && victim.Kind == WorldObjectKind.Aircraft)
+                    {
+                        // AI / SAM / flak weapon hit on a player aircraft counts as real combat damage
+                        // (so ejecting safely after AI flak still awards Pilot Survived instead of Healthy Bailout).
+                        victimPart.Body.TookCombatDamage = true;
+                        Airmanship.RecordActivity(victim.Owner, victim.Life, combatDamage: true, hpRatio: ReadBodyHpRatio(victimPart.Body));
+                    }
+                }
+                return true;
+            }
+            if (source.IsCausedByWeapon || damage == null) return false;
+            if (_damageParts.TryGetValue(damage, out var part)
+                && World.Objects.TryGetValue(part.Body.Actor, out var actor)
+                && actor.Kind == WorldObjectKind.Aircraft && actor.Owner == _session.LocalPeerId
+                && actor.Life == _session.GetLocalPlayer()?.LifeId)
+                SubmitEnvironmentDamage(part, Math.Min(Math.Max(0, source.Damage), damage.MaxHitpoints * 2), false);
+            return false;
+        }
+
+        private bool AllowPlayerCombatHit(Target attacker, Target victim)
+        {
+            if (!Active || !_session.IsHost || attacker == null || victim == null || ReferenceEquals(attacker, victim))
+                return false;
+            ulong attackerPeer = ResolveAttackerPeer(attacker);
+            ulong victimPeer = ResolveAttackerPeer(victim);
+            if (attackerPeer == 0 || victimPeer == 0 || attackerPeer == victimPeer)
+                return false;
+            return !_session.ShouldSuppressFriendlyPlayerDamage(attackerPeer, victimPeer)
+                && !_session.ShouldTreatPlayerKillAsFriendly(attackerPeer, victimPeer);
+        }
+
+        private bool IsRemotePlayerContact(Component native)
+        {
+            if (!Active || !_session.IsHost || native == null) return false;
+            var aircraft = native as UniAircraft ?? native.GetComponentInParent<UniAircraft>();
+            if (aircraft == null || !_remotes.IsRemoteTarget(aircraft.Target)) return false;
+            // Pilotless ejected husks are no longer owner-simulated; let host physics finish them.
+            if (aircraft.ArePilotsEjected) return false;
+            return true;
+        }
+
+        private bool DetachNativePart(WingDamage wing)
+        {
+            if (!Active || _session.IsHost || DamagePatch.NetworkDamageDepth > 0) return true;
+            if (_damageWings.TryGetValue(wing, out var part)
+                && World.Objects.TryGetValue(part.Body.Actor, out var actor)
+                && actor.Owner == _session.LocalPeerId && actor.Life == _session.GetLocalPlayer()?.LifeId)
+                SubmitEnvironmentDamage(part, 0, true);
+            return false;
+        }
+
+        private void SubmitEnvironmentDamage(DamagePart part, int damage, bool detach)
+        {
+            var w = PacketWriter.Acquire();
+            w.Write(part.Body.Actor); w.Write(part.Key); w.Write(damage); w.Write(detach);
+            _inputs.Submit(WorldInputKind.EnvironmentalHit, w.ToArray());
+        }
+
+        private void AcceptEnvironmentDamage(ulong peer, WorldInput input)
+        {
+            var r = PacketReader.Acquire(input.Payload);
+            try
+            {
+                ulong id = r.ReadUInt64(); string key = r.ReadString(); int amount = r.ReadInt32(); bool detach = r.ReadBoolean();
+                if (r.Position != r.Length || !World.Objects.TryGetValue(id, out var actor) || actor.Owner != peer
+                    || actor.Life != input.Life || actor.Kind != WorldObjectKind.Aircraft
+                    || !_damageBodies.TryGetValue(id, out var body) || !body.ByKey.TryGetValue(key, out var part)
+                    || part.Damage == null || amount < 0 || amount > part.Damage.MaxHitpoints * 2)
+                { _inputs.Reject(peer, input, WorldInputRejection.Invalid); return; }
+                if (detach) { if (part.Wing != null) part.Wing.DestroyWing(); }
+                else part.Damage.ApplyDamageFromImpact(new DamageSource(amount, int.MaxValue, 0, 0,
+                    ResolveTarget(id), null, part.Damage.transform.position, false, "World"));
+            }
+            catch (System.IO.IOException) { _inputs.Reject(peer, input, WorldInputRejection.Invalid); }
+            catch (FormatException) { _inputs.Reject(peer, input, WorldInputRejection.Invalid); }
+            finally { r.Release(); }
+        }
+
+        private void CaptureDamage()
+        {
+            if (_damageBodies.Count == 0) return;
+            _damageBodyScratch.Clear();
+            foreach (var body in _damageBodies.Values)
+                _damageBodyScratch.Add(body);
+            for (int i = 0; i < _damageBodyScratch.Count; i++)
+                CaptureDamage(_damageBodyScratch[i]);
+            _damageBodyScratch.Clear();
+        }
+
+        private void CaptureDamage(DamageBody body, Damageable destroyedPrimary = null)
+        {
+            bool terminal = !ReferenceEquals(destroyedPrimary, null)
+                && ReferenceEquals(body.Primary, destroyedPrimary) && destroyedPrimary.IsDestroyed;
+            // Only the verified primary callback may outlive its native root or
+            // precede Start. A missing replica still needs its canonical state.
+            if (!terminal && (body.Root == null || body.RestorePending || Time.frameCount <= body.CreatedFrame)) return;
+            if (!World.Objects.TryGetValue(body.Actor, out var actor)) return;
+            if (!terminal && actor.Kind == WorldObjectKind.Aircraft && IsNativeActorRestorePending(actor.Owner)) return;
+            bool primaryDestroyed = !ReferenceEquals(body.Primary, null) && body.Primary.IsDestroyed;
+
+            // Fast zero-allocation dirty check for unchanged bodies (eliminates ~730/s
+            // Deserialize + Serialize + SequenceEqual passes on quiet campaign units).
+            if (!terminal && body.HasCaptured && body.RecordId != 0 && World.Objects.ContainsKey(body.RecordId)
+                && body.LastDamageState != null && primaryDestroyed == body.LastPrimaryDestroyed)
+            {
+                bool dirty = false;
+                var prev = body.LastDamageState;
+                ulong atk = prev.Attacker;
+                ulong atkPeer = prev.AttackerPeer;
+                string wpn = prev.Weapon;
+                var rootTransform = body.Root.transform;
+                for (int i = 0; i < body.Parts.Length; i++)
+                {
+                    var part = body.Parts[i];
+                    var damage = part.Damage;
+                    bool readable = damage != null;
+                    int hp = readable ? damage.HitPoints : 0;
+                    bool destroyed = readable ? damage.IsDestroyed : true;
+                    bool detached = part.WasWing && (part.Wing == null || !part.Wing.transform.IsChildOf(rootTransform));
+                    if (hp != part.LastHp || destroyed != part.LastDestroyed || detached != part.LastDetached)
+                    { dirty = true; break; }
+                    if (readable && damage.MostRecentDamage.IsCausedByWeapon)
+                    {
+                        ulong hitAtk = ResolveTargetId(damage.MostRecentDamage.SourceTarget);
+                        ulong hitPeer = ResolveAttackerPeer(damage.MostRecentDamage.SourceTarget);
+                        atk = hitAtk;
+                        atkPeer = hitPeer;
+                        wpn = ResolveTrackedWeapon(body.LastAttacker, body.LastWeapon, _inputs.HostTime - body.LastHitAt,
+                            hitPeer, damage.MostRecentDamage.Weapon);
+                    }
+                }
+                if (!dirty && atk == prev.Attacker && atkPeer == prev.AttackerPeer
+                    && string.Equals(wpn ?? "", prev.Weapon ?? "", StringComparison.Ordinal))
+                    return;
+            }
+
+            var accepted = body.LastDamageState ?? WorldDamageState.Deserialize(body.LastState);
+            var previous = terminal || primaryDestroyed ? accepted : null;
+            // Restoring surviving HP does not replay the original native hit.
+            // Preserve its accepted attribution until a real native weapon hit
+            // supplies newer metadata; reconstruction alone is not new damage.
+            var state = new WorldDamageState { Actor = body.Actor, Parts = new WorldDamageState.Part[body.Parts.Length],
+                Attacker = accepted?.Attacker ?? 0, AttackerPeer = accepted?.AttackerPeer ?? 0, Weapon = accepted?.Weapon ?? "" };
+            if (primaryDestroyed)
+                state.AircraftDestructionReason = previous?.AircraftDestructionReason ?? WorldDamageState.NoAircraftDestructionReason;
+            // DestroyedBy is a managed field getter. The verified primary event
+            // follows native Destroy, so use the cached wrapper without Unity's
+            // fake-null check or any hierarchy/transform access.
+            if (terminal && body.Root is UniAircraft aircraft)
+            {
+                byte reason = (byte)aircraft.DestroyedBy;
+                if (WorldDamageState.IsAircraftDestructionReason(reason)) state.AircraftDestructionReason = reason;
+            }
+            for (int i = 0; i < body.Parts.Length; i++)
+            {
+                var part = body.Parts[i]; var damage = part.Damage;
+                WorldDamageState.Part saved = null;
+                if (previous != null && previous.Parts != null)
+                {
+                    if (i < previous.Parts.Length && previous.Parts[i].Key == part.Key) saved = previous.Parts[i];
+                    else
+                    {
+                        for (int j = 0; j < previous.Parts.Length; j++)
+                            if (previous.Parts[j].Key == part.Key) { saved = previous.Parts[j]; break; }
+                    }
+                }
+                // OnAnythingDestroyed runs after the native Destroy request.
+                // These cached Damageable properties are managed fields, even
+                // when Unity's overloaded null test reports a dead object. Do
+                // not query transforms/hierarchy anywhere on this terminal path.
+                bool readable = terminal ? !ReferenceEquals(damage, null) : damage != null;
+                int hp = readable ? damage.HitPoints : saved?.Hp ?? 0;
+                bool destroyed = readable ? damage.IsDestroyed : terminal ? saved?.Destroyed ?? false : true;
+                bool detached = part.WasWing && (terminal ? saved?.Detached ?? false
+                    : part.Wing == null || !part.Wing.transform.IsChildOf(body.Root.transform));
+                state.Parts[i] = new WorldDamageState.Part { Key = part.Key, Hp = hp, Destroyed = destroyed, Detached = detached };
+                if (readable && damage.MostRecentDamage.IsCausedByWeapon)
+                {
+                    ulong hitPeer = ResolveAttackerPeer(damage.MostRecentDamage.SourceTarget);
+                    state.Attacker = ResolveTargetId(damage.MostRecentDamage.SourceTarget);
+                    state.AttackerPeer = hitPeer;
+                    state.Weapon = ResolveTrackedWeapon(body.LastAttacker, body.LastWeapon, _inputs.HostTime - body.LastHitAt,
+                        hitPeer, damage.MostRecentDamage.Weapon);
+                }
+            }
+            byte[] payload = state.Serialize();
+            bool unchanged = body.LastState != null && body.LastState.Length == payload.Length;
+            if (unchanged)
+            {
+                for (int i = 0; i < payload.Length; i++)
+                    if (body.LastState[i] != payload[i]) { unchanged = false; break; }
+            }
+            // Cache observed part values even when payload matches (e.g., first pass after restore).
+            body.LastDamageState = state;
+            body.LastPrimaryDestroyed = primaryDestroyed;
+            body.HasCaptured = true;
+            for (int i = 0; i < body.Parts.Length; i++)
+            {
+                body.Parts[i].LastHp = state.Parts[i].Hp;
+                body.Parts[i].LastDestroyed = state.Parts[i].Destroyed;
+                body.Parts[i].LastDetached = state.Parts[i].Detached;
+            }
+            if (unchanged) return;
+            body.LastState = payload;
+            // Damage records are queued reliably by WorldSyncChannel.OnChanged.
+            if (body.RecordId == 0)
+                body.RecordId = World.CreateOwned(WorldObjectKind.Damage, actor.Owner, actor.Life, actor.Archetype, payload, cachedParsed: state).Id;
+            else if (World.Objects.ContainsKey(body.RecordId))
+                World.UpdateOwned(body.RecordId, payload, cachedParsed: state);
+        }
+
+        private bool ApplyDamageState(View view)
+        {
+            var state = view.Record.CachedParsed as WorldDamageState;
+            if (state == null)
+            {
+                state = WorldDamageState.Deserialize(view.Record.Payload);
+                if (state != null) view.Record.CachedParsed = state;
+            }
+            if (state == null) return false;
+            if (!World.Objects.TryGetValue(state.Actor, out var actor)) return World.IsRetired(state.Actor);
+            if (actor.Life != view.Record.Life || actor.Owner != view.Record.Owner) return false;
+            if ((!_damageBodies.TryGetValue(state.Actor, out var existing) || existing.Root == null)
+                && actor.Kind == WorldObjectKind.Aircraft && actor.Owner == _session.LocalPeerId)
+                TryBindLocalDamageBody(actor);
+            if (!_damageBodies.TryGetValue(state.Actor, out var body) || body.Root == null)
+            {
+                // A destroyed actor intentionally has no live native replica on late entry.
+                // Its final authoritative record still prevents resurrecting it.
+                if (actor.Kind == WorldObjectKind.Vehicle || actor.Kind == WorldObjectKind.CampaignAircraft)
+                {
+                    CampaignEntityStatePacket entity;
+                    if (actor.CachedParsed is CampaignEntityStatePacket cachedCamp) entity = cachedCamp;
+                    else
+                    {
+                        entity = PacketSerializer.DeserializeCampaignEntityState(actor.Payload);
+                        if (entity.EntityId != 0) actor.CachedParsed = entity;
+                    }
+                    return entity.EntityId != 0 && !entity.IsAlive;
+                }
+                if (actor.Kind == WorldObjectKind.Aircraft)
+                {
+                    var cachedActor = actor.CachedParsed as WorldActorState ?? WorldActorState.Deserialize(actor.Payload);
+                    if (cachedActor != null && actor.CachedParsed == null) actor.CachedParsed = cachedActor;
+                    return cachedActor?.Alive == false;
+                }
+                return false;
+            }
+            // WingDamage.Start binds its aircraft/rigidbody. Detaching during the spawn frame
+            // otherwise unparents half the part before native DestroyWing throws.
+            if (Time.frameCount <= body.CreatedFrame) return false;
+            // Native replacement invalidates the shared application receipt, not
+            // the canonical one-shot notification watermark for this version.
+            if (!ReferenceEquals(view.Native, body.Root)) view.Native = body.Root;
+            if (state.Parts.Length != body.Parts.Length)
+                throw new InvalidOperationException("Damage hierarchy differs for " + view.Record.Archetype);
+            bool terminalPrimary = false;
+            for (int i = 0; i < state.Parts.Length; i++)
+            {
+                var p = state.Parts[i];
+                if (!body.ByKey.TryGetValue(p.Key, out var boundPart))
+                    throw new InvalidOperationException("Damage hierarchy differs for " + view.Record.Archetype);
+                if (!terminalPrimary && !ReferenceEquals(body.Primary, null) && p.Destroyed && !p.Detached
+                    && ReferenceEquals(boundPart.Damage, body.Primary))
+                    terminalPrimary = true;
+            }
+            if (!_session.IsHost) body.RecordId = view.Record.Id;
+            bool matches = DamageMatches(body, state, terminalPrimary, out bool rebuildRequired);
+            if (!matches) MarkNativeMismatch(view);
+            // A terminal primary always reaches native destruction, including
+            // an ejected owner hull with missing parts. Living inverse damage
+            // requires native reconstruction: HP assignment cannot undo callbacks.
+            if (rebuildRequired && !terminalPrimary)
+            {
+                if (actor.Kind == WorldObjectKind.Aircraft)
+                {
+                    if (WorldActorState.Deserialize(actor.Payload)?.Alive != true) return false;
+                    if (actor.Owner == _session.LocalPeerId)
+                    {
+                        RebuildLivingLocalAircraft?.Invoke(actor, body.Root as UniAircraft);
+                        return false;
+                    }
+                    _remotes.RemovePeerForLife(actor.Owner, actor.Life);
+                    view.Native = null;
+                }
+                else if (actor.Kind == WorldObjectKind.Vehicle || actor.Kind == WorldObjectKind.CampaignAircraft)
+                {
+                    var entity = PacketSerializer.DeserializeCampaignEntityState(actor.Payload);
+                    if (entity.EntityId != 0 && entity.IsAlive) RebuildLivingCampaignBody?.Invoke(actor);
+                }
+                return false;
+            }
+            if (matches)
+            {
+                if (view.AppliedVersion != view.Record.Version && actor.Owner == _session.LocalPeerId && state.Attacker != 0)
+                    LocalDamageConfirmed?.Invoke(state.AttackerPeer, state.Weapon);
+                view.AppliedVersion = view.Record.Version;
+                return true;
+            }
+            DamagePatch.NetworkDamageDepth++;
+            try
+            {
+                // A preceding part impact/detachment can mirror lethal damage
+                // into the primary. Install its canonical presentation before
+                // any native mutation, but only for a verified terminal primary.
+                if (terminalPrimary && body.Primary != null && !body.Primary.IsDestroyed && body.Root is UniAircraft aircraft
+                    && WorldDamageState.IsAircraftDestructionReason(state.AircraftDestructionReason))
+                {
+                    if (AircraftDestroyedBy == null) throw new InvalidOperationException("Native aircraft destruction reason field missing");
+                    AircraftDestroyedBy.SetValue(aircraft, (UniAircraft.DestructionReason)state.AircraftDestructionReason);
+                }
+                // Destruction invokes native events and mirrors. Apply the complete HP state afterward.
+                foreach (var snapshot in state.Parts)
+                {
+                    var part = body.ByKey[snapshot.Key];
+                    if (snapshot.Detached && part.Wing != null && body.Root != null && part.Wing.transform.IsChildOf(body.Root.transform))
+                        part.Wing.DestroyWing();
+                    if (snapshot.Destroyed && part.Damage != null && !part.Damage.IsDestroyed
+                        && (!snapshot.Detached || !ReferenceEquals(part.Damage, body.Primary)))
+                    {
+                        var d = part.Damage;
+                        bool invincible = d.IsInvincible; float multiplier = d.DifficultyMultiplier;
+                        d.IsInvincible = false; d.DifficultyMultiplier = 1;
+                        try
+                        {
+                            d.ApplyDamageFromImpact(new DamageSource(Math.Max(1, d.HitPoints + 1), int.MaxValue, 0, 0,
+                                ResolveTarget(state.Attacker), null, d.transform.position, state.Attacker != 0, state.Weapon ?? "World"));
+                        }
+                        finally { if (d != null) { d.IsInvincible = invincible; d.DifficultyMultiplier = multiplier; } }
+                    }
+                }
+                foreach (var snapshot in state.Parts)
+                {
+                    var damage = body.ByKey[snapshot.Key].Damage;
+                    if (damage != null) damage.HitPoints = snapshot.Hp;
+                }
+            }
+            finally { DamagePatch.NetworkDamageDepth--; }
+            if (!DamageMatches(body, state, terminalPrimary, out _)) return false;
+            if (view.AppliedVersion != view.Record.Version && actor.Owner == _session.LocalPeerId && state.Attacker != 0)
+                LocalDamageConfirmed?.Invoke(state.AttackerPeer, state.Weapon);
+            view.AppliedVersion = view.Record.Version;
+            return true;
+        }
+
+        private static bool DamageMatches(DamageBody body, WorldDamageState state, bool terminalPrimary, out bool rebuildRequired)
+        {
+            rebuildRequired = false;
+            // The primary callback may destroy the entire Unity hierarchy in the
+            // same call. Only verified managed primary/reason fields are safe
+            // to read afterwards; do not touch a fake-null root's transforms.
+            if (terminalPrimary && !ReferenceEquals(body.Primary, null) && body.Primary.IsDestroyed)
+                return !WorldDamageState.IsAircraftDestructionReason(state.AircraftDestructionReason)
+                    || (body.Root is UniAircraft ended && (byte)ended.DestroyedBy == state.AircraftDestructionReason);
+            if (body.Root == null) { rebuildRequired = true; return false; }
+            bool matches = true;
+            foreach (var snapshot in state.Parts)
+            {
+                var part = body.ByKey[snapshot.Key];
+                bool attached = part.WasWing && part.Wing != null && part.Wing.transform.IsChildOf(body.Root.transform);
+                if (part.WasWing && !snapshot.Detached && !attached) { rebuildRequired = true; matches = false; }
+                if (part.Damage == null && !snapshot.Destroyed && !snapshot.Detached) { rebuildRequired = true; matches = false; }
+                if (part.Damage != null && part.Damage.IsDestroyed && !snapshot.Destroyed) rebuildRequired = true;
+                if (part.Damage != null && (part.Damage.HitPoints != snapshot.Hp || part.Damage.IsDestroyed != snapshot.Destroyed)) matches = false;
+                if (part.WasWing && attached == snapshot.Detached) matches = false;
+            }
+            return matches;
+        }
+
+        private void StepRemoteCriticalDamage(float deltaTime)
+        {
+            if (!_session.IsHost || _playerObjects.Count <= 1) return;
+            _criticalDamagePeerScratch.Clear();
+            foreach (ulong peer in _playerObjects.Keys)
+                if (peer != _session.LocalPeerId) _criticalDamagePeerScratch.Add(peer);
+            for (int i = 0; i < _criticalDamagePeerScratch.Count; i++)
+            {
+                var aircraft = _remotes.GetAircraft(_criticalDamagePeerScratch[i]);
+                if (aircraft != null && !aircraft.enabled && aircraft.IsCriticallyDamaged && !aircraft.Damage.IsDestroyed)
+                    DestroyRandomParts.Invoke(aircraft, new object[] { deltaTime });
+            }
+            _criticalDamagePeerScratch.Clear();
+        }
+
+        private ulong ResolveAttackerPeer(Target source)
+        {
+            ulong actor = ResolveTargetId(source);
+            return _actorOwners.TryGetValue(actor, out ulong peer) ? peer : 0;
+        }
+
+        internal ulong ResolveCampaignAttackerPeer(Target source)
+        {
+            if (!Active || !_session.IsHost || !Scope.Equals(new WorldScope(_session.SessionId, _session.MatchId))) return 0;
+            // Resolve against retained canonical identity/ownership, never the
+            // currently flying replica. Retirement keeps this mapping for weapons
+            // already in flight; match reset clears it. Campaign actors map to 0.
+            ulong peer = ResolveAttackerPeer(source);
+            return _session.GetPlayer(peer) != null ? peer : 0;
+        }
+
+        private void OnAuthoritativeDestruction(DestroyedEvent destroyed)
+        {
+            if (!Active || !_session.IsHost || !Scope.Equals(new WorldScope(_session.SessionId, _session.MatchId))
+                || ReferenceEquals(destroyed.Destroyed, null) || !_damageParts.TryGetValue(destroyed.Destroyed, out var part)
+                || !ReferenceEquals(part.Body.Primary, destroyed.Destroyed) || !destroyed.Destroyed.IsDestroyed
+                || !World.Objects.TryGetValue(part.Body.Actor, out var actor) || actor.Kind != WorldObjectKind.Aircraft
+                || _session.GetPlayer(actor.Owner)?.LifeId != actor.Life) return;
+            // Capture even if ejection already reported this life. Death/score
+            // deduplication must not suppress the later native hull destruction.
+            CaptureDamage(part.Body, destroyed.Destroyed);
+            PublishPlayerDeath(part.Body, destroyed.DamageSource);
+        }
+
+        internal static bool IsGenericSecondaryWeapon(string weapon)
+        {
+            return string.IsNullOrEmpty(weapon)
+                || string.Equals(weapon, "Fire", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(weapon, "World", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(weapon, "Ground", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(weapon, "Water", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(weapon, "Terrain", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(weapon, "Unknown", StringComparison.OrdinalIgnoreCase);
+        }
+
+        internal static string ResolveTrackedWeapon(
+            ulong previousAttacker, string previousWeapon, double secondsSincePreviousHit,
+            ulong newAttacker, string newWeapon, double attributionWindowSeconds = 8.0)
+        {
+            if (IsGenericSecondaryWeapon(newWeapon)
+                && previousAttacker != 0
+                && (newAttacker == 0 || newAttacker == previousAttacker)
+                && secondsSincePreviousHit >= 0 && secondsSincePreviousHit <= attributionWindowSeconds
+                && !IsGenericSecondaryWeapon(previousWeapon))
+            {
+                return previousWeapon;
+            }
+            return newWeapon;
+        }
+
+        private void PublishPlayerDeath(DamageBody body, DamageSource source)
+        {
+            if (!World.Objects.TryGetValue(body.Actor, out var actor) || actor.Kind != WorldObjectKind.Aircraft
+                || _session.GetPlayer(actor.Owner)?.LifeId != actor.Life || !_reportedDeaths.Add((actor.Owner, actor.Life))) return;
+            ulong killer = ResolveAttackerPeer(source.SourceTarget);
+            double sinceLastHit = _inputs.HostTime - body.LastHitAt;
+            string weapon = ResolveTrackedWeapon(body.LastAttacker, body.LastWeapon, sinceLastHit, killer, source.Weapon);
+            if (killer == 0 && body.LastAttacker != 0 && sinceLastHit <= 8)
+            {
+                killer = body.LastAttacker;
+                if (IsGenericSecondaryWeapon(weapon) && !IsGenericSecondaryWeapon(body.LastWeapon))
+                    weapon = body.LastWeapon;
+                else if (string.IsNullOrEmpty(weapon))
+                    weapon = body.LastWeapon;
+            }
+            if (killer == actor.Owner || _session.GetPlayer(killer) == null) killer = 0;
+            AuthoritativeDeath?.Invoke(new DeathReportPacket { VictimId = actor.Owner, LifeId = actor.Life,
+                KillerId = killer, WeaponName = string.IsNullOrEmpty(weapon) ? "World" : weapon, Reason = killer == 0 ? "terrain/self" : "killed" });
+            AwardPlayerAssists(body, actor.Owner, killer);
+        }
+
+        private void AwardPlayerAssists(DamageBody body, ulong victimPeer, ulong killerPeer)
+        {
+            if (_scores == null || body?.RecentAttackers == null || body.RecentAttackers.Count == 0) return;
+            string victimName = _session.GetPlayer(victimPeer)?.PlayerName ?? $"Player_{victimPeer}";
+            double now = _inputs.HostTime;
+            foreach (var kvp in body.RecentAttackers)
+            {
+                ulong assistPeer = kvp.Key;
+                if (assistPeer == 0 || assistPeer == victimPeer || assistPeer == killerPeer) continue;
+                if (now - kvp.Value > Game.ScorePoints.AssistWindowSeconds) continue;
+                if (_session.GetPlayer(assistPeer) == null) continue;
+                if (_session.ShouldTreatPlayerKillAsFriendly(assistPeer, victimPeer)) continue;
+                _scores.RecordAssist(assistPeer, victimPeer, victimName, Game.ScorePoints.PlayerKillAssist, "Kill Assist");
+            }
+        }
+
+        internal IEnumerable<ulong> ResolveCampaignAssists(uint entityId, ulong killerPeer)
+        {
+            if (!Active || !_session.IsHost || !_campaignObjects.TryGetValue(entityId, out ulong objId)
+                || !_damageBodies.TryGetValue(objId, out var body) || body.RecentAttackers == null)
+                yield break;
+            double now = _inputs.HostTime;
+            foreach (var kvp in body.RecentAttackers)
+            {
+                ulong assistPeer = kvp.Key;
+                if (assistPeer == 0 || assistPeer == killerPeer) continue;
+                if (now - kvp.Value > Game.ScorePoints.AssistWindowSeconds) continue;
+                if (_session.GetPlayer(assistPeer) == null) continue;
+                yield return assistPeer;
+            }
+        }
+
+        private static float ReadBodyHpRatio(DamageBody body)
+        {
+            var primary = body?.Primary;
+            if (ReferenceEquals(primary, null) || primary == null || primary.MaxHitpoints <= 0) return 1f;
+            return Mathf.Clamp01(primary.HitPoints / (float)primary.MaxHitpoints);
+        }
+
+        internal void HandleRemoteDeathReport(DeathReportPacket report)
+        {
+            if (!Active || !_session.IsHost || !_playerObjects.TryGetValue(report.VictimId, out ulong id)
+                || !World.Objects.TryGetValue(id, out var actor) || actor.Life != report.LifeId
+                || !_damageBodies.TryGetValue(id, out var body) || _reportedDeaths.Contains((actor.Owner, actor.Life))) return;
+            if (DeathReportPacket.IsEjectionReason(report.Reason))
+            {
+                if (body.Primary == null || body.Primary.IsDestroyed) return;
+                ulong forcedKiller = 0;
+                double sinceHit = _inputs.HostTime - body.LastHitAt;
+                if (body.LastAttacker != 0
+                    && body.LastAttacker != actor.Owner
+                    && sinceHit <= Game.ScorePoints.ForcedEjectionWindowSeconds
+                    && _session.GetPlayer(body.LastAttacker) != null
+                    && !_session.ShouldTreatPlayerKillAsFriendly(body.LastAttacker, actor.Owner))
+                {
+                    forcedKiller = body.LastAttacker;
+                }
+
+                bool healthyBailout = forcedKiller == 0
+                    && !body.TookCombatDamage
+                    && (body.Primary == null || body.Primary.MaxHitpoints <= 0 || body.Primary.HitPoints >= body.Primary.MaxHitpoints);
+
+                report.KillerId = forcedKiller;
+                report.Reason = healthyBailout ? DeathReportPacket.ReasonHealthyEjected : DeathReportPacket.ReasonEjected;
+                if (forcedKiller != 0)
+                    report.WeaponName = !IsGenericSecondaryWeapon(body.LastWeapon) ? body.LastWeapon : "Combat";
+
+                _reportedDeaths.Add((actor.Owner, actor.Life));
+                PublishEjectionEffects(body, actor);
+                AuthoritativeDeath?.Invoke(report);
+                if (forcedKiller != 0) AwardPlayerAssists(body, actor.Owner, forcedKiller);
+                return;
+            }
+            // Owners may report losing their own aircraft; they never choose the killer.
+            // Native host damage (including the recent real attacker) determines the result.
+            if (body.Primary != null && !body.Primary.IsDestroyed)
+                body.Primary.ApplyDamageFromImpact(new DamageSource(Math.Max(1, body.Primary.HitPoints + 1), int.MaxValue, 0, 0,
+                    null, null, body.Primary.transform.position, false, "World"));
+            else PublishPlayerDeath(body, default);
+        }
+
+        private void PublishEjectionEffects(DamageBody body, WorldRecord actor)
+        {
+            var motion = WorldActorState.Deserialize(actor.Payload).Motion;
+            var aircraft = body.Root as UniAircraft;
+            const byte reason = AircraftDestructionVfxPacket.ReasonPilotsEjected;
+            if (aircraft != null)
+            {
+                _origin.LocalToAbsolute(aircraft.transform.position, out motion.PosX, out motion.PosY, out motion.PosZ);
+                var rotation = aircraft.transform.rotation;
+                motion.RotX = rotation.x; motion.RotY = rotation.y; motion.RotZ = rotation.z; motion.RotW = rotation.w;
+            }
+            var packet = new AircraftDestructionVfxPacket { SessionId = Scope.Session, MatchId = Scope.Match, LifeId = actor.Life,
+                VictimId = actor.Owner, PosX = motion.PosX, PosY = motion.PosY, PosZ = motion.PosZ,
+                RotX = motion.RotX, RotY = motion.RotY, RotZ = motion.RotZ, RotW = motion.RotW,
+                VelX = motion.VelX, VelY = motion.VelY, VelZ = motion.VelZ, DestructionReason = reason };
+            if (actor.Owner != _session.LocalPeerId && aircraft != null)
+                _remotes.PlayPeerDeath(actor.Owner, aircraft.transform.position, aircraft.transform.rotation, reason, aircraft.Rigidbody.velocity);
+            _connection.BroadcastReliable(PacketSerializer.Serialize(PacketType.AircraftDestructionVfx, PacketSerializer.SerializeAircraftDestructionVfx(packet)));
+        }
+    }
+}

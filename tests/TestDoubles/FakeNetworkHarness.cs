@@ -278,8 +278,9 @@ namespace TCAMultiplayer.Tests.TestDoubles
         }
     }
 
-    public sealed class FakeNetworkTransport : ITransport
+    public sealed class FakeNetworkTransport : ITransport, ITransportFrameLimits
     {
+        public int MaxFrameBytes { get; set; }
         private readonly FakeNetworkHarness _network;
         private readonly Queue<TransportEvent> _eventQueue = new Queue<TransportEvent>();
         private readonly HashSet<ulong> _connectedPeers = new HashSet<ulong>();

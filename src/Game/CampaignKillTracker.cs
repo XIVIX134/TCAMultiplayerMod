@@ -26,6 +26,8 @@ namespace TCAMultiplayer.Game
         private readonly RemoteAircraftManager _remoteManager;
         private readonly Func<UniAircraft> _localAircraftProvider;
         private readonly ScoreTracker _scoreTracker;
+        private readonly Func<Target, ulong> _attackerPeerProvider;
+        private readonly Func<uint, ulong, IEnumerable<ulong>> _assistPeersProvider;
         // Entities already routed to ScoreTracker (which dedupes again); this
         // set just keeps repeated part-destruction events cheap to ignore.
         private readonly HashSet<uint> _handledEntities = new HashSet<uint>();
@@ -36,13 +38,17 @@ namespace TCAMultiplayer.Game
             CampaignEntityStateManager campaignEntities,
             RemoteAircraftManager remoteManager,
             Func<UniAircraft> localAircraftProvider,
-            ScoreTracker scoreTracker)
+            ScoreTracker scoreTracker,
+            Func<Target, ulong> attackerPeerProvider = null,
+            Func<uint, ulong, IEnumerable<ulong>> assistPeersProvider = null)
         {
             _session = session ?? throw new ArgumentNullException(nameof(session));
             _campaignEntities = campaignEntities ?? throw new ArgumentNullException(nameof(campaignEntities));
             _remoteManager = remoteManager ?? throw new ArgumentNullException(nameof(remoteManager));
             _localAircraftProvider = localAircraftProvider ?? throw new ArgumentNullException(nameof(localAircraftProvider));
             _scoreTracker = scoreTracker ?? throw new ArgumentNullException(nameof(scoreTracker));
+            _attackerPeerProvider = attackerPeerProvider;
+            _assistPeersProvider = assistPeersProvider;
 
             Damageable.OnAnythingDestroyed += HandleAnythingDestroyed;
             Log.Info(Tag, "Initialized");
@@ -69,7 +75,7 @@ namespace TCAMultiplayer.Game
                 return;
 
             var damage = evt.DamageSource;
-            ulong killerId = ResolveKillerPeerId(damage.SourceTarget, victimTarget, entityId);
+            ulong killerId = ResolveKillerPeerId(damage.SourceTarget, victimTarget, entityId, out bool friendlyKill);
             if (killerId == 0)
             {
                 Log.Debug(Tag, $"Campaign entity {entityId} destroyed without player credit "
@@ -80,11 +86,25 @@ namespace TCAMultiplayer.Game
             string victimName = victimTarget != null && !string.IsNullOrEmpty(victimTarget.DataName)
                 ? victimTarget.DataName
                 : "Ground target";
+
+            if (friendlyKill)
+            {
+                Log.Info(Tag, $"Friendly campaign kill penalized: killer={killerId} entity={entityId} victim={victimName}");
+                _scoreTracker.RecordFriendlyAiKill(killerId, entityId, victimName);
+                return;
+            }
+
             byte targetTypeCode = victimTarget != null ? (byte)victimTarget.TargetType : (byte)TargetType.None;
             string weapon = string.IsNullOrEmpty(damage.Weapon) ? "Unknown" : damage.Weapon;
 
             Log.Info(Tag, $"Campaign kill: killer={killerId} entity={entityId} victim={victimName} weapon={weapon}");
             _scoreTracker.RecordCampaignEntityKill(killerId, entityId, victimName, weapon, targetTypeCode);
+
+            if (_assistPeersProvider != null)
+            {
+                foreach (ulong assistPeer in _assistPeersProvider(entityId, killerId))
+                    _scoreTracker.RecordAssist(assistPeer, 0, victimName, ScorePoints.AiKillAssist, "AI Kill Assist");
+            }
         }
 
         /// <summary>
@@ -134,7 +154,34 @@ namespace TCAMultiplayer.Game
         /// kills (same coalition) are also uncredited, mirroring the
         /// player-vs-player friendly-fire suppression.
         /// </summary>
-        private ulong ResolveKillerPeerId(Target sourceTarget, Target victimTarget, uint entityId)
+        private ulong ResolveKillerPeerId(Target sourceTarget, Target victimTarget, uint entityId, out bool friendlyKill)
+        {
+            friendlyKill = false;
+            // In-flight native weapons retain the managed Target after its Unity
+            // object is gone, or after the host rebuilds that aircraft's replica.
+            // Shared attribution retains its canonical owner until match reset.
+            if (ReferenceEquals(sourceTarget, null))
+                return 0;
+
+            ulong killerId = _attackerPeerProvider != null
+                ? _attackerPeerProvider(sourceTarget)
+                : ResolveLiveKillerPeerId(sourceTarget, entityId);
+            if (killerId == 0)
+                return 0;
+
+            // Target.Coalition is a managed field-backed getter in the supported
+            // native game. Reading it is safe on a retained, Unity-destroyed Target;
+            // hierarchy/component access below is reserved for live-only fallback.
+            if (victimTarget != null && sourceTarget.Coalition == victimTarget.Coalition)
+            {
+                friendlyKill = true;
+                return killerId;
+            }
+
+            return killerId;
+        }
+
+        private ulong ResolveLiveKillerPeerId(Target sourceTarget, uint entityId)
         {
             if (sourceTarget == null)
                 return 0;
@@ -167,15 +214,6 @@ namespace TCAMultiplayer.Game
                         break;
                     }
                 }
-            }
-
-            if (killerId == 0)
-                return 0;
-
-            if (victimTarget != null && sourceTarget.Coalition == victimTarget.Coalition)
-            {
-                Log.Debug(Tag, $"Friendly campaign kill (no credit) killer={killerId} entity={entityId}");
-                return 0;
             }
 
             return killerId;

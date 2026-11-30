@@ -147,23 +147,6 @@ namespace TCAMultiplayer.Protocol
             return w.ToArray();
         }
 
-        /// <summary>
-        /// Serializes a complete AircraftState frame ([PacketType byte][payload…])
-        /// into a pooled <see cref="PacketWriter"/>, skipping the intermediate
-        /// payload and frame arrays of <see cref="SerializeAircraftState"/> +
-        /// <see cref="Serialize"/>. Frame bytes are identical to
-        /// Serialize(PacketType.AircraftState, SerializeAircraftState(state)).
-        /// The caller must send from FrameBuffer/DataOffset/DataLength and then
-        /// call <see cref="PacketWriter.Release"/> on the returned writer.
-        /// </summary>
-        internal static PacketWriter SerializeAircraftStateFrame(AircraftStatePacket state)
-        {
-            var w = PacketWriter.Acquire();
-            w.Write((byte)PacketType.AircraftState);
-            WriteAircraftStateFields(w, state);
-            return w;
-        }
-
         private static void WriteAircraftStateFields(PacketWriter w, AircraftStatePacket state)
         {
             w.Write(state.PlayerId);
@@ -438,288 +421,6 @@ namespace TCAMultiplayer.Protocol
             => !float.IsNaN(value) && !float.IsInfinity(value);
 
         // ═══════════════════════════════════════════════════════════
-        //  WeaponFire (30)
-        // ═══════════════════════════════════════════════════════════
-
-        public static byte[] SerializeWeaponFire(WeaponFirePacket packet)
-        {
-            var w = PacketWriter.Acquire();
-            w.Write(packet.PlayerId);
-            w.Write(packet.WeaponType);
-            w.Write(packet.WeaponIndex);
-            w.Write(packet.TargetId);
-            return w.ToArray();
-        }
-
-        public static WeaponFirePacket DeserializeWeaponFire(byte[] data)
-        {
-            // PlayerId(8) + WeaponType(1) + WeaponIndex(1) + TargetId(8) = 18
-            return SafeRead(data, 18, nameof(WeaponFirePacket), r => new WeaponFirePacket
-            {
-                PlayerId = r.ReadUInt64(),
-                WeaponType = r.ReadByte(),
-                WeaponIndex = r.ReadByte(),
-                TargetId = r.ReadUInt64()
-            });
-        }
-
-        // ═══════════════════════════════════════════════════════════
-        //  Damage (40)
-        // ═══════════════════════════════════════════════════════════
-
-        public static byte[] SerializeDamage(DamagePacket packet)
-        {
-            var w = PacketWriter.Acquire();
-            w.Write(packet.VictimId);
-            w.Write(packet.AttackerId);
-            w.Write(packet.Damage);
-            w.Write(packet.Penetration);
-            w.Write(packet.DamageType);
-            w.Write(packet.HitPosX);
-            w.Write(packet.HitPosY);
-            w.Write(packet.HitPosZ);
-            w.Write(packet.WeaponName ?? "Unknown");
-            w.Write(packet.AttackerLifeId);
-            w.Write(packet.DamageSequence);
-            w.Write(packet.HitPartName ?? "");
-            w.Write(packet.CriticalHitChance);
-            w.Write(packet.MaxCriticalHits);
-            w.Write(packet.HitColliderPath ?? "");
-            w.Write(packet.WeaponCategory);
-            w.Write(packet.VictimCampaignEntityId);
-            w.Write(packet.AttackerCampaignEntityId);
-            return w.ToArray();
-        }
-
-        public static DamagePacket DeserializeDamage(byte[] data)
-        {
-            // VictimId(8) + AttackerId(8) + Damage(4) + Pen(4) + DmgType(1) + HitPos(24) + string(1+) = 50
-            return SafeRead(data, 50, nameof(DamagePacket), r =>
-            {
-                var packet = new DamagePacket
-                {
-                    VictimId = r.ReadUInt64(),
-                    AttackerId = r.ReadUInt64(),
-                    Damage = r.ReadInt32(),
-                    Penetration = r.ReadInt32(),
-                    DamageType = r.ReadByte(),
-                    HitPosX = r.ReadDouble(),
-                    HitPosY = r.ReadDouble(),
-                    HitPosZ = r.ReadDouble(),
-                    WeaponName = r.ReadString()
-                };
-
-                // Backward compat: event identity added after the variable-length weapon name.
-                if (r.Position + sizeof(uint) * 2 <= r.Length)
-                {
-                    packet.AttackerLifeId = r.ReadUInt32();
-                    packet.DamageSequence = r.ReadUInt32();
-                }
-
-                // Backward compat: hit part name added after event identity.
-                if (r.Position < r.Length)
-                    packet.HitPartName = r.ReadString();
-
-                // Backward compat: full DamageSource critical-hit fields were
-                // appended after the hit-part name.
-                if (r.Position + sizeof(int) * 2 <= r.Length)
-                {
-                    packet.CriticalHitChance = r.ReadInt32();
-                    packet.MaxCriticalHits = r.ReadInt32();
-                }
-
-                // Backward compat: hit collider path was appended after
-                // critical-hit fields.
-                if (r.Position < r.Length)
-                    packet.HitColliderPath = r.ReadString();
-
-                // Backward compat: explicit weapon category was appended last.
-                if (r.Position < r.Length)
-                    packet.WeaponCategory = r.ReadByte();
-
-                // Backward compat: campaign entity IDs were appended after the
-                // peer-only damage fields.
-                if (r.Position + sizeof(uint) * 2 <= r.Length)
-                {
-                    packet.VictimCampaignEntityId = r.ReadUInt32();
-                    packet.AttackerCampaignEntityId = r.ReadUInt32();
-                }
-
-                return packet;
-            });
-        }
-
-        // ═══════════════════════════════════════════════════════════
-        //  PartDestroyed (81)
-        // ═══════════════════════════════════════════════════════════
-
-        public static byte[] SerializePartDestroyed(PartDestroyedPacket packet)
-        {
-            var w = PacketWriter.Acquire();
-            w.Write(packet.VictimId);
-            w.Write(packet.PartName ?? "");
-            return w.ToArray();
-        }
-
-        public static PartDestroyedPacket DeserializePartDestroyed(byte[] data)
-        {
-            // VictimId(8) + string(1+) = 9
-            return SafeRead(data, 9, nameof(PartDestroyedPacket), r => new PartDestroyedPacket
-            {
-                VictimId = r.ReadUInt64(),
-                PartName = r.ReadString()
-            });
-        }
-
-        // ═══════════════════════════════════════════════════════════
-        //  MissileLaunch (32)
-        // ═══════════════════════════════════════════════════════════
-
-        public static byte[] SerializeMissileLaunch(MissileLaunchPacket packet)
-        {
-            var w = PacketWriter.Acquire();
-            w.Write(packet.ShooterId);
-            w.Write(packet.TargetId);
-            w.Write(packet.IsTracking);
-            w.Write(packet.MissileType ?? "Unknown");
-            w.Write(packet.SeekerType);
-            w.Write(packet.LaunchPosX);
-            w.Write(packet.LaunchPosY);
-            w.Write(packet.LaunchPosZ);
-            w.Write(packet.LaunchDirX);
-            w.Write(packet.LaunchDirY);
-            w.Write(packet.LaunchDirZ);
-            w.Write(packet.MissileInstanceId);
-            return w.ToArray();
-        }
-
-        public static MissileLaunchPacket DeserializeMissileLaunch(byte[] data)
-        {
-            // ShooterId(8) + TargetId(8) + IsTracking(1) + string(1+) + Seeker(1) + Pos(24) + Dir(12) = 55
-            return SafeRead(data, 55, nameof(MissileLaunchPacket), r =>
-            {
-                var p = new MissileLaunchPacket
-                {
-                    ShooterId = r.ReadUInt64(),
-                    TargetId = r.ReadUInt64(),
-                    IsTracking = r.ReadBoolean(),
-                    MissileType = r.ReadString(),
-                    SeekerType = r.ReadByte(),
-                    LaunchPosX = r.ReadDouble(),
-                    LaunchPosY = r.ReadDouble(),
-                    LaunchPosZ = r.ReadDouble(),
-                    LaunchDirX = r.ReadSingle(),
-                    LaunchDirY = r.ReadSingle(),
-                    LaunchDirZ = r.ReadSingle()
-                };
-
-                // Backward compat: MissileInstanceId added later
-                if (r.Position < r.Length)
-                {
-                    p.MissileInstanceId = r.ReadInt32();
-                }
-
-                return p;
-            });
-        }
-
-        // ═══════════════════════════════════════════════════════════
-        //  MissileUpdate (39)
-        // ═══════════════════════════════════════════════════════════
-
-        public static byte[] SerializeMissileUpdate(MissileUpdatePacket packet)
-        {
-            var w = PacketWriter.Acquire();
-            w.Write(packet.ShooterId);
-            w.Write(packet.MissileInstanceId);
-            w.Write(packet.TargetId);
-            w.Write(packet.IsTracking);
-            return w.ToArray();
-        }
-
-        public static MissileUpdatePacket DeserializeMissileUpdate(byte[] data)
-        {
-            // ShooterId(8) + InstanceId(4) + TargetId(8) + IsTracking(1) = 21
-            return SafeRead(data, 21, nameof(MissileUpdatePacket), r => new MissileUpdatePacket
-            {
-                ShooterId = r.ReadUInt64(),
-                MissileInstanceId = r.ReadInt32(),
-                TargetId = r.ReadUInt64(),
-                IsTracking = r.ReadBoolean()
-            });
-        }
-
-        // ═══════════════════════════════════════════════════════════
-        //  MissilePositionSync (80)
-        // ═══════════════════════════════════════════════════════════
-
-        public static byte[] SerializeMissilePositionSync(MissilePositionSyncPacket packet)
-        {
-            var w = PacketWriter.Acquire();
-            WriteMissilePositionSyncFields(w, packet);
-            return w.ToArray();
-        }
-
-        /// <summary>
-        /// Serializes a complete MissilePositionSync frame ([PacketType byte][payload…])
-        /// into a pooled <see cref="PacketWriter"/>, skipping the intermediate
-        /// payload and frame arrays of <see cref="SerializeMissilePositionSync"/> +
-        /// <see cref="Serialize"/>. Frame bytes are identical to
-        /// Serialize(PacketType.MissilePositionSync, SerializeMissilePositionSync(packet)).
-        /// The caller must send from FrameBuffer/DataOffset/DataLength and then
-        /// call <see cref="PacketWriter.Release"/> on the returned writer.
-        /// </summary>
-        internal static PacketWriter SerializeMissilePositionSyncFrame(MissilePositionSyncPacket packet)
-        {
-            var w = PacketWriter.Acquire();
-            w.Write((byte)PacketType.MissilePositionSync);
-            WriteMissilePositionSyncFields(w, packet);
-            return w;
-        }
-
-        private static void WriteMissilePositionSyncFields(PacketWriter w, MissilePositionSyncPacket packet)
-        {
-            w.Write(packet.MissileInstanceId);
-            w.Write(packet.PosX);
-            w.Write(packet.PosY);
-            w.Write(packet.PosZ);
-            w.Write(packet.VelX);
-            w.Write(packet.VelY);
-            w.Write(packet.VelZ);
-            w.Write(packet.IsActive);
-            w.Write(packet.RemovalReason);
-            w.Write(packet.MotorActive);
-            w.Write(packet.ShooterId);
-        }
-
-        public static MissilePositionSyncPacket DeserializeMissilePositionSync(byte[] data)
-        {
-            // InstanceId(4) + Pos(24) + Vel(12) + IsActive(1) + optional RemovalReason(1) + optional MotorActive(1)
-            return SafeRead(data, 41, nameof(MissilePositionSyncPacket), r =>
-            {
-                var p = new MissilePositionSyncPacket
-                {
-                    MissileInstanceId = r.ReadInt32(),
-                    PosX = r.ReadDouble(),
-                    PosY = r.ReadDouble(),
-                    PosZ = r.ReadDouble(),
-                    VelX = r.ReadSingle(),
-                    VelY = r.ReadSingle(),
-                    VelZ = r.ReadSingle(),
-                    IsActive = r.ReadBoolean()
-                };
-                if (r.Position < r.Length)
-                    p.RemovalReason = r.ReadByte();
-                p.MotorActive = r.Position < r.Length
-                    ? r.ReadBoolean()
-                    : p.IsActive;
-                if (r.Position + sizeof(ulong) <= r.Length)
-                    p.ShooterId = r.ReadUInt64();
-                return p;
-            });
-        }
-
-        // ═══════════════════════════════════════════════════════════
         //  RadarLock (33)
         // ═══════════════════════════════════════════════════════════
 
@@ -730,144 +431,24 @@ namespace TCAMultiplayer.Protocol
             w.Write(packet.TargetId);
             w.Write(packet.IsLocked);
             w.Write(packet.LockType);
+            w.Write(packet.SessionId); w.Write(packet.MatchId); w.Write(packet.LifeId);
+            w.Write(packet.TargetLifeId); w.Write(packet.Sequence); w.Write(packet.RadarActive);
+            w.Write(packet.AircraftStream);
             return w.ToArray();
         }
 
         public static RadarLockPacket DeserializeRadarLock(byte[] data)
         {
-            // LockerId(8) + TargetId(8) + IsLocked(1) + LockType(1) = 18
-            return SafeRead(data, 18, nameof(RadarLockPacket), r => new RadarLockPacket
+            // The scoped packet includes its host-issued aircraft stream marker.
+            return SafeRead(data, 47, nameof(RadarLockPacket), r => new RadarLockPacket
             {
                 LockerId = r.ReadUInt64(),
                 TargetId = r.ReadUInt64(),
                 IsLocked = r.ReadBoolean(),
-                LockType = r.ReadByte()
-            });
-        }
-
-        // ═══════════════════════════════════════════════════════════
-        //  BombDrop (36)
-        // ═══════════════════════════════════════════════════════════
-
-        public static byte[] SerializeBombDrop(BombDropPacket packet)
-        {
-            var w = PacketWriter.Acquire();
-            w.Write(packet.ShooterId);
-            w.Write(packet.BombType ?? "Unknown");
-            w.Write(packet.BombInstanceId);
-            w.Write(packet.LaunchPosX);
-            w.Write(packet.LaunchPosY);
-            w.Write(packet.LaunchPosZ);
-            w.Write(packet.VelX);
-            w.Write(packet.VelY);
-            w.Write(packet.VelZ);
-            w.Write(packet.Timestamp);
-            w.Write(packet.IsActive);
-            w.Write(packet.RemovalReason);
-            return w.ToArray();
-        }
-
-        public static BombDropPacket DeserializeBombDrop(byte[] data)
-        {
-            // ShooterId(8) + string(1+) + optional InstanceId(4) + Pos(24) + Vel(12) + Time(4)
-            // + optional IsActive(1) + RemovalReason(1). Legacy packets omit the appended fields.
-            return SafeRead(data, 49, nameof(BombDropPacket), r =>
-            {
-                var p = new BombDropPacket
-                {
-                    ShooterId = r.ReadUInt64(),
-                    BombType = r.ReadString(),
-                    IsActive = true
-                };
-
-                long remaining = r.Length - r.Position;
-                if (remaining >= 44)
-                    p.BombInstanceId = r.ReadInt32();
-
-                p.LaunchPosX = r.ReadDouble();
-                p.LaunchPosY = r.ReadDouble();
-                p.LaunchPosZ = r.ReadDouble();
-                p.VelX = r.ReadSingle();
-                p.VelY = r.ReadSingle();
-                p.VelZ = r.ReadSingle();
-                p.Timestamp = r.ReadSingle();
-
-                if (r.Position < r.Length)
-                    p.IsActive = r.ReadBoolean();
-                if (r.Position < r.Length)
-                    p.RemovalReason = r.ReadByte();
-
-                return p;
-            });
-        }
-
-        // ═══════════════════════════════════════════════════════════
-        //  CraterSpawn (37)
-        // ═══════════════════════════════════════════════════════════
-
-        public static byte[] SerializeCraterSpawn(CraterSpawnPacket packet)
-        {
-            var w = PacketWriter.Acquire();
-            w.Write(packet.PosX);
-            w.Write(packet.PosY);
-            w.Write(packet.PosZ);
-            w.Write(packet.CraterSize);
-            return w.ToArray();
-        }
-
-        public static CraterSpawnPacket DeserializeCraterSpawn(byte[] data)
-        {
-            // Pos(24) + CraterSize(1) = 25
-            return SafeRead(data, 25, nameof(CraterSpawnPacket), r => new CraterSpawnPacket
-            {
-                PosX = r.ReadDouble(),
-                PosY = r.ReadDouble(),
-                PosZ = r.ReadDouble(),
-                CraterSize = r.ReadByte()
-            });
-        }
-
-        // ═══════════════════════════════════════════════════════════
-        //  BuildingDestroy (38)
-        // ═══════════════════════════════════════════════════════════
-
-        public static byte[] SerializeBuildingDestroy(BuildingDestroyPacket packet)
-        {
-            var w = PacketWriter.Acquire();
-            w.Write(packet.BuildingInstanceId);
-            w.Write(packet.PosX);
-            w.Write(packet.PosY);
-            w.Write(packet.PosZ);
-            w.Write(packet.ObjectName ?? "");
-            w.Write(packet.TargetType);
-            w.Write(packet.ObjectKind);
-            return w.ToArray();
-        }
-
-        public static BuildingDestroyPacket DeserializeBuildingDestroy(byte[] data)
-        {
-            // InstanceId(4) + Pos(24) + optional ObjectName + TargetType + ObjectKind
-            return SafeRead(data, 28, nameof(BuildingDestroyPacket), r =>
-            {
-                var packet = new BuildingDestroyPacket
-                {
-                    BuildingInstanceId = r.ReadInt32(),
-                    PosX = r.ReadDouble(),
-                    PosY = r.ReadDouble(),
-                    PosZ = r.ReadDouble(),
-                    ObjectName = "",
-                    TargetType = 255,
-                    ObjectKind = 0
-                };
-
-                if (r.Position < r.Length)
-                    packet.ObjectName = r.ReadString();
-                if (r.Position < r.Length)
-                    packet.TargetType = r.ReadByte();
-                if (r.Position < r.Length)
-                    packet.ObjectKind = r.ReadByte();
-
-                return packet;
+                LockType = r.ReadByte(),
+                SessionId = r.ReadUInt64(), MatchId = r.ReadUInt32(), LifeId = r.ReadUInt32(),
+                TargetLifeId = r.ReadUInt32(), Sequence = r.ReadUInt32(), RadarActive = r.ReadBoolean(),
+                AircraftStream = r.ReadUInt32()
             });
         }
 
@@ -882,13 +463,16 @@ namespace TCAMultiplayer.Protocol
             w.Write(packet.AircraftType ?? "Unknown");
             w.Write(packet.IsAlive);
             w.Write(packet.LoadoutName ?? "");
+            w.Write(packet.SessionId);
+            w.Write(packet.MatchId);
+            w.Write(packet.LifeId);
             return w.ToArray();
         }
 
         public static AircraftChangedPacket DeserializeAircraftChanged(byte[] data)
         {
-            // PlayerId(8) + string(1+) + IsAlive(1) = 10
-            return SafeRead(data, 10, nameof(AircraftChangedPacket), r =>
+            // PlayerId(8) + AircraftType(1+) + IsAlive(1) + Loadout(1+) + scope/life(16)
+            return SafeRead(data, 27, nameof(AircraftChangedPacket), r =>
             {
                 var packet = new AircraftChangedPacket
                 {
@@ -897,68 +481,12 @@ namespace TCAMultiplayer.Protocol
                     IsAlive = r.ReadBoolean()
                 };
 
-                // Backward compat: loadout added after IsAlive
-                if (r.Position < r.Length)
-                    packet.LoadoutName = r.ReadString();
+                packet.LoadoutName = r.ReadString();
+                packet.SessionId = r.ReadUInt64();
+                packet.MatchId = r.ReadUInt32();
+                packet.LifeId = r.ReadUInt32();
 
                 return packet;
-            });
-        }
-
-        // ═══════════════════════════════════════════════════════════
-        //  KillConfirm (54)
-        // ═══════════════════════════════════════════════════════════
-
-        public static byte[] SerializeKillConfirm(KillConfirmPacket packet)
-        {
-            var w = PacketWriter.Acquire();
-            w.Write(packet.KillerId);
-            w.Write(packet.VictimId);
-            w.Write(packet.WeaponName ?? "Unknown");
-            w.Write(packet.DeathSequence);
-            return w.ToArray();
-        }
-
-        public static KillConfirmPacket DeserializeKillConfirm(byte[] data)
-        {
-            // KillerId(8) + VictimId(8) + string(1+) = 17
-            return SafeRead(data, 17, nameof(KillConfirmPacket), r =>
-            {
-                var packet = new KillConfirmPacket
-                {
-                    KillerId = r.ReadUInt64(),
-                    VictimId = r.ReadUInt64(),
-                    WeaponName = r.ReadString()
-                };
-
-                if (r.Position < r.Length)
-                    packet.DeathSequence = r.ReadUInt32();
-
-                return packet;
-            });
-        }
-
-        // ═══════════════════════════════════════════════════════════
-        //  AircraftDestroyed (41)
-        // ═══════════════════════════════════════════════════════════
-
-        public static byte[] SerializeAircraftDestroyed(AircraftDestroyedPacket packet)
-        {
-            var w = PacketWriter.Acquire();
-            w.Write(packet.VictimId);
-            w.Write(packet.DeathSequence);
-            w.Write(packet.Reason ?? "Unknown");
-            return w.ToArray();
-        }
-
-        public static AircraftDestroyedPacket DeserializeAircraftDestroyed(byte[] data)
-        {
-            // VictimId(8) + DeathSequence(4) + string(1+) = 13
-            return SafeRead(data, 13, nameof(AircraftDestroyedPacket), r => new AircraftDestroyedPacket
-            {
-                VictimId = r.ReadUInt64(),
-                DeathSequence = r.ReadUInt32(),
-                Reason = r.ReadString()
             });
         }
 
@@ -974,19 +502,20 @@ namespace TCAMultiplayer.Protocol
             w.Write(packet.LifeId);
             w.Write(packet.WeaponName ?? "Unknown");
             w.Write(packet.Reason ?? "");
+            w.Write(packet.SessionId); w.Write(packet.MatchId);
             return w.ToArray();
         }
 
         public static DeathReportPacket DeserializeDeathReport(byte[] data)
         {
             // VictimId(8) + KillerId(8) + LifeId(4) + string(1+) + string(1+) = 22
-            return SafeRead(data, 22, nameof(DeathReportPacket), r => new DeathReportPacket
+            return SafeRead(data, 34, nameof(DeathReportPacket), r => new DeathReportPacket
             {
                 VictimId = r.ReadUInt64(),
                 KillerId = r.ReadUInt64(),
                 LifeId = r.ReadUInt32(),
                 WeaponName = r.ReadString(),
-                Reason = r.ReadString()
+                Reason = r.ReadString(), SessionId = r.ReadUInt64(), MatchId = r.ReadUInt32()
             });
         }
 
@@ -998,97 +527,20 @@ namespace TCAMultiplayer.Protocol
             w.Write(packet.LifeId);
             w.Write(packet.WeaponName ?? "Unknown");
             w.Write(packet.Reason ?? "");
+            w.Write(packet.SessionId); w.Write(packet.MatchId);
             return w.ToArray();
         }
 
         public static ScoreEventPacket DeserializeScoreEvent(byte[] data)
         {
             // VictimId(8) + KillerId(8) + LifeId(4) + string(1+) + string(1+) = 22
-            return SafeRead(data, 22, nameof(ScoreEventPacket), r => new ScoreEventPacket
+            return SafeRead(data, 34, nameof(ScoreEventPacket), r => new ScoreEventPacket
             {
                 VictimId = r.ReadUInt64(),
                 KillerId = r.ReadUInt64(),
                 LifeId = r.ReadUInt32(),
                 WeaponName = r.ReadString(),
-                Reason = r.ReadString()
-            });
-        }
-
-        // ═══════════════════════════════════════════════════════════
-        //  AircraftCollision (43)
-        // ═══════════════════════════════════════════════════════════
-
-        public static byte[] SerializeAircraftCollision(AircraftCollisionPacket packet)
-        {
-            var w = PacketWriter.Acquire();
-            w.Write(packet.PlayerA);
-            w.Write(packet.PlayerB);
-            w.Write(packet.PosX);
-            w.Write(packet.PosY);
-            w.Write(packet.PosZ);
-            w.Write(packet.NormalX);
-            w.Write(packet.NormalY);
-            w.Write(packet.NormalZ);
-            w.Write(packet.DamageA);
-            w.Write(packet.DamageB);
-            w.Write(packet.RelativeSpeed);
-            return w.ToArray();
-        }
-
-        public static AircraftCollisionPacket DeserializeAircraftCollision(byte[] data)
-        {
-            // A(8) + B(8) + Pos(24) + Normal(12) + DmgA(4) + DmgB(4) + Speed(4) = 64
-            return SafeRead(data, 64, nameof(AircraftCollisionPacket), r => new AircraftCollisionPacket
-            {
-                PlayerA = r.ReadUInt64(),
-                PlayerB = r.ReadUInt64(),
-                PosX = r.ReadDouble(),
-                PosY = r.ReadDouble(),
-                PosZ = r.ReadDouble(),
-                NormalX = r.ReadSingle(),
-                NormalY = r.ReadSingle(),
-                NormalZ = r.ReadSingle(),
-                DamageA = r.ReadInt32(),
-                DamageB = r.ReadInt32(),
-                RelativeSpeed = r.ReadSingle()
-            });
-        }
-
-        // ═══════════════════════════════════════════════════════════
-        //  ExplosionSync (78)
-        // ═══════════════════════════════════════════════════════════
-
-        public static byte[] SerializeExplosionSync(ExplosionSyncPacket packet)
-        {
-            var w = PacketWriter.Acquire();
-            w.Write(packet.ShooterId);
-            w.Write(packet.PosX);
-            w.Write(packet.PosY);
-            w.Write(packet.PosZ);
-            w.Write(packet.BlastRadius);
-            w.Write(packet.ImpactDamage);
-            w.Write(packet.WeaponName ?? "Unknown");
-            w.Write(packet.EffectPath ?? "");
-            w.Write(packet.ExplosionType);
-            w.Write(packet.ImpactSurface);
-            return w.ToArray();
-        }
-
-        public static ExplosionSyncPacket DeserializeExplosionSync(byte[] data)
-        {
-            // Shooter(8) + Pos(24) + Radius(4) + Dmg(4) + str(1+) + str(1+) + Type(1) + Surface(1) = 44
-            return SafeRead(data, 44, nameof(ExplosionSyncPacket), r => new ExplosionSyncPacket
-            {
-                ShooterId = r.ReadUInt64(),
-                PosX = r.ReadDouble(),
-                PosY = r.ReadDouble(),
-                PosZ = r.ReadDouble(),
-                BlastRadius = r.ReadSingle(),
-                ImpactDamage = r.ReadInt32(),
-                WeaponName = r.ReadString(),
-                EffectPath = r.ReadString(),
-                ExplosionType = r.ReadByte(),
-                ImpactSurface = r.ReadByte()
+                Reason = r.ReadString(), SessionId = r.ReadUInt64(), MatchId = r.ReadUInt32()
             });
         }
 
@@ -1111,6 +563,7 @@ namespace TCAMultiplayer.Protocol
             w.Write(packet.VelX);
             w.Write(packet.VelY);
             w.Write(packet.VelZ);
+            w.Write(packet.SessionId); w.Write(packet.MatchId); w.Write(packet.LifeId);
             return w.ToArray();
         }
 
@@ -1132,13 +585,11 @@ namespace TCAMultiplayer.Protocol
                     DestructionReason = r.ReadByte()
                 };
 
-                // Backward compat: death velocity added later
-                if (r.Position + sizeof(float) * 3 <= r.Length)
-                {
-                    packet.VelX = r.ReadSingle();
-                    packet.VelY = r.ReadSingle();
-                    packet.VelZ = r.ReadSingle();
-                }
+                if (r.Length - r.Position >= 12)
+                { packet.VelX = r.ReadSingle(); packet.VelY = r.ReadSingle(); packet.VelZ = r.ReadSingle(); }
+                // Legacy decodes remain useful for diagnostics; production ingress requires a nonzero scope/life.
+                if (r.Length - r.Position >= 16)
+                { packet.SessionId = r.ReadUInt64(); packet.MatchId = r.ReadUInt32(); packet.LifeId = r.ReadUInt32(); }
 
                 return packet;
             });
@@ -1421,23 +872,6 @@ namespace TCAMultiplayer.Protocol
             return w.ToArray();
         }
 
-        /// <summary>
-        /// Serializes a complete CampaignEntityState frame ([PacketType byte][payload…])
-        /// into a pooled <see cref="PacketWriter"/>, skipping the intermediate
-        /// payload and frame arrays of <see cref="SerializeCampaignEntityState"/> +
-        /// <see cref="Serialize"/>. Frame bytes are identical to
-        /// Serialize(PacketType.CampaignEntityState, SerializeCampaignEntityState(packet)).
-        /// The caller must send from FrameBuffer/DataOffset/DataLength and then
-        /// call <see cref="PacketWriter.Release"/> on the returned writer.
-        /// </summary>
-        internal static PacketWriter SerializeCampaignEntityStateFrame(CampaignEntityStatePacket packet)
-        {
-            var w = PacketWriter.Acquire();
-            w.Write((byte)PacketType.CampaignEntityState);
-            WriteCampaignEntityStateFields(w, packet);
-            return w;
-        }
-
         private static void WriteCampaignEntityStateFields(PacketWriter w, CampaignEntityStatePacket packet)
         {
             w.Write(packet.EntityId);
@@ -1471,6 +905,13 @@ namespace TCAMultiplayer.Protocol
             {
                 var turret = packet.Turrets[i];
                 w.Write(turret.Flags);
+                if ((turret.Flags & TurretAimState.FlagLauncherState) != 0)
+                    w.Write(turret.LauncherMissiles);
+                if ((turret.Flags & TurretAimState.FlagRadarState) != 0)
+                {
+                    w.Write(turret.RadarActive);
+                    w.Write(turret.RadarTargetId);
+                }
                 if (!turret.IsEngaged)
                     continue;
                 w.Write(turret.AimOffsetX);
@@ -1480,36 +921,81 @@ namespace TCAMultiplayer.Protocol
                 w.Write(turret.AimVelY);
                 w.Write(turret.AimVelZ);
             }
+            if (packet.EntityType == CampaignEntityStatePacket.EntityTypeAircraft)
+            {
+                if ((packet.Flags & CampaignEntityStatePacket.AircraftFlagRadarState) != 0 && packet.RadarTargetId != 0)
+                    w.Write(packet.RadarTargetId);
+            }
+            else if (!string.IsNullOrEmpty(packet.AirDefenseFormation))
+            {
+                w.Write(packet.AirDefenseFormation);
+            }
         }
 
         public static CampaignEntityStatePacket DeserializeCampaignEntityState(byte[] data)
         {
-            return SafeRead(data, 75, nameof(CampaignEntityStatePacket), r => new CampaignEntityStatePacket
+            return SafeRead(data, 75, nameof(CampaignEntityStatePacket), r =>
             {
-                EntityId = r.ReadUInt32(),
-                EntityType = r.ReadByte(),
-                SequenceNumber = r.ReadUInt32(),
-                DataName = r.ReadString(),
-                FactionName = r.ReadString(),
-                Coalition = r.ReadByte(),
-                PosX = r.ReadDouble(),
-                PosY = r.ReadDouble(),
-                PosZ = r.ReadDouble(),
-                RotX = r.ReadSingle(),
-                RotY = r.ReadSingle(),
-                RotZ = r.ReadSingle(),
-                RotW = r.ReadSingle(),
-                VelX = r.ReadSingle(),
-                VelY = r.ReadSingle(),
-                VelZ = r.ReadSingle(),
-                AngVelX = r.ReadSingle(),
-                AngVelY = r.ReadSingle(),
-                AngVelZ = r.ReadSingle(),
-                Flags = r.ReadByte(),
-                Timestamp = r.ReadSingle(),
-                IsAlive = r.ReadBoolean(),
-                Destroyed = r.ReadBoolean(),
-                Turrets = ReadTurretAimStates(r)
+                uint entityId = r.ReadUInt32();
+                byte entityType = r.ReadByte();
+                uint seq = r.ReadUInt32();
+                string dataName = r.ReadString();
+                string factionName = r.ReadString();
+                byte coalition = r.ReadByte();
+                double posX = r.ReadDouble();
+                double posY = r.ReadDouble();
+                double posZ = r.ReadDouble();
+                float rotX = r.ReadSingle();
+                float rotY = r.ReadSingle();
+                float rotZ = r.ReadSingle();
+                float rotW = r.ReadSingle();
+                float velX = r.ReadSingle();
+                float velY = r.ReadSingle();
+                float velZ = r.ReadSingle();
+                float angVelX = r.ReadSingle();
+                float angVelY = r.ReadSingle();
+                float angVelZ = r.ReadSingle();
+                byte flags = r.ReadByte();
+                float timestamp = r.ReadSingle();
+                bool isAlive = r.ReadBoolean();
+                bool destroyed = r.ReadBoolean();
+                var turrets = ReadTurretAimStates(r);
+                string airDefenseFormation = entityType == CampaignEntityStatePacket.EntityTypeVehicle
+                    ? ReadOptionalString(r) : "";
+                ulong radarTargetId = entityType == CampaignEntityStatePacket.EntityTypeAircraft
+                    && (flags & CampaignEntityStatePacket.AircraftFlagRadarState) != 0
+                    && r.Position + 8 <= r.Length
+                    ? r.ReadUInt64() : 0;
+
+                return new CampaignEntityStatePacket
+                {
+                    EntityId = entityId,
+                    EntityType = entityType,
+                    SequenceNumber = seq,
+                    DataName = dataName,
+                    FactionName = factionName,
+                    Coalition = coalition,
+                    PosX = posX,
+                    PosY = posY,
+                    PosZ = posZ,
+                    RotX = rotX,
+                    RotY = rotY,
+                    RotZ = rotZ,
+                    RotW = rotW,
+                    VelX = velX,
+                    VelY = velY,
+                    VelZ = velZ,
+                    AngVelX = angVelX,
+                    AngVelY = angVelY,
+                    AngVelZ = angVelZ,
+                    Flags = flags,
+                    Timestamp = timestamp,
+                    IsAlive = isAlive,
+                    Destroyed = destroyed,
+                    Turrets = turrets,
+                    AirDefenseFormation = airDefenseFormation,
+                    RadarTargetId = radarTargetId
+                };
             });
         }
 
@@ -1527,6 +1013,13 @@ namespace TCAMultiplayer.Protocol
             for (int i = 0; i < count; i++)
             {
                 var turret = new TurretAimState { Flags = r.ReadByte() };
+                if ((turret.Flags & TurretAimState.FlagLauncherState) != 0)
+                    turret.LauncherMissiles = r.ReadUInt16();
+                if ((turret.Flags & TurretAimState.FlagRadarState) != 0)
+                {
+                    turret.RadarActive = r.ReadBoolean();
+                    turret.RadarTargetId = r.ReadUInt64();
+                }
                 if (turret.IsEngaged)
                 {
                     turret.AimOffsetX = r.ReadSingle();
@@ -1610,6 +1103,19 @@ namespace TCAMultiplayer.Protocol
             w.Write(packet.ArenaMissionDisplayName ?? "");
             w.Write(packet.CampaignAllowCustomLoadouts);
             w.Write(packet.CampaignRespawnEnabled);
+            w.Write(packet.AllowMidSessionJoin); w.Write(packet.ActiveMatch);
+            if (packet.Players != null) foreach (var player in packet.Players)
+            {
+                w.Write(player.IsConnected); w.Write(player.IsJoiningMission);
+                w.Write(player.LifeId); w.Write(player.LoadoutEpoch); w.Write(player.ParticipatedMatch);
+                w.Write(player.IsAlive); w.Write(player.IsAwaitingRespawn);
+                w.Write(player.Kills); w.Write(player.Deaths); w.Write(player.Assists);
+            }
+            if (packet.Players != null)
+            {
+                foreach (var player in packet.Players)
+                    w.Write(player.Points);
+            }
 
             return w.ToArray();
         }
@@ -1723,6 +1229,26 @@ namespace TCAMultiplayer.Protocol
                     packet.CampaignAllowCustomLoadouts = r.ReadBoolean();
                 if (r.Position < r.Length)
                     packet.CampaignRespawnEnabled = r.ReadBoolean();
+                if (r.Position < r.Length)
+                {
+                    packet.AllowMidSessionJoin = r.ReadBoolean(); packet.ActiveMatch = r.ReadUInt32();
+                    foreach (var player in packet.Players)
+                    {
+                        player.IsConnected = r.ReadBoolean(); player.IsJoiningMission = r.ReadBoolean();
+                        player.LifeId = r.ReadUInt32(); player.LoadoutEpoch = r.ReadUInt32(); player.ParticipatedMatch = r.ReadUInt32();
+                        player.IsAlive = r.ReadBoolean(); player.IsAwaitingRespawn = r.ReadBoolean();
+                        player.Kills = r.ReadInt32(); player.Deaths = r.ReadInt32(); player.Assists = r.ReadInt32();
+                        player.HasSessionState = true;
+                    }
+                    if (r.Position < r.Length)
+                    {
+                        foreach (var player in packet.Players)
+                        {
+                            if (r.Position + 4 <= r.Length)
+                                player.Points = r.ReadInt32();
+                        }
+                    }
+                }
 
                 return packet;
             });
@@ -1880,30 +1406,26 @@ namespace TCAMultiplayer.Protocol
             w.Write(packet.CampaignName ?? "");
             w.Write(packet.CampaignMissionName ?? "");
             w.Write(packet.ArenaMissionName ?? "");
+            w.Write(packet.MatchId);
             return w.ToArray();
         }
 
         public static LobbyStartGamePacket DeserializeLobbyStartGame(byte[] data)
         {
-            // Backward compatible: str(1+) + SpawnType(1) + optional TimeOfDay(1)
-            return SafeRead(data, 2, nameof(LobbyStartGamePacket), r =>
+            // Revision /3 requires the match ID and all selection fields.
+            return SafeRead(data, 11, nameof(LobbyStartGamePacket), r =>
             {
                 var packet = new LobbyStartGamePacket
                 {
                     MapName = r.ReadString(),
                     SpawnType = (LobbySpawnType)r.ReadByte(),
-                    TimeOfDay = r.Position < r.Length
-                        ? (TimeOfDay)r.ReadByte()
-                        : TimeOfDay.Morning
+                    TimeOfDay = (TimeOfDay)r.ReadByte()
                 };
-                if (r.Position < r.Length)
-                    packet.GameMode = (MultiplayerGameMode)r.ReadByte();
-                if (r.Position < r.Length)
-                    packet.CampaignName = r.ReadString();
-                if (r.Position < r.Length)
-                    packet.CampaignMissionName = r.ReadString();
-                if (r.Position < r.Length)
-                    packet.ArenaMissionName = r.ReadString();
+                packet.GameMode = (MultiplayerGameMode)r.ReadByte();
+                packet.CampaignName = r.ReadString();
+                packet.CampaignMissionName = r.ReadString();
+                packet.ArenaMissionName = r.ReadString();
+                packet.MatchId = r.ReadUInt32();
                 return packet;
             });
         }
@@ -1912,15 +1434,16 @@ namespace TCAMultiplayer.Protocol
         {
             var w = PacketWriter.Acquire();
             w.Write(packet.PeerId);
+            w.Write(packet.MatchId);
             return w.ToArray();
         }
 
         public static LobbyLoadingCompletePacket DeserializeLobbyLoadingComplete(byte[] data)
         {
-            // PeerId(8) = 8
-            return SafeRead(data, 8, nameof(LobbyLoadingCompletePacket), r => new LobbyLoadingCompletePacket
+            // PeerId(8) + MatchId(4)
+            return SafeRead(data, 12, nameof(LobbyLoadingCompletePacket), r => new LobbyLoadingCompletePacket
             {
-                PeerId = r.ReadUInt64()
+                PeerId = r.ReadUInt64(), MatchId = r.ReadUInt32()
             });
         }
 
@@ -1928,31 +1451,52 @@ namespace TCAMultiplayer.Protocol
         {
             var w = PacketWriter.Acquire();
             w.Write(packet.Timestamp);
+            w.Write(packet.MatchId);
+            var lives = packet.Lives ?? Array.Empty<PlayerLifeAssignment>();
+            if (lives.Length > MaxPlayerCount) throw new ArgumentException("Too many player lives");
+            w.Write((byte)lives.Length);
+            foreach (var life in lives) { w.Write(life.PeerId); w.Write(life.LifeId); }
             return w.ToArray();
         }
 
         public static LobbySpawnPlayersPacket DeserializeLobbySpawnPlayers(byte[] data)
         {
-            // Timestamp(4) = 4
-            return SafeRead(data, 4, nameof(LobbySpawnPlayersPacket), r => new LobbySpawnPlayersPacket
+            return SafeRead(data, 9, nameof(LobbySpawnPlayersPacket), r =>
             {
-                Timestamp = r.ReadSingle()
+                var packet = new LobbySpawnPlayersPacket { Timestamp = r.ReadSingle(), MatchId = r.ReadUInt32() };
+                int count = r.ReadByte();
+                if (count > MaxPlayerCount) throw new InvalidDataException("Too many player lives");
+                packet.Lives = new PlayerLifeAssignment[count];
+                for (int i = 0; i < count; i++)
+                    packet.Lives[i] = new PlayerLifeAssignment { PeerId = r.ReadUInt64(), LifeId = r.ReadUInt32() };
+                return packet;
             });
         }
+
+        public static byte[] SerializeLobbyReturnToLobby(uint matchId)
+        {
+            var writer = PacketWriter.Acquire();
+            writer.Write(matchId);
+            return writer.ToArray();
+        }
+
+        public static uint DeserializeLobbyReturnToLobby(byte[] data)
+            => SafeRead(data, 4, nameof(PacketType.LobbyReturnToLobby), reader => reader.ReadUInt32());
 
         public static byte[] SerializeLobbyRespawnRequest(LobbyRespawnRequestPacket packet)
         {
             var w = PacketWriter.Acquire();
             w.Write(packet.PeerId);
+            w.Write(packet.SessionId); w.Write(packet.MatchId); w.Write(packet.LifeId);
             return w.ToArray();
         }
 
         public static LobbyRespawnRequestPacket DeserializeLobbyRespawnRequest(byte[] data)
         {
             // PeerId(8) = 8
-            return SafeRead(data, 8, nameof(LobbyRespawnRequestPacket), r => new LobbyRespawnRequestPacket
+            return SafeRead(data, 24, nameof(LobbyRespawnRequestPacket), r => new LobbyRespawnRequestPacket
             {
-                PeerId = r.ReadUInt64()
+                PeerId = r.ReadUInt64(), SessionId = r.ReadUInt64(), MatchId = r.ReadUInt32(), LifeId = r.ReadUInt32()
             });
         }
 
@@ -1961,16 +1505,17 @@ namespace TCAMultiplayer.Protocol
             var w = PacketWriter.Acquire();
             w.Write(packet.PeerId);
             w.Write(packet.Reason ?? "");
+            w.Write(packet.SessionId); w.Write(packet.MatchId); w.Write(packet.LifeId);
             return w.ToArray();
         }
 
         public static RespawnDeniedPacket DeserializeRespawnDenied(byte[] data)
         {
             // PeerId(8) + str(1+) = 9
-            return SafeRead(data, 9, nameof(RespawnDeniedPacket), r => new RespawnDeniedPacket
+            return SafeRead(data, 25, nameof(RespawnDeniedPacket), r => new RespawnDeniedPacket
             {
                 PeerId = r.ReadUInt64(),
-                Reason = r.ReadString()
+                Reason = r.ReadString(), SessionId = r.ReadUInt64(), MatchId = r.ReadUInt32(), LifeId = r.ReadUInt32()
             });
         }
 
@@ -1979,16 +1524,20 @@ namespace TCAMultiplayer.Protocol
             var w = PacketWriter.Acquire();
             w.Write(packet.AssignedPeerId);
             w.Write(packet.HostName ?? "Host");
+            w.Write(packet.SessionId);
+            w.Write(packet.Attempt ?? ""); w.Write(packet.ResumeToken ?? ""); w.Write(packet.Returning);
             return w.ToArray();
         }
 
         public static LobbyWelcomePacket DeserializeLobbyWelcome(byte[] data)
         {
-            // AssignedPeerId(8) + str(1+) = 9
-            return SafeRead(data, 9, nameof(LobbyWelcomePacket), r => new LobbyWelcomePacket
+            // AssignedPeerId(8) + HostName(1+) + SessionId(8)
+            return SafeRead(data, 17, nameof(LobbyWelcomePacket), r => new LobbyWelcomePacket
             {
                 AssignedPeerId = r.ReadUInt64(),
-                HostName = r.ReadString()
+                HostName = r.ReadString(),
+                SessionId = r.ReadUInt64(),
+                Attempt = r.ReadString(), ResumeToken = r.ReadString(), Returning = r.ReadBoolean()
             });
         }
 

@@ -37,32 +37,38 @@ function ConvertTo-TcampReleaseVersion {
         $raw
     }
 
-    if ($tagVersion -notmatch '^\d+\.\d+(\.\d+)?(-[0-9A-Za-z.-]+)?$') {
-        throw "Version '$Version' is invalid. Use values like v0.3, 0.3, or 0.3.1."
+    if ($tagVersion -cnotmatch '\A(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-([ST])\z') {
+        throw "Version '$Version' is invalid. Use Major.Minor.Hotfix-S or -T, for example 1.0.0-T."
     }
-
-    $numericVersion = $tagVersion
-    $suffix = ""
-    if ($tagVersion -match '^([^-]+)(-.+)?$') {
-        $numericVersion = $Matches[1]
-        if ($Matches.ContainsKey(2)) {
-            $suffix = $Matches[2]
-        }
+    $branch = $Matches[4]
+    $numericVersion = "$($Matches[1]).$($Matches[2]).$($Matches[3])"
+    foreach ($part in $numericVersion.Split('.')) {
+        if ([long]$part -gt 65534) { throw 'Version components must fit the assembly metadata (0..65534).' }
     }
-
-    $packageNumericVersion = $numericVersion
-    if ($numericVersion -match '^\d+\.\d+$') {
-        $packageNumericVersion = "$numericVersion.0"
-    }
-
-    $packageVersion = "$packageNumericVersion$suffix"
-    $assemblyVersion = "$packageNumericVersion.0"
 
     return [pscustomobject]@{
         Tag = "v$tagVersion"
         TagVersion = $tagVersion
-        PackageVersion = $packageVersion
-        AssemblyVersion = $assemblyVersion
+        PackageVersion = $tagVersion
+        NumericVersion = $numericVersion
+        Branch = $branch
+        AssemblyVersion = "$numericVersion.0"
+    }
+}
+
+function Get-TcampReleaseDefinition {
+    param([string]$Root = (Get-TcampRepositoryRoot))
+    [xml]$definition = Get-Content -LiteralPath (Join-Path $Root 'src/Release.props')
+    $properties = $definition.Project.PropertyGroup
+    $version = ConvertTo-TcampReleaseVersion $properties.TcampVersion
+    if ($version.Branch -cne $properties.TcampSupportedBranch) { throw 'Release suffix does not match the verified game branch.' }
+    return [pscustomobject]@{
+        Version = $version
+        GameVersion = [string]$properties.TcampGameVersion
+        SteamBuild = [string]$properties.TcampSteamBuild
+        GameModuleId = [string]$properties.TcampGameModuleId
+        GameSha256 = [string]$properties.TcampGameSha256
+        NetworkRevision = [string]$properties.TcampNetworkRevision
     }
 }
 

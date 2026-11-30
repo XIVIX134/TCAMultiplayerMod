@@ -16,7 +16,7 @@ namespace TCAMultiplayer.Transport
     /// Thread-safe, N-player direct UDP transport.
     /// <para>
     /// Host listens on a UDP port; clients connect via IP:port.
-    /// A background receive thread enqueues raw packets into a <see cref="ConcurrentQueue{T}"/>;
+    /// A background receive thread offers raw packets to a bounded ingress queue;
     /// <see cref="Update"/> drains the queue on the main thread and fires events.
     /// <see cref="Send"/> / <see cref="Broadcast"/> may be called from any thread.
     /// </para>
@@ -25,9 +25,12 @@ namespace TCAMultiplayer.Transport
     /// The <c>reliable</c> flag is stored in packet headers for future use.
     /// </para>
     /// </summary>
-    public sealed class DirectUdpTransport : ITransport, ITransportDiagnostics, IFrameSendTransport
+    public sealed class DirectUdpTransport : ITransport, ITransportDiagnostics, IFrameSendTransport, ITransportAdmission
     {
         private const string Tag = "UDP";
+        Func<bool> ITransportAdmission.CanAcceptPendingConnection { get; set; }
+        Func<ulong, bool> ITransportAdmission.IsAdmittedWire { get; set; }
+        int ITransportAdmission.ConnectionLimit => _config.MaxConnections;
 
         // ── Packet types (first byte of every packet) ────────────────
         private const byte PKT_DATA        = 0x00;
@@ -38,15 +41,28 @@ namespace TCAMultiplayer.Transport
         private const byte PKT_PONG        = 0x05;
         private const byte PKT_DATA_V2     = 0x06;
         private const byte PKT_CONNECT_REJECT = 0x07;
+        private const byte PKT_CONNECT_REJECT_V2 = 0x08;
+        private const byte PKT_CONNECT_CHALLENGE = 0x09;
 
         /// <summary>Magic bytes to validate CONNECT packets: ASCII "TCAM".</summary>
         private static readonly byte[] ConnectMagic = { 0x54, 0x43, 0x41, 0x4D };
         private const byte LegacyProtocolVersion = 1;
         private const byte ConnectProtocolVersion = 2;
+        // CONNECT format carrying the host's address-bound cookie. Data/ACKs stay V2.
+        private const byte ConnectCookieVersion = 3;
         private const int ConnectHeaderSize = 1 + 4 + 1 + 8; // type + magic + protocol version + client token
+        private const int ConnectCookieSize = 16;
+        private const int ConnectChallengeSize = 1 + 8 + ConnectCookieSize; // type + echoed token + cookie
+        // Unauthenticated senders can neither reserve wires without answering a
+        // cookie at their own address nor turn the host into a reply flood.
+        private const long ConnectCookieBucketMilliseconds = 10000;
+        internal const int MaxUnadmittedWiresPerAddress = 2;
+        private const int MaxHandshakeRepliesPerAddressPerSecond = 8;
+        private const int MaxHandshakeRepliesPerSecond = 256;
         private const int ConnectAckSize = 1 + 8 + 8;        // type + assigned peer ID + echoed token
+        private const int ConnectRejectSize = 1 + 8;         // scoped type + echoed client token
 
-        /// <summary>V2 data header: [PKT_DATA_V2][source token 8][reliable flag 1]. Legacy uses the last 2 bytes.</summary>
+        /// <summary>V2 data header: [PKT_DATA_V2][client incarnation 8][reliable flag 1]. Legacy uses the last 2 bytes.</summary>
         private const int DataHeaderBytes = 10;
         private const int LegacyDataHeaderBytes = 2;
 
@@ -65,10 +81,17 @@ namespace TCAMultiplayer.Transport
         /// Max packets processed per <see cref="Update"/> call. Steady-state traffic is far
         /// below this, so the budget only engages during bursts (e.g. catch-up after a stall),
         /// spreading the processing cost across frames instead of hitching a single frame.
-        /// Leftover packets stay in <see cref="_receiveQueue"/> (FIFO — nothing is dropped,
-        /// ordering is preserved) and drain on subsequent frames.
+        /// Retained packets drain FIFO on subsequent frames. Ingress drops new packets
+        /// at its count/byte limits and discards packets older than two seconds.
+        /// Existing handshake retries and application reliability recover packet loss.
         /// </summary>
         private const int MaxPacketsPerUpdate = 256;
+
+        // Covers the default 40-second connection grace and 30-second reliable
+        // retry horizon without retaining a session-long token history. Capacity
+        // bounds metadata even during repeated connect/disconnect churn.
+        internal const int MaxRetiredClientTokens = 1024;
+        internal const long RetiredClientTokenMilliseconds = 120000;
 
         // ── ITransport events ────────────────────────────────────────
         public event Action<ulong, byte[]> OnDataReceived;
@@ -85,12 +108,30 @@ namespace TCAMultiplayer.Transport
 
         // ── Configuration ────────────────────────────────────────────
         private readonly TransportConfig _config;
-        private readonly ulong _clientToken;
+        private ulong _clientToken;
+        private bool _hasConnectAttempt;
+        private byte[] _connectCookie;
+        private HMACSHA256 _cookieMac;
+        private readonly byte[] _cookieInput = new byte[16 + 2 + 8 + 8];
+        private readonly Dictionary<IPAddress, int> _handshakeReplies = new Dictionary<IPAddress, int>();
+        private long _handshakeReplyWindowMs = -1;
+        private int _handshakeReplyTotal;
 
         // ── Socket & threading ───────────────────────────────────────
         private UdpClient _udpClient;
         private Thread _receiveThread;
         private volatile bool _isRunning;
+        private ReceiveState _receiveState;
+
+        private sealed class ReceiveState
+        {
+            internal readonly UdpClient Client;
+            internal readonly BoundedDatagramQueue Queue;
+            internal Exception Failure;
+
+            internal ReceiveState(UdpClient client, BoundedDatagramQueue queue)
+            { Client = client; Queue = queue; }
+        }
 
         // ── Peer tracking ────────────────────────────────────────────
         // ConcurrentDictionary for peer→endpoint: read from any thread (Send/Broadcast),
@@ -105,8 +146,12 @@ namespace TCAMultiplayer.Transport
         private readonly Dictionary<IPEndPoint, ulong> _endpointToPeer = new Dictionary<IPEndPoint, ulong>();
         private readonly ConcurrentDictionary<ulong, byte> _peerProtocolVersions =
             new ConcurrentDictionary<ulong, byte>();
-        private readonly Dictionary<ulong, ulong> _peerTokens = new Dictionary<ulong, ulong>();
+        // Host sends read the destination token on any thread, like its endpoint/protocol.
+        private readonly ConcurrentDictionary<ulong, ulong> _peerTokens = new ConcurrentDictionary<ulong, ulong>();
         private readonly Dictionary<ulong, ulong> _tokenToPeer = new Dictionary<ulong, ulong>();
+        private readonly HashSet<ulong> _retiredClientTokens = new HashSet<ulong>();
+        private readonly Queue<(ulong Token, long RetiredAt)> _retiredClientTokenOrder
+            = new Queue<(ulong, long)>();
         private readonly HashSet<ulong> _connectedPeerIds = new HashSet<ulong>();
         private readonly Dictionary<ulong, long> _lastReceivedMs = new Dictionary<ulong, long>();
         private readonly Dictionary<ulong, float> _lastRttMs = new Dictionary<ulong, float>();
@@ -132,10 +177,6 @@ namespace TCAMultiplayer.Transport
         private float _lastIncomingKbps;
         private bool _hasReceivedPacket;
         private string _routeDescription = "OS default route";
-
-        // ── Cross-thread receive queue ───────────────────────────────
-        private readonly ConcurrentQueue<(IPEndPoint Sender, byte[] Data)> _receiveQueue
-            = new ConcurrentQueue<(IPEndPoint, byte[])>();
 
         // ── Client-side handshake state ──────────────────────────────
         private volatile bool _waitingForConnection;
@@ -184,6 +225,7 @@ namespace TCAMultiplayer.Transport
         /// <inheritdoc />
         public void StartHost(int port)
         {
+            if (_disposed) throw new ObjectDisposedException(nameof(DirectUdpTransport));
             if (_isRunning)
             {
                 Log.Warning(Tag, "StartHost called while already running");
@@ -193,6 +235,13 @@ namespace TCAMultiplayer.Transport
             try
             {
                 _udpClient = CreateUdpClient(port);
+                var secret = new byte[32];
+                using (var random = RandomNumberGenerator.Create()) random.GetBytes(secret);
+                _cookieMac?.Dispose();
+                _cookieMac = new HMACSHA256(secret);
+                _handshakeReplyWindowMs = -1;
+                _handshakeReplyTotal = 0;
+                _handshakeReplies.Clear();
                 IsHost = true;
                 IsConnected = true; // Host is always "connected" once listening
                 LocalPeerId = 1;
@@ -216,11 +265,24 @@ namespace TCAMultiplayer.Transport
         /// <inheritdoc />
         public void Connect(string address, int port)
         {
+            if (_disposed) throw new ObjectDisposedException(nameof(DirectUdpTransport));
             if (_isRunning)
             {
                 Log.Warning(Tag, "Connect called while already running");
                 return;
             }
+
+            // A new explicit attempt restarts application sequences/admission.
+            // It must not look like a route refresh of the previous wire peer if
+            // its one-shot DISCONNECT was lost. A configured token seeds only the
+            // first attempt; retries and live NAT refreshes keep this attempt's token.
+            if (_hasConnectAttempt)
+            {
+                ulong previousToken = _clientToken;
+                do { _clientToken = GenerateClientToken(); } while (_clientToken == previousToken);
+            }
+            _hasConnectAttempt = true;
+            _connectCookie = null;
 
             if (IPAddress.TryParse(address, out var ipAddress))
             {
@@ -341,17 +403,16 @@ namespace TCAMultiplayer.Transport
             if (!_isRunning) return;
 
             // Notify all peers before shutting down
-            var disconnectPacket = new byte[] { PKT_DISCONNECT };
             if (IsHost)
             {
                 foreach (var kvp in _peerEndpoints)
                 {
-                    SendRawTo(disconnectPacket, kvp.Value);
+                    SendRawTo(BuildDisconnectPacket(kvp.Key), kvp.Value);
                 }
             }
             else if (_hostEndpoint != null)
             {
-                SendRawTo(disconnectPacket, _hostEndpoint);
+                SendRawTo(BuildDisconnectPacket(1), _hostEndpoint);
             }
 
             Shutdown();
@@ -369,7 +430,13 @@ namespace TCAMultiplayer.Transport
                 if (!_peerEndpoints.TryGetValue(peerId, out var endpoint))
                     return;
 
-                SendRawTo(new byte[] { PKT_DISCONNECT }, endpoint);
+                // A pending/replacement wire may share a reused UDP endpoint.
+                // Legacy tokenless closes cannot identify a shared incarnation.
+                bool sharedEndpoint = false;
+                foreach (var peer in _peerEndpoints)
+                    if (peer.Key != peerId && peer.Value.Equals(endpoint)) { sharedEndpoint = true; break; }
+                if (!sharedEndpoint)
+                    SendRawTo(BuildDisconnectPacket(peerId), endpoint);
                 RemovePeer(peerId);
                 SetStatus($"Peer {peerId} disconnected");
                 OnPeerDisconnected?.Invoke(peerId);
@@ -520,11 +587,10 @@ namespace TCAMultiplayer.Transport
         /// <summary>
         /// Stamps the peer-appropriate data header into the headroom directly before
         /// <paramref name="offset"/> and sends header+payload in one datagram.
-        /// Wire bytes are identical to the old BuildDataPacket path:
-        ///   V2:     [PKT_DATA_V2][source token 8][reliable flag][payload]
+        ///   V2:     [PKT_DATA_V2][client incarnation 8][reliable flag][payload]
         ///   legacy: [PKT_DATA][reliable flag][payload]
         /// <paramref name="stampedVersion"/> caches which header currently occupies the
-        /// headroom so broadcasts restamp only when the peer protocol version changes.
+        /// headroom. V2 host broadcasts must also stamp each destination's token.
         /// </summary>
         private void StampAndSendFrame(ulong peerId, byte[] buffer, int offset, int length,
             bool reliable, IPEndPoint endpoint, ref byte stampedVersion)
@@ -538,10 +604,12 @@ namespace TCAMultiplayer.Transport
                 {
                     int h = offset - DataHeaderBytes;
                     buffer[h] = PKT_DATA_V2;
-                    WriteUInt64LE(buffer, h + 1, IsHost ? 0UL : _clientToken);
                     buffer[h + 9] = reliable ? (byte)1 : (byte)0;
                     stampedVersion = ConnectProtocolVersion;
                 }
+                ulong token = _clientToken;
+                if (IsHost && !_peerTokens.TryGetValue(peerId, out token)) return;
+                WriteUInt64LE(buffer, offset - DataHeaderBytes + 1, token);
                 SendRawTo(buffer, offset - DataHeaderBytes, length + DataHeaderBytes, endpoint);
             }
             else
@@ -570,11 +638,30 @@ namespace TCAMultiplayer.Transport
             if (_resolvingHostname && !TryFinishPendingResolve())
                 return;
 
+            var receiveState = _receiveState;
+            var receiveFailure = receiveState == null ? null : Interlocked.Exchange(ref receiveState.Failure, null);
+            if (receiveFailure != null)
+            {
+                var peers = new List<ulong>(_connectedPeerIds);
+                bool wasClient = !IsHost;
+                Disconnect();
+                string reason = $"UDP receive failed: {receiveFailure.Message}";
+                Log.Error(Tag, reason);
+                SetStatus(reason);
+                foreach (ulong peerId in peers)
+                    OnPeerDisconnected?.Invoke(peerId);
+                if (wasClient && peers.Count == 0)
+                    OnPeerDisconnected?.Invoke(1); // Failure before the host acknowledged our join.
+                return;
+            }
+
             // 1. Drain receive queue → process protocol on main thread.
             //    Budgeted per frame: a burst beyond MaxPacketsPerUpdate carries over
-            //    to the next Update instead of hitching this one (never dropped).
+            //    to the next Update. Queue admission and stale expiry remain bounded.
             int processedThisUpdate = 0;
-            while (processedThisUpdate < MaxPacketsPerUpdate && _receiveQueue.TryDequeue(out var item))
+            while (processedThisUpdate < MaxPacketsPerUpdate && _isRunning
+                && ReferenceEquals(receiveState, _receiveState) && receiveState != null
+                && receiveState.Queue.TryDequeue(out var item))
             {
                 ProcessRawPacket(item.Sender, item.Data);
                 processedThisUpdate++;
@@ -662,14 +749,50 @@ namespace TCAMultiplayer.Transport
             _lastAnyReceiveMs = _clock.ElapsedMilliseconds;
 
             byte pktType = data[0];
-
-            if (IsHost && pktType == PKT_DATA_V2)
+            if (pktType == PKT_CONNECT_REJECT || pktType == PKT_CONNECT_REJECT_V2)
             {
-                TryMapTokenizedPacket(sender, data);
+                // Rejections belong to pending handshakes, never to a live peer.
+                // Reject invalid scope before it can refresh peer liveness, too.
+                HandleConnectReject(sender, data);
+                return;
+            }
+            if (pktType == PKT_CONNECT_CHALLENGE)
+            {
+                HandleConnectChallenge(sender, data);
+                return;
+            }
+            if (pktType == PKT_CONNECT)
+            {
+                // A CONNECT proves liveness only through its own token checks;
+                // an address-only match must not keep a silent peer alive.
+                HandleConnect(sender, data);
+                return;
             }
 
             // Update last-received timestamp for already-known peers
-            bool senderKnown = _endpointToPeer.TryGetValue(sender, out ulong knownPeerId);
+            ulong knownPeerId;
+            bool senderKnown;
+            if (IsHost && pktType == PKT_DATA_V2)
+            {
+                // Resolve by the live wire token even when explicit reconnect
+                // reuses an endpoint. A pending wire cannot impersonate the old
+                // admitted wire, and a retired token cannot address its successor.
+                if (!TryMapTokenizedPacket(sender, data, out knownPeerId)) return;
+                senderKnown = true;
+            }
+            else senderKnown = _endpointToPeer.TryGetValue(sender, out knownPeerId);
+            if (pktType == PKT_DATA || pktType == PKT_DATA_V2)
+            {
+                // Reject before reliability can ACK/deduplicate a sequence from
+                // another explicit connection. Endpoint reuse alone proves no
+                // incarnation, and a legacy frame cannot bypass a V2 handshake.
+                if (!senderKnown || !_peerProtocolVersions.TryGetValue(knownPeerId, out byte version)) return;
+                if ((pktType == PKT_DATA_V2) != (version >= ConnectProtocolVersion)) return;
+                if (!IsHost && (!IsConnected || _waitingForConnection
+                    || (pktType == PKT_DATA_V2 && (data.Length < 11
+                        || ReadUInt64LE(data, 1) != _clientToken)))) return;
+            }
+            if (pktType == PKT_DISCONNECT && (!senderKnown || !IsCurrentDisconnect(knownPeerId, data))) return;
             if (senderKnown)
             {
                 _lastReceivedMs[knownPeerId] = _clock.ElapsedMilliseconds;
@@ -684,13 +807,11 @@ namespace TCAMultiplayer.Transport
 
             switch (pktType)
             {
-                case PKT_CONNECT:     HandleConnect(sender, data);    break;
                 case PKT_CONNECT_ACK: HandleConnectAck(sender, data); break;
-                case PKT_CONNECT_REJECT: HandleConnectReject(sender, data); break;
                 case PKT_DISCONNECT:  if (senderKnown) HandleDisconnect(knownPeerId); break;
                 case PKT_DATA:        if (senderKnown) HandleData(knownPeerId, data);   break;
                 case PKT_DATA_V2:     if (senderKnown) HandleDataV2(knownPeerId, data); break;
-                case PKT_PING:        HandlePing(sender, data);       break;
+                case PKT_PING:        if (!IsHost || senderKnown) HandlePing(sender, data); break;
                 case PKT_PONG:        if (senderKnown) HandlePong(knownPeerId, data); break;
                 default:
                     Log.Debug(Tag, $"Unknown packet type 0x{pktType:X2} from {sender}");
@@ -723,39 +844,36 @@ namespace TCAMultiplayer.Transport
                 }
             }
 
-            bool isV2Connect = data.Length >= ConnectHeaderSize
-                && data[1 + ConnectMagic.Length] == ConnectProtocolVersion;
+            byte connectVersion = data.Length >= ConnectHeaderSize ? data[1 + ConnectMagic.Length] : LegacyProtocolVersion;
+            bool hasCookie = connectVersion == ConnectCookieVersion && data.Length >= ConnectHeaderSize + ConnectCookieSize;
+            bool isV2Connect = connectVersion == ConnectProtocolVersion || hasCookie;
             byte protocolVersion = isV2Connect ? ConnectProtocolVersion : LegacyProtocolVersion;
 
             ulong clientToken = 0;
             if (isV2Connect)
                 clientToken = ReadUInt64LE(data, 1 + ConnectMagic.Length + 1);
             string clientModVersion = isV2Connect
-                ? ReadUtf8Suffix(data, ConnectHeaderSize)
+                ? ReadUtf8Suffix(data, hasCookie ? ConnectHeaderSize + ConnectCookieSize : ConnectHeaderSize)
                 : "";
 
-            if (TryBuildVersionMismatch(_config.ModVersion, clientModVersion, out string rejectReason))
+            // A legacy or tokenless CONNECT carries no attempt to challenge, so it
+            // can never reserve a wire. Every client of this network revision sends
+            // a token, and older builds cannot play with this host anyway.
+            if (!isV2Connect || clientToken == 0)
             {
-                Log.Warning(Tag, $"Rejecting {sender}: {rejectReason}");
-                SendConnectReject(rejectReason, sender);
+                SendLimitedConnectReject("This host needs a newer TCAMP version. Update and try again.",
+                    sender, clientToken, protocolVersion);
                 return;
             }
 
-            // Duplicate CONNECT from already-connected endpoint → re-ACK (lost ACK recovery)
-            if (_endpointToPeer.TryGetValue(sender, out ulong existingId))
-            {
-                Log.Debug(Tag, $"Re-ACK CONNECT for existing peer {existingId}");
-                _lastReceivedMs[existingId] = _clock.ElapsedMilliseconds;
-                RegisterPeerProtocol(existingId, protocolVersion);
-                RegisterPeerToken(existingId, clientToken);
-                SendConnectAck(existingId, clientToken, sender, protocolVersion);
-                return;
-            }
+            // In particular, a delayed CONNECT from the old incarnation at a
+            // reused endpoint must not replace its admitted successor.
+            ExpireRetiredClientTokens(_clock.ElapsedMilliseconds);
+            if (_retiredClientTokens.Contains(clientToken)) return;
 
-            // Same client token from a new endpoint: NAT/VPN route migrated.
-            // Keep the original peer ID and update the send target instead of
-            // creating a ghost peer whose reliable packets will never ACK.
-            if (clientToken != 0 && _tokenToPeer.TryGetValue(clientToken, out ulong tokenPeerId))
+            // Same live token: duplicate CONNECT or NAT/VPN migration. This must
+            // precede endpoint lookup because a pending incarnation may share it.
+            if (_tokenToPeer.TryGetValue(clientToken, out ulong tokenPeerId))
             {
                 UpdatePeerEndpoint(tokenPeerId, sender, "CONNECT token migration");
                 RegisterPeerProtocol(tokenPeerId, ConnectProtocolVersion);
@@ -764,11 +882,43 @@ namespace TCAMultiplayer.Transport
                 return;
             }
 
-            // Enforce max connections
-            if (_config.MaxConnections > 0 && _connectedPeerIds.Count >= _config.MaxConnections)
+            // A fresh token at an endpoint that already has a wire gets a separate
+            // pending wire. Keep its predecessor admitted until the existing private
+            // session-proof path authorizes takeover (or it times out). Without the
+            // predecessor's token, a CONNECT cannot refresh, re-ACK or downgrade it.
+
+            // Only a sender that receives traffic at this address can return its cookie.
+            // Require reachability before version rejection so spoofed packets cannot
+            // trigger larger rejection replies or warning-log spam.
+            if (!hasCookie || !ConnectCookieMatches(sender, clientToken, data, ConnectHeaderSize))
+            {
+                if (AllowHandshakeReply(sender.Address)) SendConnectChallenge(sender, clientToken);
+                return;
+            }
+
+            if (TryBuildVersionMismatch(_config.ModVersion, clientModVersion, localIsHost: true, out string rejectReason))
+            {
+                Log.Warning(Tag, $"Rejecting {sender}: {rejectReason}");
+                SendLimitedConnectReject(rejectReason, sender, clientToken, protocolVersion);
+                return;
+            }
+
+            // Enforce max connections (0 = host only / no remote peers, < 0 = unlimited)
+            if (_config.MaxConnections >= 0 && _connectedPeerIds.Count >= _config.MaxConnections
+                && !(((ITransportAdmission)this).CanAcceptPendingConnection?.Invoke() ?? false))
             {
                 Log.Warning(Tag, $"Rejecting {sender}: max connections ({_config.MaxConnections}) reached");
-                SendRawTo(new byte[] { PKT_DISCONNECT }, sender);
+                // This endpoint has not completed its handshake, so it cannot
+                // recognize an ordinary disconnect as coming from a known host.
+                SendLimitedConnectReject("The lobby is full. If you just restarted the game, wait for your previous connection to clear.", sender, clientToken, protocolVersion);
+                return;
+            }
+
+            // One address cannot hold more than a few unfinished joins at once.
+            // Further joiners behind the same router retry their CONNECT each second.
+            if (CountUnadmittedWires(sender.Address) >= MaxUnadmittedWiresPerAddress)
+            {
+                Log.Debug(Tag, $"Deferring CONNECT from {sender}: address has unfinished joins");
                 return;
             }
 
@@ -792,31 +942,40 @@ namespace TCAMultiplayer.Transport
 
             // v1 legacy: [PKT_CONNECT_ACK][peerId 8 bytes LE]
             // v2:        [PKT_CONNECT_ACK][peerId 8 bytes LE][client token 8 bytes LE][host mod version UTF-8]
-            if (data.Length < 9)
+            if (data.Length < 9 || (data.Length > 9 && data.Length < ConnectAckSize))
             {
                 Log.Debug(Tag, "CONNECT_ACK too short");
                 return;
             }
 
             ulong assignedId = ReadUInt64LE(data, 1);
+            if (assignedId < 2) return;
             byte protocolVersion = data.Length >= ConnectAckSize
                 ? ConnectProtocolVersion
                 : LegacyProtocolVersion;
             if (data.Length >= ConnectAckSize)
             {
                 ulong ackToken = ReadUInt64LE(data, 9);
-                if (ackToken != 0 && ackToken != _clientToken)
+                if (ackToken != _clientToken)
                 {
                     Log.Debug(Tag, $"Ignoring CONNECT_ACK for token 0x{ackToken:X16}; " +
                                    $"local token is 0x{_clientToken:X16}");
                     return;
                 }
             }
+            else
+            {
+                // Legacy has no attempt proof: it can only negotiate with the
+                // requested endpoint, and cannot downgrade a confirmed V2 route.
+                if (_hostEndpoint == null || !_hostEndpoint.Equals(sender)
+                    || (_peerProtocolVersions.TryGetValue(1, out byte confirmedVersion)
+                        && confirmedVersion >= ConnectProtocolVersion)) return;
+            }
 
             string hostModVersion = protocolVersion >= ConnectProtocolVersion
                 ? ReadUtf8Suffix(data, ConnectAckSize)
                 : "";
-            if (TryBuildVersionMismatch(hostModVersion, _config.ModVersion, out string rejectReason))
+            if (TryBuildVersionMismatch(_config.ModVersion, hostModVersion, localIsHost: false, out string rejectReason))
             {
                 HandleConnectRejected(sender, rejectReason);
                 return;
@@ -826,6 +985,7 @@ namespace TCAMultiplayer.Transport
             {
                 RegisterPeerProtocol(1, protocolVersion);
                 UpdatePeerEndpoint(1, sender, "CONNECT_ACK refresh");
+                _hostEndpoint = sender;
                 _lastReceivedMs[1] = _clock.ElapsedMilliseconds;
                 return;
             }
@@ -833,6 +993,7 @@ namespace TCAMultiplayer.Transport
             if (!_waitingForConnection) return;
 
             LocalPeerId = assignedId;
+            _hostEndpoint = sender;
             IsConnected = true;
             _waitingForConnection = false;
 
@@ -846,8 +1007,15 @@ namespace TCAMultiplayer.Transport
 
         private void HandleConnectReject(IPEndPoint sender, byte[] data)
         {
-            if (IsHost) return;
-            string reason = ReadUtf8Suffix(data, 1);
+            if (IsHost || !_waitingForConnection || IsConnected
+                || _hostEndpoint == null || !_hostEndpoint.Equals(sender)) return;
+            // Every attempt initiated here sends V2 CONNECT. A legacy rejection
+            // cannot prove which attempt it addresses, even at the same endpoint.
+            // Revision 9 uses a distinct type to avoid interpreting old reason
+            // text as a token; negotiated legacy ACK/DATA remain supported.
+            if (data.Length < ConnectRejectSize || data[0] != PKT_CONNECT_REJECT_V2
+                || _clientToken == 0 || ReadUInt64LE(data, 1) != _clientToken) return;
+            string reason = ReadUtf8Suffix(data, ConnectRejectSize);
             HandleConnectRejected(sender, reason);
         }
 
@@ -882,6 +1050,33 @@ namespace TCAMultiplayer.Transport
                 IsConnected = false;
         }
 
+        private byte[] BuildDisconnectPacket(ulong peerId)
+        {
+            // V2 (network revision 8): [type][destination/client incarnation 8].
+            // The same client token scopes departures in both directions. Before
+            // a welcome, clients still know the token of their V2 CONNECT attempt.
+            bool knownProtocol = _peerProtocolVersions.TryGetValue(peerId, out byte version);
+            if (knownProtocol && version < ConnectProtocolVersion)
+                return new byte[] { PKT_DISCONNECT };
+            ulong token = IsHost
+                ? (_peerTokens.TryGetValue(peerId, out ulong peerToken) ? peerToken : 0)
+                : _clientToken;
+            var packet = new byte[9]; packet[0] = PKT_DISCONNECT;
+            WriteUInt64LE(packet, 1, token);
+            return packet;
+        }
+
+        private bool IsCurrentDisconnect(ulong peerId, byte[] data)
+        {
+            if (!_peerProtocolVersions.TryGetValue(peerId, out byte version)) return false;
+            if (version < ConnectProtocolVersion) return data.Length == 1;
+            ulong token = IsHost
+                ? (_peerTokens.TryGetValue(peerId, out ulong peerToken) ? peerToken : 0)
+                : _clientToken;
+            // Never let a delayed legacy byte or a retired token close V2.
+            return data.Length == 9 && token != 0 && ReadUInt64LE(data, 1) == token;
+        }
+
         /// <summary>
         /// Data packet from a known peer — strip framing and deliver payload.
         /// Peer was already resolved from the sender endpoint in <see cref="ProcessRawPacket"/>.
@@ -899,14 +1094,14 @@ namespace TCAMultiplayer.Transport
         }
 
         /// <summary>
-        /// Tokenized data frame. The token lets the host preserve peer identity
-        /// when a VPN/TUN/NAT path changes the sender's UDP endpoint.
+        /// Tokenized data frame. Both directions name the client incarnation;
+        /// host reception also uses it to preserve identity across NAT migration.
         /// Peer was already resolved (post token migration, which runs first
         /// in <see cref="ProcessRawPacket"/>) from the sender endpoint.
         /// </summary>
         private void HandleDataV2(ulong peerId, byte[] data)
         {
-            // [PKT_DATA_V2][source token 8 bytes][reliable flag byte][payload...]
+            // [PKT_DATA_V2][client incarnation 8 bytes][reliable flag byte][payload...]
             if (data.Length < 11) return;
 
             var payload = new byte[data.Length - 10];
@@ -1111,7 +1306,8 @@ namespace TCAMultiplayer.Transport
             {
                 if (oldEndpoint.Equals(endpoint)) return;
 
-                _endpointToPeer.Remove(oldEndpoint);
+                if (_endpointToPeer.TryGetValue(oldEndpoint, out ulong mappedPeer) && mappedPeer == peerId)
+                    _endpointToPeer.Remove(oldEndpoint);
                 Log.Info(Tag, $"Peer {peerId} endpoint changed {oldEndpoint} -> {endpoint} ({reason})");
             }
             else
@@ -1124,24 +1320,30 @@ namespace TCAMultiplayer.Transport
             _connectedPeerIds.Add(peerId);
         }
 
-        private void TryMapTokenizedPacket(IPEndPoint sender, byte[] data)
+        private bool TryMapTokenizedPacket(IPEndPoint sender, byte[] data, out ulong peerId)
         {
-            if (data == null || data.Length < 10) return;
-            if (_endpointToPeer.ContainsKey(sender)) return;
-
+            peerId = 0;
+            if (data == null || data.Length < 11) return false;
             ulong sourceToken = ReadUInt64LE(data, 1);
-            if (sourceToken == 0) return;
-            if (!_tokenToPeer.TryGetValue(sourceToken, out ulong peerId)) return;
+            if (sourceToken == 0 || !_tokenToPeer.TryGetValue(sourceToken, out peerId)) return false;
 
             UpdatePeerEndpoint(peerId, sender, "tokenized data migration");
             _lastReceivedMs[peerId] = _clock.ElapsedMilliseconds;
+            return true;
         }
 
         private void RemovePeer(ulong peerId)
         {
             if (_peerEndpoints.TryRemove(peerId, out var ep))
             {
-                _endpointToPeer.Remove(ep);
+                if (_endpointToPeer.TryGetValue(ep, out ulong mappedPeer) && mappedPeer == peerId)
+                {
+                    _endpointToPeer.Remove(ep);
+                    // If a refused/expired pending wire shared an endpoint, keep
+                    // its still-admitted predecessor's control route available.
+                    foreach (var peer in _peerEndpoints)
+                        if (peer.Value.Equals(ep)) { _endpointToPeer[ep] = peer.Key; break; }
+                }
             }
             _connectedPeerIds.Remove(peerId);
             _lastReceivedMs.Remove(peerId);
@@ -1153,9 +1355,27 @@ namespace TCAMultiplayer.Transport
             _pendingPingSentMs.Remove(peerId);
             if (_peerTokens.TryGetValue(peerId, out ulong token))
             {
-                _peerTokens.Remove(peerId);
+                _peerTokens.TryRemove(peerId, out _);
                 _tokenToPeer.Remove(token);
+                RetireClientToken(token);
             }
+        }
+
+        private void RetireClientToken(ulong token)
+        {
+            if (token == 0 || !IsHost) return;
+            ExpireRetiredClientTokens(_clock.ElapsedMilliseconds);
+            if (!_retiredClientTokens.Add(token)) return;
+            while (_retiredClientTokenOrder.Count >= MaxRetiredClientTokens)
+                _retiredClientTokens.Remove(_retiredClientTokenOrder.Dequeue().Token);
+            _retiredClientTokenOrder.Enqueue((token, _clock.ElapsedMilliseconds));
+        }
+
+        private void ExpireRetiredClientTokens(long now)
+        {
+            while (_retiredClientTokenOrder.Count > 0
+                && now - _retiredClientTokenOrder.Peek().RetiredAt >= RetiredClientTokenMilliseconds)
+                _retiredClientTokens.Remove(_retiredClientTokenOrder.Dequeue().Token);
         }
 
         // ═══════════════════════════════════════════════════════════════
@@ -1164,15 +1384,19 @@ namespace TCAMultiplayer.Transport
 
         private void SendConnectPacket(bool countAsConnectAttempt)
         {
-            // [PKT_CONNECT][magic 4 bytes][protocol version][client token 8 bytes][mod version UTF-8]
+            // [PKT_CONNECT][magic 4 bytes][protocol version][client token 8 bytes][cookie 16, version 3 only][mod version UTF-8]
             var modVersionBytes = Encoding.UTF8.GetBytes(_config.ModVersion ?? "");
-            var packet = new byte[ConnectHeaderSize + modVersionBytes.Length];
+            var cookie = _connectCookie;
+            int header = ConnectHeaderSize + (cookie != null ? ConnectCookieSize : 0);
+            var packet = new byte[header + modVersionBytes.Length];
             packet[0] = PKT_CONNECT;
             Buffer.BlockCopy(ConnectMagic, 0, packet, 1, ConnectMagic.Length);
-            packet[1 + ConnectMagic.Length] = ConnectProtocolVersion;
+            packet[1 + ConnectMagic.Length] = cookie != null ? ConnectCookieVersion : ConnectProtocolVersion;
             WriteUInt64LE(packet, 1 + ConnectMagic.Length + 1, _clientToken);
+            if (cookie != null)
+                Buffer.BlockCopy(cookie, 0, packet, ConnectHeaderSize, ConnectCookieSize);
             if (modVersionBytes.Length > 0)
-                Buffer.BlockCopy(modVersionBytes, 0, packet, ConnectHeaderSize, modVersionBytes.Length);
+                Buffer.BlockCopy(modVersionBytes, 0, packet, header, modVersionBytes.Length);
 
             SendRawTo(packet, _hostEndpoint);
             _connectSentMs = _clock.ElapsedMilliseconds;
@@ -1203,24 +1427,110 @@ namespace TCAMultiplayer.Transport
             SendRawTo(packet, target);
         }
 
-        private void SendConnectReject(string reason, IPEndPoint target)
+        private void SendConnectReject(string reason, IPEndPoint target, ulong clientToken, byte protocolVersion)
         {
             var reasonBytes = Encoding.UTF8.GetBytes(reason ?? "Connection rejected by host");
-            var packet = new byte[1 + reasonBytes.Length];
-            packet[0] = PKT_CONNECT_REJECT;
+            // Revision 9 V2: [scoped type][client token 8][reason UTF-8]. Keep
+            // the original [legacy type][reason] response for legacy CONNECTs.
+            bool isV2 = protocolVersion >= ConnectProtocolVersion;
+            int headerSize = isV2 ? ConnectRejectSize : 1;
+            var packet = new byte[headerSize + reasonBytes.Length];
+            packet[0] = isV2 ? PKT_CONNECT_REJECT_V2 : PKT_CONNECT_REJECT;
+            if (isV2) WriteUInt64LE(packet, 1, clientToken);
             if (reasonBytes.Length > 0)
-                Buffer.BlockCopy(reasonBytes, 0, packet, 1, reasonBytes.Length);
+                Buffer.BlockCopy(reasonBytes, 0, packet, headerSize, reasonBytes.Length);
             SendRawTo(packet, target);
+        }
+
+        private void SendLimitedConnectReject(string reason, IPEndPoint target, ulong clientToken, byte protocolVersion)
+        {
+            if (AllowHandshakeReply(target.Address)) SendConnectReject(reason, target, clientToken, protocolVersion);
+        }
+
+        // [PKT_CONNECT_CHALLENGE][echoed client token 8][cookie 16]. Smaller than any
+        // CONNECT it answers, so it cannot amplify traffic toward a forged address.
+        private void SendConnectChallenge(IPEndPoint target, ulong clientToken)
+        {
+            var packet = new byte[ConnectChallengeSize];
+            packet[0] = PKT_CONNECT_CHALLENGE;
+            WriteUInt64LE(packet, 1, clientToken);
+            WriteConnectCookie(target, clientToken, _clock.ElapsedMilliseconds / ConnectCookieBucketMilliseconds, packet, 9);
+            SendRawTo(packet, target);
+        }
+
+        private bool ConnectCookieMatches(IPEndPoint sender, ulong clientToken, byte[] data, int offset)
+        {
+            long bucket = _clock.ElapsedMilliseconds / ConnectCookieBucketMilliseconds;
+            var expected = new byte[ConnectCookieSize];
+            for (long candidate = bucket; candidate >= bucket - 1 && candidate >= 0; candidate--)
+            {
+                WriteConnectCookie(sender, clientToken, candidate, expected, 0);
+                int difference = 0;
+                for (int i = 0; i < ConnectCookieSize; i++) difference |= expected[i] ^ data[offset + i];
+                if (difference == 0) return true;
+            }
+            return false;
+        }
+
+        // Stateless: HMAC of the sender address, port, attempt token and a 10 s bucket
+        // under a secret chosen when hosting starts. Nothing is stored per sender.
+        private void WriteConnectCookie(IPEndPoint endpoint, ulong clientToken, long bucket, byte[] output, int offset)
+        {
+            Array.Clear(_cookieInput, 0, _cookieInput.Length);
+            var address = endpoint.Address.GetAddressBytes();
+            Buffer.BlockCopy(address, 0, _cookieInput, 0, Math.Min(16, address.Length));
+            _cookieInput[16] = (byte)(endpoint.Port >> 8); _cookieInput[17] = (byte)endpoint.Port;
+            WriteUInt64LE(_cookieInput, 18, clientToken);
+            WriteUInt64LE(_cookieInput, 26, (ulong)bucket);
+            var mac = _cookieMac.ComputeHash(_cookieInput);
+            Buffer.BlockCopy(mac, 0, output, offset, ConnectCookieSize);
+        }
+
+        private bool AllowHandshakeReply(IPAddress address)
+        {
+            long now = _clock.ElapsedMilliseconds;
+            if (_handshakeReplyWindowMs < 0 || now - _handshakeReplyWindowMs >= 1000)
+            { _handshakeReplyWindowMs = now; _handshakeReplyTotal = 0; _handshakeReplies.Clear(); }
+            if (_handshakeReplyTotal >= MaxHandshakeRepliesPerSecond) return false;
+            _handshakeReplies.TryGetValue(address, out int count);
+            if (count >= MaxHandshakeRepliesPerAddressPerSecond) return false;
+            _handshakeReplies[address] = count + 1; _handshakeReplyTotal++;
+            return true;
+        }
+
+        private int CountUnadmittedWires(IPAddress address)
+        {
+            // Without a session admission layer every wire is its own lobby member.
+            var admitted = ((ITransportAdmission)this).IsAdmittedWire;
+            if (admitted == null) return 0;
+            int count = 0;
+            foreach (var peer in _peerEndpoints)
+                if (peer.Value.Address.Equals(address) && !admitted(peer.Key)) count++;
+            return count;
+        }
+
+        /// <summary>Client: the host requires its cookie before reserving a wire.</summary>
+        private void HandleConnectChallenge(IPEndPoint sender, byte[] data)
+        {
+            if (IsHost || !_waitingForConnection || IsConnected || _hostEndpoint == null
+                || !_hostEndpoint.Equals(sender) || data.Length != ConnectChallengeSize
+                || ReadUInt64LE(data, 1) != _clientToken) return;
+            bool changed = _connectCookie == null;
+            if (!changed)
+                for (int i = 0; i < ConnectCookieSize; i++) changed |= _connectCookie[i] != data[9 + i];
+            if (!changed) return; // The ordinary one-second retry already carries it.
+            _connectCookie = new byte[ConnectCookieSize];
+            Buffer.BlockCopy(data, 9, _connectCookie, 0, ConnectCookieSize);
+            SendConnectPacket(countAsConnectAttempt: false);
         }
 
         private UdpClient CreateUdpClient(int port, IPAddress remoteAddress = null)
         {
-            bool isListeningSocket = port > 0 && remoteAddress == null;
+            bool isListeningSocket = remoteAddress == null;
             var bindAddressText = isListeningSocket ? "" : _config.LocalBindAddress;
             IPAddress bindAddress = IPAddress.Any;
-            _routeDescription = port > 0 ? "listening on all IPv4 adapters" : "OS default route";
+            _routeDescription = isListeningSocket ? "listening on all IPv4 adapters" : "OS automatic routing";
             string ignoredManualBind = null;
-            bool manualBindAccepted = false;
 
             if (!string.IsNullOrWhiteSpace(bindAddressText))
             {
@@ -1233,7 +1543,6 @@ namespace TCAMultiplayer.Transport
                 if (ShouldUseManualBindAddress(configuredBindAddress, remoteAddress, out string ignoreReason))
                 {
                     bindAddress = configuredBindAddress;
-                    manualBindAccepted = true;
                     _routeDescription = IPAddress.Any.Equals(bindAddress)
                         ? "manual all-IPv4 bind"
                         : $"manual local bind {bindAddress}";
@@ -1246,13 +1555,8 @@ namespace TCAMultiplayer.Transport
                 }
             }
 
-            if (!manualBindAccepted && IPAddress.Any.Equals(bindAddress) && _config.AutoVpnBind && remoteAddress != null
-                && TryChooseLocalAddressForRemote(remoteAddress, out var selectedAddress, out var routeDescription))
-            {
-                bindAddress = selectedAddress;
-                _routeDescription = routeDescription;
-                Log.Info(Tag, $"Auto route selected local adapter IP {bindAddress} for remote {remoteAddress} ({routeDescription})");
-            }
+            // Keep automatic sockets unbound to an individual adapter. Windows can
+            // then follow a changed Ethernet/Wi-Fi/VPN route for every datagram.
 
             if (!string.IsNullOrWhiteSpace(ignoredManualBind))
                 _routeDescription = $"{_routeDescription}; {ignoredManualBind}";
@@ -1266,376 +1570,43 @@ namespace TCAMultiplayer.Transport
             {
                 // Some platforms reject this after bind. It is only a best-effort hardening knob.
             }
+            try
+            {
+                // Raise OS UDP buffers above Windows' 64 KiB default so multi-peer
+                // traffic and large join/Mod Sync bursts do not silently drop in the kernel.
+                const int TargetSocketBufferBytes = 1024 * 1024;
+                if (client.Client.ReceiveBufferSize < TargetSocketBufferBytes)
+                    client.Client.ReceiveBufferSize = TargetSocketBufferBytes;
+                if (client.Client.SendBufferSize < TargetSocketBufferBytes)
+                    client.Client.SendBufferSize = TargetSocketBufferBytes;
+            }
+            catch
+            {
+                // Best-effort OS tuning; continue with platform defaults if restricted.
+            }
             return client;
         }
 
-        private static bool ShouldUseManualBindAddress(
-            IPAddress bindAddress,
-            IPAddress remoteAddress,
-            out string ignoreReason)
+        private static bool ShouldUseManualBindAddress(IPAddress bindAddress, IPAddress remoteAddress, out string ignoreReason)
         {
             ignoreReason = "";
-
-            if (bindAddress == null)
+            if (bindAddress == null) { ignoreReason = "no bind address was provided"; return false; }
+            if (IPAddress.Any.Equals(bindAddress)) return true;
+            bool localLoopback = IPAddress.IsLoopback(bindAddress);
+            if (remoteAddress != null && localLoopback != IPAddress.IsLoopback(remoteAddress))
             {
-                ignoreReason = "no bind address was provided";
+                ignoreReason = "loopback and non-loopback addresses cannot share a route";
                 return false;
             }
-
-            if (IPAddress.Any.Equals(bindAddress))
-                return true;
-
-            if (remoteAddress == null)
-            {
-                if (IPAddress.IsLoopback(bindAddress))
-                    return true;
-
-                if (FindLocalAddressCandidate(bindAddress) != null)
-                    return true;
-
-                ignoreReason = "address is not assigned to an active IPv4 adapter";
-                return false;
-            }
-
-            bool bindLoopback = IPAddress.IsLoopback(bindAddress);
-            bool remoteLoopback = IPAddress.IsLoopback(remoteAddress);
-
-            if (remoteLoopback)
-            {
-                if (bindLoopback)
-                    return true;
-
-                ignoreReason = "loopback targets must use the loopback adapter";
-                return false;
-            }
-
-            if (bindLoopback)
-            {
-                ignoreReason = "loopback bind cannot reach a non-loopback target";
-                return false;
-            }
-
-            LocalAddressCandidate bindCandidate = FindLocalAddressCandidate(bindAddress);
-            if (bindCandidate == null)
-            {
-                ignoreReason = "address is not assigned to an active IPv4 adapter";
-                return false;
-            }
-
-            if (remoteAddress == null)
-                return true;
-
-            byte[] bindBytes = bindAddress.GetAddressBytes();
-            byte[] remoteBytes = remoteAddress.GetAddressBytes();
-            bool bindSpecialVpn = IsSpecialVpnAddress(bindBytes);
-            bool remoteSpecialVpn = IsSpecialVpnAddress(remoteBytes);
-
-            if (remoteSpecialVpn)
-            {
-                if (!bindSpecialVpn)
-                {
-                    ignoreReason = "remote is a VPN-style address but bind address is not";
-                    return false;
-                }
-
-                if (bindBytes[0] != remoteBytes[0])
-                {
-                    ignoreReason = "remote and bind address are on different VPN address families";
-                    return false;
-                }
-
-                return true;
-            }
-
-            if (bindSpecialVpn)
-            {
-                ignoreReason = "bind address is a VPN-style address but remote is not";
-                return false;
-            }
-
-            if (IsRfc1918Address(remoteBytes))
-            {
-                if (!IsRfc1918Address(bindBytes))
-                {
-                    ignoreReason = "remote is a private LAN address but bind address is not";
-                    return false;
-                }
-
-                if (bindCandidate.Mask != null && IsSameSubnet(bindAddress, remoteAddress, bindCandidate.Mask))
-                    return true;
-
-                ignoreReason = "bind address is not on the same LAN subnet as the remote";
-                return false;
-            }
-
-            return true;
-        }
-
-        private static LocalAddressCandidate FindLocalAddressCandidate(IPAddress address)
-        {
-            if (address == null)
-                return null;
-
-            foreach (var candidate in GetLocalAddressCandidates())
-            {
-                if (candidate.Address.Equals(address))
-                    return candidate;
-            }
-
-            return null;
-        }
-
-        private static bool TryChooseLocalAddressForRemote(
-            IPAddress remoteAddress,
-            out IPAddress address,
-            out string description)
-        {
-            address = null;
-            description = null;
-
-            if (remoteAddress == null || remoteAddress.AddressFamily != AddressFamily.InterNetwork)
-                return false;
-
-            if (IPAddress.IsLoopback(remoteAddress))
-            {
-                address = IPAddress.Loopback;
-                description = "loopback route";
-                return true;
-            }
-
-            var candidates = GetLocalAddressCandidates();
-            if (candidates.Count == 0)
-                return false;
-
-            if (TryGetOsSelectedLocalAddress(remoteAddress, out var osSelectedAddress))
-            {
-                var osSelectedCandidate = FindLocalAddressCandidate(candidates, osSelectedAddress);
-                if (osSelectedCandidate != null)
-                {
-                    address = osSelectedCandidate.Address;
-                    description = $"OS route on {osSelectedCandidate.AdapterName}";
-                    return true;
-                }
-            }
-
-            byte[] remoteBytes = remoteAddress.GetAddressBytes();
-            bool remoteSpecialVpn = IsSpecialVpnAddress(remoteBytes);
-            bool remoteRfc1918 = IsRfc1918Address(remoteBytes);
-
-            LocalAddressCandidate best = null;
-            int bestScore = 0;
-
-            foreach (var candidate in candidates)
-            {
-                byte[] localBytes = candidate.Address.GetAddressBytes();
-                int score = 0;
-
-                if (candidate.Mask != null && IsSameSubnet(candidate.Address, remoteAddress, candidate.Mask))
-                {
-                    score = 1000 + candidate.MaskBits;
-                }
-
-                if (remoteSpecialVpn && IsSpecialVpnAddress(localBytes))
-                {
-                    score = Math.Max(score, 650);
-                    if (localBytes[0] == remoteBytes[0])
-                        score += 75;
-                }
-                else if (remoteRfc1918 && candidate.VpnNamed && IsRfc1918Address(localBytes)
-                    && localBytes[0] == remoteBytes[0])
-                {
-                    score = Math.Max(score, 450);
-                }
-
-                if (score <= 0)
-                    continue;
-
-                if (candidate.VpnNamed)
-                    score += 20;
-                if (candidate.AdapterName.IndexOf("virtual", StringComparison.OrdinalIgnoreCase) >= 0)
-                    score += 5;
-
-                if (score > bestScore)
-                {
-                    best = candidate;
-                    bestScore = score;
-                }
-            }
-
-            if (best == null)
-                return false;
-
-            address = best.Address;
-            description = $"matched route on {best.AdapterName}";
-            return true;
-        }
-
-        private static bool TryGetOsSelectedLocalAddress(IPAddress remoteAddress, out IPAddress localAddress)
-        {
-            localAddress = null;
-
-            if (remoteAddress == null || remoteAddress.AddressFamily != AddressFamily.InterNetwork)
-                return false;
-
-            try
-            {
-                using (var socket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp))
-                {
-                    socket.Connect(new IPEndPoint(remoteAddress, 9));
-                    if (socket.LocalEndPoint is IPEndPoint localEndpoint
-                        && localEndpoint.Address.AddressFamily == AddressFamily.InterNetwork
-                        && !IPAddress.Any.Equals(localEndpoint.Address))
-                    {
-                        localAddress = localEndpoint.Address;
-                        return true;
-                    }
-                }
-            }
-            catch
-            {
-            }
-
-            return false;
-        }
-
-        private static LocalAddressCandidate FindLocalAddressCandidate(
-            List<LocalAddressCandidate> candidates,
-            IPAddress address)
-        {
-            if (candidates == null || address == null)
-                return null;
-
-            foreach (var candidate in candidates)
-            {
-                if (candidate.Address.Equals(address))
-                    return candidate;
-            }
-
-            return null;
-        }
-
-        private static List<LocalAddressCandidate> GetLocalAddressCandidates()
-        {
-            var candidates = new List<LocalAddressCandidate>();
-
-            try
-            {
-                foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
-                {
-                    if (nic.OperationalStatus != OperationalStatus.Up)
-                        continue;
-                    if (nic.NetworkInterfaceType == NetworkInterfaceType.Loopback)
-                        continue;
-
-                    string name = ((nic.Name ?? "") + " " + (nic.Description ?? "")).Trim();
-                    bool vpnNamed = IsVpnNamedAdapter(name);
-
+            if (localLoopback) return true;
+            // Gate on whether the address exists, not guesses about VPN names or
+            // matching prefixes: gateways can route to other LANs and VPN ranges.
+            foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
+                if (nic.OperationalStatus == OperationalStatus.Up)
                     foreach (var unicast in nic.GetIPProperties().UnicastAddresses)
-                    {
-                        var candidate = unicast.Address;
-                        if (candidate.AddressFamily != AddressFamily.InterNetwork)
-                            continue;
-                        if (IPAddress.IsLoopback(candidate))
-                            continue;
-
-                        var mask = unicast.IPv4Mask;
-                        candidates.Add(new LocalAddressCandidate
-                        {
-                            Address = candidate,
-                            Mask = mask,
-                            MaskBits = CountMaskBits(mask),
-                            AdapterName = string.IsNullOrWhiteSpace(name) ? nic.Id : name,
-                            VpnNamed = vpnNamed
-                        });
-                    }
-                }
-            }
-            catch
-            {
-                return candidates;
-            }
-
-            return candidates;
-        }
-
-        private static bool IsVpnNamedAdapter(string name)
-        {
-            return ContainsIgnoreCase(name, "radmin")
-                || ContainsIgnoreCase(name, "hamachi")
-                || ContainsIgnoreCase(name, "tailscale")
-                || ContainsIgnoreCase(name, "zerotier")
-                || ContainsIgnoreCase(name, "wireguard")
-                || ContainsIgnoreCase(name, "openvpn")
-                || ContainsIgnoreCase(name, "wintun")
-                || ContainsIgnoreCase(name, "tap")
-                || ContainsIgnoreCase(name, "vpn");
-        }
-
-        private static bool ContainsIgnoreCase(string haystack, string needle)
-        {
-            return haystack?.IndexOf(needle, StringComparison.OrdinalIgnoreCase) >= 0;
-        }
-
-        private static bool IsSpecialVpnAddress(byte[] bytes)
-        {
-            if (bytes == null || bytes.Length < 2) return false;
-            return bytes[0] == 25
-                || bytes[0] == 26
-                || (bytes[0] == 100 && bytes[1] >= 64 && bytes[1] <= 127);
-        }
-
-        private static bool IsPrivateAddress(byte[] bytes)
-        {
-            if (bytes == null || bytes.Length < 2) return false;
-            return IsRfc1918Address(bytes)
-                || bytes[0] == 26;
-        }
-
-        private static bool IsRfc1918Address(byte[] bytes)
-        {
-            if (bytes == null || bytes.Length < 2) return false;
-            return bytes[0] == 10
-                || (bytes[0] == 172 && bytes[1] >= 16 && bytes[1] <= 31)
-                || (bytes[0] == 192 && bytes[1] == 168);
-        }
-
-        private static bool IsSameSubnet(IPAddress local, IPAddress remote, IPAddress mask)
-        {
-            if (local == null || remote == null || mask == null)
-                return false;
-
-            byte[] localBytes = local.GetAddressBytes();
-            byte[] remoteBytes = remote.GetAddressBytes();
-            byte[] maskBytes = mask.GetAddressBytes();
-            if (localBytes.Length != 4 || remoteBytes.Length != 4 || maskBytes.Length != 4)
-                return false;
-
-            for (int i = 0; i < 4; i++)
-            {
-                if ((localBytes[i] & maskBytes[i]) != (remoteBytes[i] & maskBytes[i]))
-                    return false;
-            }
-
-            return true;
-        }
-
-        private static int CountMaskBits(IPAddress mask)
-        {
-            if (mask == null)
-                return 0;
-
-            int bits = 0;
-            byte[] bytes = mask.GetAddressBytes();
-            for (int i = 0; i < bytes.Length; i++)
-            {
-                byte value = bytes[i];
-                for (int bit = 7; bit >= 0; bit--)
-                {
-                    if ((value & (1 << bit)) != 0)
-                        bits++;
-                }
-            }
-            return bits;
+                        if (unicast.Address.Equals(bindAddress)) return true;
+            ignoreReason = "address is not assigned to an active IPv4 adapter";
+            return false;
         }
 
         private static IPEndPoint ResolveRemoteEndPoint(string address, int port)
@@ -1754,7 +1725,9 @@ namespace TCAMultiplayer.Transport
 
         private void StartReceiveThread()
         {
-            _receiveThread = new Thread(ReceiveLoop)
+            var state = new ReceiveState(_udpClient, new BoundedDatagramQueue(() => _clock.ElapsedMilliseconds));
+            _receiveState = state;
+            _receiveThread = new Thread(() => ReceiveLoop(state))
             {
                 IsBackground = true,
                 Name = "DirectUdpTransport_Recv"
@@ -1763,39 +1736,34 @@ namespace TCAMultiplayer.Transport
         }
 
         /// <summary>
-        /// Background receive loop. Enqueues raw (sender, data) tuples
-        /// into <see cref="_receiveQueue"/> for main-thread processing.
-        /// Exits cleanly when socket is closed or <see cref="_isRunning"/> is false.
+        /// Background receive loop. Offers raw buffers before protocol validation.
+        /// Its socket, bounded queue and failure belong exclusively to this run;
+        /// even a delayed worker cannot write to a reopened transport's state.
         /// </summary>
-        private void ReceiveLoop()
+        private void ReceiveLoop(ReceiveState state)
         {
-            while (_isRunning)
+            while (!state.Queue.IsClosed)
             {
                 try
                 {
-                    var client = _udpClient;
-                    if (client == null || !_isRunning) break;
-
                     var sender = new IPEndPoint(IPAddress.Any, 0);
-                    byte[] data = client.Receive(ref sender);
-
-                    if (data != null && data.Length > 0)
-                    {
-                        _receiveQueue.Enqueue((sender, data));
-                    }
+                    byte[] data = state.Client.Receive(ref sender);
+                    state.Queue.TryEnqueue(sender, data);
                 }
-                catch (SocketException)
+                catch (SocketException ex) when (!state.Queue.IsClosed
+                    && (ex.SocketErrorCode == SocketError.ConnectionReset
+                        || ex.SocketErrorCode == SocketError.ConnectionRefused
+                        || ex.SocketErrorCode == SocketError.NetworkReset
+                        || ex.SocketErrorCode == SocketError.MessageSize))
                 {
-                    break; // Socket closed — exit cleanly
-                }
-                catch (ObjectDisposedException)
-                {
-                    break;
+                    // ICMP errors and oversized datagrams do not invalidate the UDP socket.
+                    continue;
                 }
                 catch (Exception ex)
                 {
-                    if (_isRunning)
-                        Log.Warning(Tag, $"Receive error: {ex.Message}");
+                    if (!state.Queue.IsClosed)
+                        Interlocked.Exchange(ref state.Failure, ex);
+                    break;
                 }
             }
         }
@@ -1809,6 +1777,10 @@ namespace TCAMultiplayer.Transport
             _isRunning = false;
             IsConnected = false;
             _waitingForConnection = false;
+
+            // Revoke retention before closing/joining. A Receive already in flight
+            // may still return, but it cannot enqueue after this atomic close/clear.
+            _receiveState?.Queue.Close();
 
             // Invalidate any in-flight worker-thread DNS resolve
             _resolvingHostname = false;
@@ -1825,6 +1797,7 @@ namespace TCAMultiplayer.Transport
             try { _receiveThread?.Join(500); }
             catch { /* best-effort */ }
             _receiveThread = null;
+            if (_receiveState != null) Interlocked.Exchange(ref _receiveState.Failure, null);
 
             // Clear all peer state
             _peerEndpoints.Clear();
@@ -1832,6 +1805,8 @@ namespace TCAMultiplayer.Transport
             _peerProtocolVersions.Clear();
             _peerTokens.Clear();
             _tokenToPeer.Clear();
+            _retiredClientTokens.Clear();
+            _retiredClientTokenOrder.Clear();
             _connectedPeerIds.Clear();
             _lastReceivedMs.Clear();
             _lastRttMs.Clear();
@@ -1839,12 +1814,14 @@ namespace TCAMultiplayer.Transport
             _nextPingIds.Clear();
             _pendingPingSentMs.Clear();
             _lostPeers.Clear();
+            _handshakeReplies.Clear();
+            _handshakeReplyTotal = 0;
+            _handshakeReplyWindowMs = -1;
+            _cookieMac?.Dispose();
+            _cookieMac = null;
             _hostEndpoint = null;
             _hasReceivedPacket = false;
             LocalPeerId = 0;
-
-            // Drain any remaining queued packets
-            while (_receiveQueue.TryDequeue(out _)) { }
         }
 
         // ═══════════════════════════════════════════════════════════════
@@ -1865,17 +1842,45 @@ namespace TCAMultiplayer.Transport
             }
         }
 
-        private static bool TryBuildVersionMismatch(string hostVersion, string clientVersion, out string reason)
+        private const int MaxDisplayedVersionLength = 96;
+
+        private static string SanitizeVersionForDisplay(string version)
+        {
+            if (string.IsNullOrWhiteSpace(version))
+                return "unknown/old build";
+
+            var sb = new StringBuilder(Math.Min(version.Length, MaxDisplayedVersionLength + 3));
+            for (int i = 0; i < version.Length && sb.Length < MaxDisplayedVersionLength; i++)
+            {
+                char c = version[i];
+                if (c >= 0x20 && c != 0x7F)
+                    sb.Append(c);
+                else if (c == '\t')
+                    sb.Append(' ');
+            }
+            string cleaned = sb.ToString().Trim();
+            if (cleaned.Length == 0)
+                return "unknown/old build";
+            if (version.Length > MaxDisplayedVersionLength)
+                cleaned += "...";
+            return cleaned;
+        }
+
+        private static bool TryBuildVersionMismatch(string localVersion, string remoteVersion, bool localIsHost, out string reason)
         {
             reason = "";
-            if (string.IsNullOrWhiteSpace(hostVersion) || string.IsNullOrWhiteSpace(clientVersion))
+            if (string.IsNullOrWhiteSpace(localVersion))
                 return false;
 
-            if (string.Equals(hostVersion ?? "", clientVersion ?? "", StringComparison.Ordinal))
+            if (string.Equals(localVersion, remoteVersion ?? "", StringComparison.Ordinal))
                 return false;
 
-            string shownHostVersion = string.IsNullOrWhiteSpace(hostVersion) ? "unknown/old build" : hostVersion;
-            string shownClientVersion = string.IsNullOrWhiteSpace(clientVersion) ? "unknown/old build" : clientVersion;
+            string shownHostVersion = localIsHost
+                ? SanitizeVersionForDisplay(localVersion)
+                : SanitizeVersionForDisplay(remoteVersion);
+            string shownClientVersion = localIsHost
+                ? SanitizeVersionForDisplay(remoteVersion)
+                : SanitizeVersionForDisplay(localVersion);
             reason = $"TCAMP version mismatch — host {shownHostVersion}, client {shownClientVersion}";
             return true;
         }
@@ -1888,15 +1893,6 @@ namespace TCAMultiplayer.Transport
 
             StatusMessage = message;
             OnStatusChanged?.Invoke(message);
-        }
-
-        private sealed class LocalAddressCandidate
-        {
-            public IPAddress Address;
-            public IPAddress Mask;
-            public int MaskBits;
-            public string AdapterName;
-            public bool VpnNamed;
         }
 
         private string GetLocalEndpointText()

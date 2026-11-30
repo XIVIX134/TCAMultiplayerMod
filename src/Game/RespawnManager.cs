@@ -58,6 +58,7 @@ namespace TCAMultiplayer.Game
         /// CampaignPvEManager; null/false means single-life/spectate-only.
         /// </summary>
         public Func<bool> CampaignRespawnAllowed;
+        internal Func<ulong, uint, bool> IsLossConfirmed;
 
         // ── Constructor ─────────────────────────────────────────────
 
@@ -137,6 +138,19 @@ namespace TCAMultiplayer.Game
         /// Call each frame. Checks respawn cooldown and fires
         /// <see cref="OnRespawnReady"/> when the player may request respawn.
         /// </summary>
+        internal void ResumeAfterReconnect()
+        {
+            if (_disposed || _session.StateMachine.CurrentState != GameState.Respawning) return;
+            _deathTime = Time.time;
+            if (_session.IsCampaignPvE)
+            {
+                _awaitingRespawn = false;
+                if (CampaignRespawnAllowed?.Invoke() == true) OnCampaignReSortie?.Invoke();
+                else OnSpectateOnlyDeath?.Invoke();
+            }
+            else { _awaitingRespawn = true; OnDeathDetected?.Invoke(); }
+        }
+
         public void Update()
         {
             if (_disposed) return;
@@ -191,6 +205,7 @@ namespace TCAMultiplayer.Game
             {
                 var packet = new LobbyRespawnRequestPacket
                 {
+                    SessionId = _session.SessionId, MatchId = _session.MatchId, LifeId = _session.GetLocalPlayer()?.LifeId ?? 0,
                     PeerId = _session.LocalPeerId
                 };
 
@@ -221,6 +236,8 @@ namespace TCAMultiplayer.Game
             }
 
             var packet = PacketSerializer.DeserializeLobbyRespawnRequest(payload);
+            if (packet.SessionId == 0 || packet.SessionId != _session.SessionId || packet.MatchId != _session.MatchId
+                || packet.MatchId == 0 || packet.LifeId == 0 || packet.LifeId != _session.GetPlayer(packet.PeerId)?.LifeId) return;
             if (packet.PeerId != fromPeerId && fromPeerId != _session.LocalPeerId)
             {
                 Log.Warning(Tag, $"Respawn request peer mismatch from {fromPeerId}: peer={packet.PeerId}");
@@ -235,7 +252,15 @@ namespace TCAMultiplayer.Game
         /// </summary>
         private void HandleRespawnRequest(ulong peerId)
         {
+            var hostState = _session.StateMachine.CurrentState;
+            if (hostState != GameState.InGame && hostState != GameState.Spawning && hostState != GameState.Respawning)
+            {
+                DenyRespawn(peerId, "Match is no longer active");
+                return;
+            }
             var player = _session.GetPlayer(peerId);
+            if (player != null && (!player.IsConnected || player.IsJoiningMission))
+            { DenyRespawn(peerId, "Finish joining the mission before requesting a sortie."); return; }
             if (player == null)
             {
                 DenyRespawn(peerId, "Unknown player");
@@ -252,6 +277,11 @@ namespace TCAMultiplayer.Game
                 DenyRespawn(peerId, "Respawn not available right now");
                 return;
             }
+            if (IsLossConfirmed?.Invoke(peerId, player.LifeId) == false)
+            {
+                DenyRespawn(peerId, "Aircraft loss is still being resolved");
+                return;
+            }
 
             string aircraftType = player.SelectedAircraft ?? "F-16C";
             string loadoutName = player.SelectedLoadout ?? "";
@@ -260,6 +290,8 @@ namespace TCAMultiplayer.Game
             // Broadcast Respawned(51) to all peers
             var respawnedPacket = new AircraftChangedPacket
             {
+                SessionId = _session.SessionId, MatchId = _session.MatchId,
+                LifeId = player.LifeId == uint.MaxValue ? 1u : player.LifeId + 1u,
                 PlayerId = peerId,
                 AircraftType = aircraftType,
                 IsAlive = true,
@@ -271,7 +303,7 @@ namespace TCAMultiplayer.Game
             _connection.BroadcastReliable(frame);
 
             // Host processes the respawn locally as well
-            HandleRespawned(peerId, aircraftType, loadoutName);
+            HandleRespawned(respawnedPacket);
         }
 
         // ── Inbound: All peers receive Respawned ────────────────────
@@ -288,12 +320,12 @@ namespace TCAMultiplayer.Game
             }
 
             var packet = PacketSerializer.DeserializeAircraftChanged(payload);
-            if (_session.IsHost && fromPeerId != _session.LocalPeerId)
+            if ((_session.IsHost && fromPeerId != _session.LocalPeerId) || (!_session.IsHost && fromPeerId != 1))
             {
                 Log.Warning(Tag, $"Client sent Respawned from {fromPeerId}, ignoring");
                 return;
             }
-            HandleRespawned(packet.PlayerId, packet.AircraftType, packet.LoadoutName);
+            HandleRespawned(packet);
         }
 
         /// <summary>
@@ -301,22 +333,30 @@ namespace TCAMultiplayer.Game
         /// Remote peers: clean up old clone via RemoteAircraftManager.
         /// Local peer: transition back through Spawning → InGame.
         /// </summary>
-        private void HandleRespawned(ulong peerId, string aircraftType, string loadoutName = null)
+        private void HandleRespawned(AircraftChangedPacket packet)
         {
+            if (packet.SessionId == 0 || packet.SessionId != _session.SessionId
+                || packet.MatchId == 0 || packet.MatchId != _session.MatchId || packet.LifeId == 0) return;
+            var state = _session.StateMachine.CurrentState;
+            if (state != GameState.InGame && state != GameState.Respawning && state != GameState.Spawning) return;
+            ulong peerId = packet.PlayerId;
+            string aircraftType = packet.AircraftType, loadoutName = packet.LoadoutName;
+            var player = _session.GetPlayer(peerId);
+            if (player == null || (peerId == _session.LocalPeerId && state != GameState.Respawning)) return;
+            if (!packet.IsAlive || !_session.TryConsumeRespawnGrant(peerId, packet.LifeId)) return;
+            // Only first canonical aircraft admission clears this host marker.
+            // A disconnect before that admission must retire this unused life.
+            if (_session.IsHost) player.AwaitingFirstAircraft = true;
             Log.Info(Tag, $"Peer {peerId} respawned with {aircraftType}");
 
-            // For the local peer the state transition must succeed BEFORE we commit
-            // a new life or spawn. A stray/late Respawned that arrives after we've
-            // left the Respawning state (host return-to-lobby, mission end) would
-            // otherwise spawn an aircraft in the lobby/loading screen.
+            // The local phase and newer host life were checked before accepting this grant.
             if (peerId == _session.LocalPeerId && !HandleLocalRespawn(aircraftType))
             {
                 Log.Warning(Tag, "Ignoring Respawned for local peer: not in a respawnable state");
                 return;
             }
 
-            var player = _session.GetPlayer(peerId);
-            uint lifeId = player != null ? _session.BeginPlayerLife(peerId) : 0;
+            uint lifeId = packet.LifeId;
 
             // Adopt the respawn selection so every peer's player info matches
             // (clone spawning reads SelectedAircraft/SelectedLoadout from here)
@@ -350,7 +390,8 @@ namespace TCAMultiplayer.Game
                 return;
             }
 
-            var packet = new RespawnDeniedPacket { PeerId = peerId, Reason = reason };
+            var packet = new RespawnDeniedPacket { PeerId = peerId, Reason = reason,
+                SessionId = _session.SessionId, MatchId = _session.MatchId, LifeId = _session.GetPlayer(peerId)?.LifeId ?? 0 };
             var payload = PacketSerializer.SerializeRespawnDenied(packet);
             _connection.SendReliable(peerId, PacketSerializer.Serialize(PacketType.RespawnDenied, payload));
         }
@@ -370,6 +411,8 @@ namespace TCAMultiplayer.Game
                 return;
 
             var packet = PacketSerializer.DeserializeRespawnDenied(payload);
+            if (packet.SessionId == 0 || packet.SessionId != _session.SessionId || packet.MatchId != _session.MatchId
+                || packet.LifeId != _session.GetLocalPlayer()?.LifeId) return;
             if (packet.PeerId != _session.LocalPeerId)
                 return;
 
@@ -392,9 +435,6 @@ namespace TCAMultiplayer.Game
 
             Log.Info(Tag, $"Local respawn: entering Spawning ({aircraftType})");
 
-            // Broadcast AircraftChanged(52) so all peers know our aircraft
-            BroadcastAircraftChanged(aircraftType);
-
             // Spawning → InGame
             if (!_session.StateMachine.TryTransition(GameState.InGame))
             {
@@ -402,20 +442,6 @@ namespace TCAMultiplayer.Game
             }
 
             return true;
-        }
-
-        private void BroadcastAircraftChanged(string aircraftType)
-        {
-            var changedPacket = new AircraftChangedPacket
-            {
-                PlayerId = _session.LocalPeerId,
-                AircraftType = aircraftType,
-                IsAlive = true
-            };
-
-            var payload = PacketSerializer.SerializeAircraftChanged(changedPacket);
-            var frame = PacketSerializer.Serialize(PacketType.AircraftChanged, payload);
-            _connection.BroadcastReliable(frame);
         }
 
         // ── Remote respawn ──────────────────────────────────────────
@@ -443,6 +469,7 @@ namespace TCAMultiplayer.Game
             OnRespawnReady = null;
             OnSpectateOnlyDeath = null;
             OnCampaignReSortie = null;
+            IsLossConfirmed = null;
             OnPeerRespawned = null;
             OnRespawnDenied = null;
 

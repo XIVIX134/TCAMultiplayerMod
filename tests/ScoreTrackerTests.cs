@@ -11,6 +11,10 @@ namespace TCAMultiplayer.Tests
     [TestFixture]
     public class ScoreTrackerTests
     {
+        // Clients present host notifications in the kill feed; personal and team
+        // totals come only from canonical world score snapshots (WorldScoreSnapshotTests).
+        private const string ClientTotals = "Client totals are owned by world score snapshots";
+
         [OneTimeSetUp]
         public void GlobalSetup()
         {
@@ -19,244 +23,39 @@ namespace TCAMultiplayer.Tests
         }
 
         [Test]
-        public void HandleKillConfirm_DuplicateBeforeRespawn_CountsOnce()
+        public void ClientRejectsScoreEventFromAnotherClient()
         {
-            var session = new GameSession(isHost: true) { LocalPeerId = 1 };
-            var killer = session.AddPlayer(1, "Killer");
-            var victim = session.AddPlayer(2, "Victim");
-            killer.IsAlive = true;
-            victim.IsAlive = true;
-
-            var tracker = new ScoreTracker(session, new PacketRouter(), () => 123f);
-            int confirmedEvents = 0;
-            tracker.OnKillConfirmed += _ => confirmedEvents++;
-
-            var packet = new KillConfirmPacket
+            using (var session = new GameSession(false) { SessionId = 42, MatchId = 7, LocalPeerId = 2 })
             {
-                KillerId = 1,
-                VictimId = 2,
-                DeathSequence = 1,
-                WeaponName = "Collision"
-            };
-
-            tracker.HandleKillConfirm(packet);
-            tracker.HandleKillConfirm(packet);
-
-            Assert.AreEqual(1, killer.Kills);
-            Assert.AreEqual(1, victim.Deaths);
-            Assert.AreEqual(1, tracker.KillFeed.Count);
-            Assert.AreEqual(1, confirmedEvents);
-        }
-
-        [Test]
-        public void HandleKillConfirm_AfterRespawn_CountsNextDeath()
-        {
-            var session = new GameSession(isHost: true) { LocalPeerId = 1 };
-            var killer = session.AddPlayer(1, "Killer");
-            var victim = session.AddPlayer(2, "Victim");
-            killer.IsAlive = true;
-            victim.IsAlive = true;
-
-            var tracker = new ScoreTracker(session, new PacketRouter(), () => 123f);
-            var packet = new KillConfirmPacket
-            {
-                KillerId = 1,
-                VictimId = 2,
-                DeathSequence = 1,
-                WeaponName = "Collision"
-            };
-
-            tracker.HandleKillConfirm(packet);
-            victim.IsAlive = true;
-            packet.DeathSequence = 2;
-            tracker.HandleKillConfirm(packet);
-
-            Assert.AreEqual(2, killer.Kills);
-            Assert.AreEqual(2, victim.Deaths);
-            Assert.AreEqual(2, tracker.KillFeed.Count);
-        }
-
-        [Test]
-        public void HandleKillConfirm_SameSequenceAfterRespawn_Ignored()
-        {
-            var session = new GameSession(isHost: true) { LocalPeerId = 1 };
-            var killer = session.AddPlayer(1, "Killer");
-            var victim = session.AddPlayer(2, "Victim");
-            killer.IsAlive = true;
-            victim.IsAlive = true;
-
-            var tracker = new ScoreTracker(session, new PacketRouter(), () => 123f);
-            var packet = new KillConfirmPacket
-            {
-                KillerId = 1,
-                VictimId = 2,
-                DeathSequence = 7,
-                WeaponName = "Fire"
-            };
-
-            tracker.HandleKillConfirm(packet);
-            victim.IsAlive = true;
-            tracker.MarkPlayerRespawned(2);
-            tracker.HandleKillConfirm(packet);
-
-            Assert.AreEqual(1, killer.Kills);
-            Assert.AreEqual(1, victim.Deaths);
-            Assert.AreEqual(1, tracker.KillFeed.Count);
-        }
-
-        [Test]
-        public void HandleDeathConfirm_CountsDeathWithoutKill()
-        {
-            var session = new GameSession(isHost: true) { LocalPeerId = 1 };
-            var local = session.AddPlayer(1, "Pilot");
-            var remote = session.AddPlayer(2, "Other");
-            local.IsAlive = true;
-            remote.IsAlive = true;
-
-            var tracker = new ScoreTracker(session, new PacketRouter(), () => 123f);
-            int deathEvents = 0;
-            tracker.OnDeathConfirmed += _ => deathEvents++;
-
-            tracker.HandleDeathConfirm(new AircraftDestroyedPacket
-            {
-                VictimId = 1,
-                DeathSequence = 3,
-                Reason = "terrain/self"
-            });
-
-            Assert.AreEqual(0, local.Kills);
-            Assert.AreEqual(1, local.Deaths);
-            Assert.AreEqual(0, remote.Kills);
-            Assert.AreEqual(1, tracker.KillFeed.Count);
-            Assert.AreEqual(1, deathEvents);
-        }
-
-        [Test]
-        public void HandleDeathConfirm_DuplicateSequence_CountsOnce()
-        {
-            var session = new GameSession(isHost: true) { LocalPeerId = 1 };
-            var victim = session.AddPlayer(2, "Victim");
-            victim.IsAlive = true;
-
-            var tracker = new ScoreTracker(session, new PacketRouter(), () => 123f);
-            var packet = new AircraftDestroyedPacket
-            {
-                VictimId = 2,
-                DeathSequence = 4,
-                Reason = "terrain/self"
-            };
-
-            tracker.HandleDeathConfirm(packet);
-            victim.IsAlive = true;
-            tracker.MarkPlayerRespawned(2);
-            tracker.HandleDeathConfirm(packet);
-
-            Assert.AreEqual(1, victim.Deaths);
-            Assert.AreEqual(1, tracker.KillFeed.Count);
-        }
-
-        [Test]
-        public void HandleDeathConfirm_DifferentSequenceWhileStillDead_CountsOnce()
-        {
-            var session = new GameSession(isHost: true) { LocalPeerId = 1 };
-            var victim = session.AddPlayer(2, "Victim");
-            victim.IsAlive = true;
-
-            var tracker = new ScoreTracker(session, new PacketRouter(), () => 123f);
-
-            tracker.HandleDeathConfirm(new AircraftDestroyedPacket
-            {
-                VictimId = 2,
-                DeathSequence = 4,
-                Reason = "terrain/self"
-            });
-            tracker.HandleDeathConfirm(new AircraftDestroyedPacket
-            {
-                VictimId = 2,
-                DeathSequence = 5,
-                Reason = "terrain/self"
-            });
-
-            Assert.AreEqual(1, victim.Deaths);
-            Assert.AreEqual(1, tracker.KillFeed.Count);
-        }
-
-        [Test]
-        public void HandleKillConfirm_AfterUncreditedDeath_UpgradesWithoutExtraDeath()
-        {
-            var session = new GameSession(isHost: true) { LocalPeerId = 1 };
-            var killer = session.AddPlayer(1, "Killer");
-            var victim = session.AddPlayer(2, "Victim");
-            killer.IsAlive = true;
-            victim.IsAlive = true;
-
-            var tracker = new ScoreTracker(session, new PacketRouter(), () => 123f);
-
-            tracker.HandleDeathConfirm(new AircraftDestroyedPacket
-            {
-                VictimId = 2,
-                DeathSequence = 4,
-                Reason = "terrain/self"
-            });
-            tracker.HandleKillConfirm(new KillConfirmPacket
-            {
-                KillerId = 1,
-                VictimId = 2,
-                DeathSequence = 5,
-                WeaponName = "AIM-120B"
-            });
-
-            Assert.AreEqual(1, killer.Kills);
-            Assert.AreEqual(1, victim.Deaths);
-            Assert.AreEqual(1, tracker.KillFeed.Count);
-            Assert.AreEqual("Killer", tracker.KillFeed[0].KillerName);
-            Assert.AreEqual("AIM-120B", tracker.KillFeed[0].WeaponName);
-        }
-
-        [Test]
-        public void HandleKillConfirm_DifferentSequenceWhileStillDead_CountsOnce()
-        {
-            var session = new GameSession(isHost: true) { LocalPeerId = 1 };
-            var killer = session.AddPlayer(1, "Killer");
-            var victim = session.AddPlayer(2, "Victim");
-            killer.IsAlive = true;
-            victim.IsAlive = true;
-
-            var tracker = new ScoreTracker(session, new PacketRouter(), () => 123f);
-
-            tracker.HandleKillConfirm(new KillConfirmPacket
-            {
-                KillerId = 1,
-                VictimId = 2,
-                DeathSequence = 4,
-                WeaponName = "Fire"
-            });
-            tracker.HandleKillConfirm(new KillConfirmPacket
-            {
-                KillerId = 1,
-                VictimId = 2,
-                DeathSequence = 5,
-                WeaponName = "Fire"
-            });
-
-            Assert.AreEqual(1, killer.Kills);
-            Assert.AreEqual(1, victim.Deaths);
-            Assert.AreEqual(1, tracker.KillFeed.Count);
+                var killer = session.AddPlayer(1, "Host");
+                var victim = session.AddPlayer(2, "Victim");
+                victim.LifeId = 1; victim.IsAlive = true;
+                var router = new PacketRouter();
+                using (var tracker = new ScoreTracker(session, router, () => 1f))
+                {
+                    var forged = new ScoreEventPacket { SessionId = 42, MatchId = 7, VictimId = 2, KillerId = 1, LifeId = 1, WeaponName = "Gun", Reason = "test" };
+                    router.Route(3, PacketSerializer.Serialize(PacketType.ScoreEvent, PacketSerializer.SerializeScoreEvent(forged)));
+                    Assert.AreEqual(0, killer.Kills, "Only the host can publish score outcomes");
+                    Assert.AreEqual(0, victim.Deaths);
+                    Assert.IsTrue(victim.IsAlive);
+                }
+            }
         }
 
         [Test]
         public void HandleLocalDeathReport_HostRecordsAuthoritativeKill()
         {
-            var session = new GameSession(isHost: true) { LocalPeerId = 1 };
+            var session = new GameSession(isHost: true) { SessionId = 42, MatchId = 7, LocalPeerId = 1 };
             var killer = session.AddPlayer(1, "Killer");
             var victim = session.AddPlayer(2, "Victim");
+            Assert.IsTrue(session.ApplyHostLife(victim.PeerId, 12));
             killer.IsAlive = true;
             victim.IsAlive = true;
 
             var tracker = new ScoreTracker(session, new PacketRouter(), () => 123f);
 
             tracker.HandleLocalDeathReport(new DeathReportPacket
-            {
+            { SessionId = 42, MatchId = 7,
                 KillerId = 1,
                 VictimId = 2,
                 LifeId = 12,
@@ -272,14 +71,14 @@ namespace TCAMultiplayer.Tests
         [Test]
         public void HandleLocalDeathReport_UnknownVictim_Ignored()
         {
-            var session = new GameSession(isHost: true) { LocalPeerId = 1 };
+            var session = new GameSession(isHost: true) { SessionId = 42, MatchId = 7, LocalPeerId = 1 };
             var killer = session.AddPlayer(1, "Killer");
             killer.IsAlive = true;
 
             var tracker = new ScoreTracker(session, new PacketRouter(), () => 123f);
 
             tracker.HandleLocalDeathReport(new DeathReportPacket
-            {
+            { SessionId = 42, MatchId = 7,
                 KillerId = 1,
                 VictimId = 404,
                 LifeId = 12,
@@ -294,7 +93,7 @@ namespace TCAMultiplayer.Tests
         [Test]
         public void HandleLocalDeathReport_StaleLifeId_Ignored()
         {
-            var session = new GameSession(isHost: true) { LocalPeerId = 1 };
+            var session = new GameSession(isHost: true) { SessionId = 42, MatchId = 7, LocalPeerId = 1 };
             var killer = session.AddPlayer(1, "Killer");
             var victim = session.AddPlayer(2, "Victim");
             killer.IsAlive = true;
@@ -303,7 +102,7 @@ namespace TCAMultiplayer.Tests
             var tracker = new ScoreTracker(session, new PacketRouter(), () => 123f);
 
             tracker.HandleLocalDeathReport(new DeathReportPacket
-            {
+            { SessionId = 42, MatchId = 7,
                 KillerId = 1,
                 VictimId = 2,
                 LifeId = currentLife + 1,
@@ -319,9 +118,10 @@ namespace TCAMultiplayer.Tests
         [Test]
         public void HandleLocalDeathReport_DeadKillerStillGetsCredit()
         {
-            var session = new GameSession(isHost: true) { LocalPeerId = 1 };
+            var session = new GameSession(isHost: true) { SessionId = 42, MatchId = 7, LocalPeerId = 1 };
             var killer = session.AddPlayer(1, "Killer");
             var victim = session.AddPlayer(2, "Victim");
+            Assert.IsTrue(session.ApplyHostLife(victim.PeerId, 12));
             killer.IsAlive = false;
             killer.IsAwaitingRespawn = true;
             victim.IsAlive = true;
@@ -329,7 +129,7 @@ namespace TCAMultiplayer.Tests
             var tracker = new ScoreTracker(session, new PacketRouter(), () => 123f);
 
             tracker.HandleLocalDeathReport(new DeathReportPacket
-            {
+            { SessionId = 42, MatchId = 7,
                 KillerId = 1,
                 VictimId = 2,
                 LifeId = 12,
@@ -346,7 +146,7 @@ namespace TCAMultiplayer.Tests
         [Test]
         public void HandleLocalDeathReport_DuplicateLifeId_CountsOnce()
         {
-            var session = new GameSession(isHost: true) { LocalPeerId = 1 };
+            var session = new GameSession(isHost: true) { SessionId = 42, MatchId = 7, LocalPeerId = 1 };
             var killer = session.AddPlayer(1, "Killer");
             var victim = session.AddPlayer(2, "Victim");
             killer.IsAlive = true;
@@ -354,7 +154,7 @@ namespace TCAMultiplayer.Tests
 
             var tracker = new ScoreTracker(session, new PacketRouter(), () => 123f);
             var packet = new DeathReportPacket
-            {
+            { SessionId = 42, MatchId = 7,
                 KillerId = 1,
                 VictimId = 2,
                 LifeId = lifeId,
@@ -374,7 +174,7 @@ namespace TCAMultiplayer.Tests
         public void HandleLocalDeathReport_FriendlyKill_CountsUncreditedDeath()
         {
             var session = new GameSession(isHost: true)
-            {
+            { SessionId = 42, MatchId = 7,
                 LocalPeerId = 1,
                 GameMode = Core.MultiplayerGameMode.TeamDogfight
             };
@@ -388,7 +188,7 @@ namespace TCAMultiplayer.Tests
             var tracker = new ScoreTracker(session, new PacketRouter(), () => 123f);
 
             tracker.HandleLocalDeathReport(new DeathReportPacket
-            {
+            { SessionId = 42, MatchId = 7,
                 KillerId = 1,
                 VictimId = 2,
                 LifeId = lifeId,
@@ -406,7 +206,7 @@ namespace TCAMultiplayer.Tests
         [Test]
         public void HandleLocalDeathReport_SameLifeKillAfterUncreditedDeath_UpgradesWithoutExtraDeath()
         {
-            var session = new GameSession(isHost: true) { LocalPeerId = 1 };
+            var session = new GameSession(isHost: true) { SessionId = 42, MatchId = 7, LocalPeerId = 1 };
             var killer = session.AddPlayer(1, "Killer");
             var victim = session.AddPlayer(2, "Victim");
             killer.IsAlive = true;
@@ -415,14 +215,14 @@ namespace TCAMultiplayer.Tests
             var tracker = new ScoreTracker(session, new PacketRouter(), () => 123f);
 
             tracker.HandleLocalDeathReport(new DeathReportPacket
-            {
+            { SessionId = 42, MatchId = 7,
                 KillerId = 0,
                 VictimId = 2,
                 LifeId = lifeId,
                 Reason = "terrain/self"
             });
             tracker.HandleLocalDeathReport(new DeathReportPacket
-            {
+            { SessionId = 42, MatchId = 7,
                 KillerId = 1,
                 VictimId = 2,
                 LifeId = lifeId,
@@ -440,15 +240,16 @@ namespace TCAMultiplayer.Tests
         [Test]
         public void HandleScoreEvent_DuplicateLifeId_CountsOnce()
         {
-            var session = new GameSession(isHost: false) { LocalPeerId = 2 };
+            var session = new GameSession(isHost: false) { SessionId = 42, MatchId = 7, LocalPeerId = 2 };
             var killer = session.AddPlayer(1, "Killer");
             var victim = session.AddPlayer(2, "Victim");
+            Assert.IsTrue(session.ApplyHostLife(victim.PeerId, 12));
             killer.IsAlive = true;
             victim.IsAlive = true;
 
             var tracker = new ScoreTracker(session, new PacketRouter(), () => 123f);
             var packet = new ScoreEventPacket
-            {
+            { SessionId = 42, MatchId = 7,
                 KillerId = 1,
                 VictimId = 2,
                 LifeId = 12,
@@ -459,22 +260,23 @@ namespace TCAMultiplayer.Tests
             tracker.HandleScoreEvent(packet);
             tracker.HandleScoreEvent(packet);
 
-            Assert.AreEqual(1, killer.Kills);
-            Assert.AreEqual(1, victim.Deaths);
+            Assert.AreEqual(0, killer.Kills, ClientTotals);
+            Assert.AreEqual(0, victim.Deaths, ClientTotals);
             Assert.AreEqual(1, tracker.KillFeed.Count);
         }
 
         [Test]
         public void HandleScoreEvent_UnknownKiller_Ignored()
         {
-            var session = new GameSession(isHost: false) { LocalPeerId = 2 };
+            var session = new GameSession(isHost: false) { SessionId = 42, MatchId = 7, LocalPeerId = 2 };
             var victim = session.AddPlayer(2, "Victim");
+            Assert.IsTrue(session.ApplyHostLife(victim.PeerId, 12));
             victim.IsAlive = true;
 
             var tracker = new ScoreTracker(session, new PacketRouter(), () => 123f);
 
             tracker.HandleScoreEvent(new ScoreEventPacket
-            {
+            { SessionId = 42, MatchId = 7,
                 KillerId = 404,
                 VictimId = 2,
                 LifeId = 12,
@@ -490,12 +292,13 @@ namespace TCAMultiplayer.Tests
         public void HandleScoreEvent_FriendlyKill_CountsUncreditedDeath()
         {
             var session = new GameSession(isHost: false)
-            {
+            { SessionId = 42, MatchId = 7,
                 LocalPeerId = 2,
                 GameMode = Core.MultiplayerGameMode.TeamDogfight
             };
             var killer = session.AddPlayer(1, "Killer");
             var victim = session.AddPlayer(2, "Victim");
+            Assert.IsTrue(session.ApplyHostLife(victim.PeerId, 12));
             killer.Team = Core.MultiplayerTeam.Team2;
             victim.Team = Core.MultiplayerTeam.Team2;
             killer.IsAlive = true;
@@ -504,7 +307,7 @@ namespace TCAMultiplayer.Tests
             var tracker = new ScoreTracker(session, new PacketRouter(), () => 123f);
 
             tracker.HandleScoreEvent(new ScoreEventPacket
-            {
+            { SessionId = 42, MatchId = 7,
                 KillerId = 1,
                 VictimId = 2,
                 LifeId = 12,
@@ -513,7 +316,7 @@ namespace TCAMultiplayer.Tests
             });
 
             Assert.AreEqual(0, killer.Kills);
-            Assert.AreEqual(1, victim.Deaths);
+            Assert.AreEqual(0, victim.Deaths, ClientTotals);
             Assert.AreEqual(1, tracker.KillFeed.Count);
             Assert.IsFalse(tracker.KillFeed[0].HasKillCredit);
             Assert.AreEqual("friendly-fire", tracker.KillFeed[0].KillerName);
@@ -522,7 +325,7 @@ namespace TCAMultiplayer.Tests
         [Test]
         public void HandleLocalDeathReport_AfterAliveRespawnWithoutMark_NewLifeAccepted()
         {
-            var session = new GameSession(isHost: true) { LocalPeerId = 1 };
+            var session = new GameSession(isHost: true) { SessionId = 42, MatchId = 7, LocalPeerId = 1 };
             var killer = session.AddPlayer(1, "Killer");
             var victim = session.AddPlayer(2, "Victim");
             killer.IsAlive = true;
@@ -531,7 +334,7 @@ namespace TCAMultiplayer.Tests
             var tracker = new ScoreTracker(session, new PacketRouter(), () => 123f);
 
             tracker.HandleLocalDeathReport(new DeathReportPacket
-            {
+            { SessionId = 42, MatchId = 7,
                 KillerId = 1,
                 VictimId = 2,
                 LifeId = life1,
@@ -543,7 +346,7 @@ namespace TCAMultiplayer.Tests
             uint life2 = session.BeginPlayerLife(victim.PeerId);
 
             tracker.HandleLocalDeathReport(new DeathReportPacket
-            {
+            { SessionId = 42, MatchId = 7,
                 KillerId = 1,
                 VictimId = 2,
                 LifeId = life2,
@@ -559,7 +362,7 @@ namespace TCAMultiplayer.Tests
         [Test]
         public void HandleLocalDeathReport_StaleActiveDeathAfterUntrackedRespawn_NewLifeAccepted()
         {
-            var session = new GameSession(isHost: true) { LocalPeerId = 1 };
+            var session = new GameSession(isHost: true) { SessionId = 42, MatchId = 7, LocalPeerId = 1 };
             var killer = session.AddPlayer(1, "Killer");
             var victim = session.AddPlayer(2, "Victim");
             killer.IsAlive = true;
@@ -568,7 +371,7 @@ namespace TCAMultiplayer.Tests
             var tracker = new ScoreTracker(session, new PacketRouter(), () => 123f);
 
             tracker.HandleLocalDeathReport(new DeathReportPacket
-            {
+            { SessionId = 42, MatchId = 7,
                 KillerId = 1,
                 VictimId = 2,
                 LifeId = life1,
@@ -584,7 +387,7 @@ namespace TCAMultiplayer.Tests
             session.EndPlayerLife(victim.PeerId);
 
             tracker.HandleLocalDeathReport(new DeathReportPacket
-            {
+            { SessionId = 42, MatchId = 7,
                 KillerId = 1,
                 VictimId = 2,
                 LifeId = life2,
@@ -598,106 +401,9 @@ namespace TCAMultiplayer.Tests
         }
 
         [Test]
-        public void HandleLocalDeathReport_OlderLifeThanActiveDeath_Rejected()
-        {
-            var session = new GameSession(isHost: true) { LocalPeerId = 1 };
-            var killer = session.AddPlayer(1, "Killer");
-            var victim = session.AddPlayer(2, "Victim");
-            killer.IsAlive = true;
-            uint currentLife = 0;
-            for (int i = 0; i < 4; i++)
-                currentLife = session.BeginPlayerLife(victim.PeerId);
-
-            var tracker = new ScoreTracker(session, new PacketRouter(), () => 123f);
-
-            // Active death recorded with a newer sequence than the incoming report.
-            tracker.HandleDeathConfirm(new AircraftDestroyedPacket
-            {
-                VictimId = 2,
-                DeathSequence = currentLife + 1,
-                Reason = "terrain/self"
-            });
-            tracker.HandleLocalDeathReport(new DeathReportPacket
-            {
-                KillerId = 1,
-                VictimId = 2,
-                LifeId = currentLife,
-                WeaponName = "AIM-9L",
-                Reason = "killed"
-            });
-
-            Assert.AreEqual(0, killer.Kills);
-            Assert.AreEqual(1, victim.Deaths);
-            Assert.AreEqual(1, tracker.KillFeed.Count);
-        }
-
-        [Test]
-        public void HandleKillConfirm_UnknownVictim_DoesNotSeedActiveDeath()
-        {
-            var session = new GameSession(isHost: true) { LocalPeerId = 1 };
-            var killer = session.AddPlayer(1, "Killer");
-            killer.IsAlive = true;
-
-            var tracker = new ScoreTracker(session, new PacketRouter(), () => 123f);
-
-            tracker.HandleKillConfirm(new KillConfirmPacket
-            {
-                KillerId = 1,
-                VictimId = 404,
-                DeathSequence = 1,
-                WeaponName = "Fire"
-            });
-
-            // Victim registers afterwards while still dead; a real kill for the
-            // next sequence must not be swallowed by a ghost active-death entry.
-            var victim = session.AddPlayer(404, "Late");
-            victim.IsAlive = false;
-
-            tracker.HandleKillConfirm(new KillConfirmPacket
-            {
-                KillerId = 1,
-                VictimId = 404,
-                DeathSequence = 2,
-                WeaponName = "Fire"
-            });
-
-            Assert.AreEqual(2, killer.Kills);
-            Assert.AreEqual(1, victim.Deaths);
-            Assert.AreEqual(2, tracker.KillFeed.Count);
-        }
-
-        [Test]
-        public void HandleDeathConfirm_UnknownVictim_DoesNotSeedActiveDeath()
-        {
-            var session = new GameSession(isHost: true) { LocalPeerId = 1 };
-
-            var tracker = new ScoreTracker(session, new PacketRouter(), () => 123f);
-
-            tracker.HandleDeathConfirm(new AircraftDestroyedPacket
-            {
-                VictimId = 404,
-                DeathSequence = 1,
-                Reason = "terrain/self"
-            });
-
-            var victim = session.AddPlayer(404, "Late");
-            victim.IsAlive = false;
-
-            tracker.HandleDeathConfirm(new AircraftDestroyedPacket
-            {
-                VictimId = 404,
-                DeathSequence = 2,
-                Reason = "terrain/self"
-            });
-
-            Assert.AreEqual(1, victim.Deaths);
-            Assert.AreEqual(2, tracker.KillFeed.Count);
-        }
-
-        [Test]
         public void HandleScoreEvent_NewerLifeBeforeRespawnVisible_Accepted()
         {
-            var session = new GameSession(isHost: false) { LocalPeerId = 3 };
+            var session = new GameSession(isHost: false) { SessionId = 42, MatchId = 7, LocalPeerId = 3 };
             var killer = session.AddPlayer(1, "Killer");
             var victim = session.AddPlayer(2, "Victim");
             killer.IsAlive = true;
@@ -706,7 +412,7 @@ namespace TCAMultiplayer.Tests
             var tracker = new ScoreTracker(session, new PacketRouter(), () => 123f);
 
             tracker.HandleScoreEvent(new ScoreEventPacket
-            {
+            { SessionId = 42, MatchId = 7,
                 KillerId = 1,
                 VictimId = 2,
                 LifeId = life1,
@@ -721,7 +427,7 @@ namespace TCAMultiplayer.Tests
             session.EndPlayerLife(victim.PeerId);
 
             tracker.HandleScoreEvent(new ScoreEventPacket
-            {
+            { SessionId = 42, MatchId = 7,
                 KillerId = 1,
                 VictimId = 2,
                 LifeId = life2,
@@ -729,203 +435,15 @@ namespace TCAMultiplayer.Tests
                 Reason = "killed"
             });
 
-            Assert.AreEqual(2, killer.Kills);
-            Assert.AreEqual(2, victim.Deaths);
-            Assert.AreEqual(2, tracker.KillFeed.Count);
-        }
-
-        [Test]
-        public void HandleKillConfirm_NewerLifeBeforeRespawnVisible_Accepted()
-        {
-            var session = new GameSession(isHost: true) { LocalPeerId = 1 };
-            var killer = session.AddPlayer(1, "Killer");
-            var victim = session.AddPlayer(2, "Victim");
-            killer.IsAlive = true;
-            uint life1 = session.BeginPlayerLife(victim.PeerId);
-
-            var tracker = new ScoreTracker(session, new PacketRouter(), () => 123f);
-
-            tracker.HandleKillConfirm(new KillConfirmPacket
-            {
-                KillerId = 1,
-                VictimId = 2,
-                DeathSequence = life1,
-                WeaponName = "Fire"
-            });
-
-            // New life started but the respawn is not visible yet (victim is
-            // dead again); the stale life-1 ledger entry must not swallow it.
-            uint life2 = session.BeginPlayerLife(victim.PeerId);
-            session.EndPlayerLife(victim.PeerId);
-
-            tracker.HandleKillConfirm(new KillConfirmPacket
-            {
-                KillerId = 1,
-                VictimId = 2,
-                DeathSequence = life2,
-                WeaponName = "Fire"
-            });
-
-            Assert.AreEqual(2, killer.Kills);
-            Assert.AreEqual(2, victim.Deaths);
-            Assert.AreEqual(2, tracker.KillFeed.Count);
-        }
-
-        [Test]
-        public void HandleDeathConfirm_NewerLifeBeforeRespawnVisible_Accepted()
-        {
-            var session = new GameSession(isHost: true) { LocalPeerId = 1 };
-            var victim = session.AddPlayer(2, "Victim");
-            uint life1 = session.BeginPlayerLife(victim.PeerId);
-
-            var tracker = new ScoreTracker(session, new PacketRouter(), () => 123f);
-
-            tracker.HandleDeathConfirm(new AircraftDestroyedPacket
-            {
-                VictimId = 2,
-                DeathSequence = life1,
-                Reason = "terrain/self"
-            });
-
-            uint life2 = session.BeginPlayerLife(victim.PeerId);
-            session.EndPlayerLife(victim.PeerId);
-
-            tracker.HandleDeathConfirm(new AircraftDestroyedPacket
-            {
-                VictimId = 2,
-                DeathSequence = life2,
-                Reason = "terrain/self"
-            });
-
-            Assert.AreEqual(2, victim.Deaths);
-            Assert.AreEqual(2, tracker.KillFeed.Count);
-        }
-
-        [Test]
-        public void HandleKillConfirm_SwallowedNewerSequence_DoesNotPoisonRetransmit()
-        {
-            var session = new GameSession(isHost: true) { LocalPeerId = 1 };
-            var killer = session.AddPlayer(1, "Killer");
-            var victim = session.AddPlayer(2, "Victim");
-            killer.IsAlive = true;
-            uint life1 = session.BeginPlayerLife(victim.PeerId);
-
-            var tracker = new ScoreTracker(session, new PacketRouter(), () => 123f);
-
-            tracker.HandleKillConfirm(new KillConfirmPacket
-            {
-                KillerId = 1,
-                VictimId = 2,
-                DeathSequence = life1,
-                WeaponName = "Fire"
-            });
-
-            // Early confirm for the next life arrives while the victim is
-            // still dead and the session has not seen life 2 begin yet: it is
-            // swallowed, but must not poison the retransmit below.
-            var nextLifeConfirm = new KillConfirmPacket
-            {
-                KillerId = 1,
-                VictimId = 2,
-                DeathSequence = life1 + 1,
-                WeaponName = "Fire"
-            };
-            tracker.HandleKillConfirm(nextLifeConfirm);
-            Assert.AreEqual(1, killer.Kills);
-
-            uint life2 = session.BeginPlayerLife(victim.PeerId);
-            session.EndPlayerLife(victim.PeerId);
-            Assert.AreEqual(life1 + 1, life2);
-
-            tracker.HandleKillConfirm(nextLifeConfirm);
-
-            Assert.AreEqual(2, killer.Kills);
-            Assert.AreEqual(2, victim.Deaths);
-            Assert.AreEqual(2, tracker.KillFeed.Count);
-        }
-
-        [Test]
-        public void HandleDeathConfirm_SwallowedNewerSequence_DoesNotPoisonRetransmit()
-        {
-            var session = new GameSession(isHost: true) { LocalPeerId = 1 };
-            var victim = session.AddPlayer(2, "Victim");
-            uint life1 = session.BeginPlayerLife(victim.PeerId);
-
-            var tracker = new ScoreTracker(session, new PacketRouter(), () => 123f);
-
-            tracker.HandleDeathConfirm(new AircraftDestroyedPacket
-            {
-                VictimId = 2,
-                DeathSequence = life1,
-                Reason = "terrain/self"
-            });
-
-            var nextLifeConfirm = new AircraftDestroyedPacket
-            {
-                VictimId = 2,
-                DeathSequence = life1 + 1,
-                Reason = "terrain/self"
-            };
-            tracker.HandleDeathConfirm(nextLifeConfirm);
-            Assert.AreEqual(1, victim.Deaths);
-
-            uint life2 = session.BeginPlayerLife(victim.PeerId);
-            session.EndPlayerLife(victim.PeerId);
-            Assert.AreEqual(life1 + 1, life2);
-
-            tracker.HandleDeathConfirm(nextLifeConfirm);
-
-            Assert.AreEqual(2, victim.Deaths);
-            Assert.AreEqual(2, tracker.KillFeed.Count);
-        }
-
-        [Test]
-        public void HandleKillConfirm_OlderLifeDuplicate_StillRejected()
-        {
-            var session = new GameSession(isHost: true) { LocalPeerId = 1 };
-            var killer = session.AddPlayer(1, "Killer");
-            var victim = session.AddPlayer(2, "Victim");
-            killer.IsAlive = true;
-            uint life1 = session.BeginPlayerLife(victim.PeerId);
-
-            var tracker = new ScoreTracker(session, new PacketRouter(), () => 123f);
-
-            var life1Confirm = new KillConfirmPacket
-            {
-                KillerId = 1,
-                VictimId = 2,
-                DeathSequence = life1,
-                WeaponName = "Fire"
-            };
-            tracker.HandleKillConfirm(life1Confirm);
-
-            uint life2 = session.BeginPlayerLife(victim.PeerId);
-            tracker.HandleKillConfirm(new KillConfirmPacket
-            {
-                KillerId = 1,
-                VictimId = 2,
-                DeathSequence = life2,
-                WeaponName = "Fire"
-            });
-            Assert.AreEqual(2, killer.Kills);
-
-            // Stale retransmit of the older life while still dead.
-            tracker.HandleKillConfirm(life1Confirm);
-            Assert.AreEqual(2, killer.Kills);
-
-            // And again after the respawn is visible.
-            session.BeginPlayerLife(victim.PeerId);
-            tracker.HandleKillConfirm(life1Confirm);
-
-            Assert.AreEqual(2, killer.Kills);
-            Assert.AreEqual(2, victim.Deaths);
+            Assert.AreEqual(0, killer.Kills, ClientTotals);
+            Assert.AreEqual(0, victim.Deaths, ClientTotals);
             Assert.AreEqual(2, tracker.KillFeed.Count);
         }
 
         [Test]
         public void HandleScoreEvent_OlderLifeDuplicate_StillRejected()
         {
-            var session = new GameSession(isHost: false) { LocalPeerId = 3 };
+            var session = new GameSession(isHost: false) { SessionId = 42, MatchId = 7, LocalPeerId = 3 };
             var killer = session.AddPlayer(1, "Killer");
             var victim = session.AddPlayer(2, "Victim");
             killer.IsAlive = true;
@@ -934,7 +452,7 @@ namespace TCAMultiplayer.Tests
             var tracker = new ScoreTracker(session, new PacketRouter(), () => 123f);
 
             var life1Event = new ScoreEventPacket
-            {
+            { SessionId = 42, MatchId = 7,
                 KillerId = 1,
                 VictimId = 2,
                 LifeId = life1,
@@ -945,48 +463,49 @@ namespace TCAMultiplayer.Tests
 
             uint life2 = session.BeginPlayerLife(victim.PeerId);
             tracker.HandleScoreEvent(new ScoreEventPacket
-            {
+            { SessionId = 42, MatchId = 7,
                 KillerId = 1,
                 VictimId = 2,
                 LifeId = life2,
                 WeaponName = "AIM-9L",
                 Reason = "killed"
             });
-            Assert.AreEqual(2, killer.Kills);
+            Assert.AreEqual(0, killer.Kills, ClientTotals);
 
             // Stale retransmit of the older life while still dead.
             tracker.HandleScoreEvent(life1Event);
-            Assert.AreEqual(2, killer.Kills);
+            Assert.AreEqual(0, killer.Kills, ClientTotals);
 
             // And again after the respawn is visible.
             session.BeginPlayerLife(victim.PeerId);
             tracker.HandleScoreEvent(life1Event);
 
-            Assert.AreEqual(2, killer.Kills);
-            Assert.AreEqual(2, victim.Deaths);
+            Assert.AreEqual(0, killer.Kills, ClientTotals);
+            Assert.AreEqual(0, victim.Deaths, ClientTotals);
             Assert.AreEqual(2, tracker.KillFeed.Count);
         }
 
         [Test]
         public void HandleScoreEvent_ContradictoryKillAfterUncreditedDeath_Ignored()
         {
-            var session = new GameSession(isHost: false) { LocalPeerId = 2 };
+            var session = new GameSession(isHost: false) { SessionId = 42, MatchId = 7, LocalPeerId = 2 };
             var killer = session.AddPlayer(1, "Killer");
             var victim = session.AddPlayer(2, "Victim");
+            Assert.IsTrue(session.ApplyHostLife(victim.PeerId, 12));
             killer.IsAlive = true;
             victim.IsAlive = true;
 
             var tracker = new ScoreTracker(session, new PacketRouter(), () => 123f);
 
             tracker.HandleScoreEvent(new ScoreEventPacket
-            {
+            { SessionId = 42, MatchId = 7,
                 KillerId = 0,
                 VictimId = 2,
                 LifeId = 12,
                 Reason = "terrain/self"
             });
             tracker.HandleScoreEvent(new ScoreEventPacket
-            {
+            { SessionId = 42, MatchId = 7,
                 KillerId = 1,
                 VictimId = 2,
                 LifeId = 13,
@@ -995,7 +514,7 @@ namespace TCAMultiplayer.Tests
             });
 
             Assert.AreEqual(0, killer.Kills);
-            Assert.AreEqual(1, victim.Deaths);
+            Assert.AreEqual(0, victim.Deaths, ClientTotals);
             Assert.AreEqual(1, tracker.KillFeed.Count);
             Assert.IsFalse(tracker.KillFeed[0].HasKillCredit);
         }
@@ -1005,7 +524,7 @@ namespace TCAMultiplayer.Tests
         [Test]
         public void HandleLocalDeathReport_Ejection_EndsLifeWithoutCountingDeath()
         {
-            var session = new GameSession(isHost: true) { LocalPeerId = 1 };
+            var session = new GameSession(isHost: true) { SessionId = 42, MatchId = 7, LocalPeerId = 1 };
             var host = session.AddPlayer(1, "Host");
             var victim = session.AddPlayer(2, "Ejector");
             host.IsAlive = true;
@@ -1019,7 +538,7 @@ namespace TCAMultiplayer.Tests
             tracker.OnKillConfirmed += _ => killEvents++;
 
             tracker.HandleLocalDeathReport(new DeathReportPacket
-            {
+            { SessionId = 42, MatchId = 7,
                 KillerId = 0,
                 VictimId = 2,
                 LifeId = lifeId,
@@ -1049,14 +568,14 @@ namespace TCAMultiplayer.Tests
         [Test]
         public void HandleLocalDeathReport_Ejection_DuplicateLifeIgnored()
         {
-            var session = new GameSession(isHost: true) { LocalPeerId = 1 };
+            var session = new GameSession(isHost: true) { SessionId = 42, MatchId = 7, LocalPeerId = 1 };
             session.AddPlayer(1, "Host").IsAlive = true;
             var victim = session.AddPlayer(2, "Ejector");
             uint lifeId = session.BeginPlayerLife(victim.PeerId);
 
             var tracker = new ScoreTracker(session, new PacketRouter(), () => 123f);
             var packet = new DeathReportPacket
-            {
+            { SessionId = 42, MatchId = 7,
                 KillerId = 0,
                 VictimId = 2,
                 LifeId = lifeId,
@@ -1075,7 +594,7 @@ namespace TCAMultiplayer.Tests
         [Test]
         public void HandleScoreEvent_Ejection_ClientEndsLifeWithoutCountingDeath()
         {
-            var session = new GameSession(isHost: false) { LocalPeerId = 3 };
+            var session = new GameSession(isHost: false) { SessionId = 42, MatchId = 7, LocalPeerId = 3 };
             var victim = session.AddPlayer(2, "Ejector");
             session.AddPlayer(3, "Watcher").IsAlive = true;
             uint lifeId = session.BeginPlayerLife(victim.PeerId);
@@ -1083,7 +602,7 @@ namespace TCAMultiplayer.Tests
             var tracker = new ScoreTracker(session, new PacketRouter(), () => 123f);
 
             tracker.HandleScoreEvent(new ScoreEventPacket
-            {
+            { SessionId = 42, MatchId = 7,
                 KillerId = 0,
                 VictimId = 2,
                 LifeId = lifeId,
@@ -1101,7 +620,7 @@ namespace TCAMultiplayer.Tests
         [Test]
         public void HandleLocalDeathReport_EjectionThenNextLifeDeath_CountsOnlyRealDeath()
         {
-            var session = new GameSession(isHost: true) { LocalPeerId = 1 };
+            var session = new GameSession(isHost: true) { SessionId = 42, MatchId = 7, LocalPeerId = 1 };
             var killer = session.AddPlayer(1, "Killer");
             var victim = session.AddPlayer(2, "Victim");
             killer.IsAlive = true;
@@ -1110,7 +629,7 @@ namespace TCAMultiplayer.Tests
             var tracker = new ScoreTracker(session, new PacketRouter(), () => 123f);
 
             tracker.HandleLocalDeathReport(new DeathReportPacket
-            {
+            { SessionId = 42, MatchId = 7,
                 KillerId = 0,
                 VictimId = 2,
                 LifeId = life1,
@@ -1118,10 +637,10 @@ namespace TCAMultiplayer.Tests
                 Reason = DeathReportPacket.ReasonEjected
             });
 
+            uint life2 = session.BeginPlayerLife(victim.PeerId);
             tracker.MarkPlayerRespawned(victim.PeerId);
-            uint life2 = victim.LifeId;
             tracker.HandleLocalDeathReport(new DeathReportPacket
-            {
+            { SessionId = 42, MatchId = 7,
                 KillerId = 1,
                 VictimId = 2,
                 LifeId = life2,
@@ -1139,7 +658,7 @@ namespace TCAMultiplayer.Tests
         [Test]
         public void RecordCampaignEntityKill_Host_CreditsKillerAndAddsFeedEntry()
         {
-            var session = new GameSession(isHost: true) { LocalPeerId = 1 };
+            var session = new GameSession(isHost: true) { SessionId = 42, MatchId = 7, LocalPeerId = 1 };
             var killer = session.AddPlayer(1, "Killer");
             killer.IsAlive = true;
 
@@ -1188,7 +707,7 @@ namespace TCAMultiplayer.Tests
                 clientConnection.JoinSession("127.0.0.1", 7777);
                 Pump(network, hostConnection, clientConnection, frames: 5);
 
-                var session = new GameSession(isHost: true) { LocalPeerId = 1 };
+                var session = new GameSession(isHost: true) { SessionId = 42, MatchId = 7, LocalPeerId = 1 };
                 var killer = session.AddPlayer(1, "Killer");
                 killer.IsAlive = true;
 
@@ -1221,7 +740,7 @@ namespace TCAMultiplayer.Tests
         [Test]
         public void RecordCampaignEntityKill_DuplicateEntityId_NotDoubleCredited()
         {
-            var session = new GameSession(isHost: true) { LocalPeerId = 1 };
+            var session = new GameSession(isHost: true) { SessionId = 42, MatchId = 7, LocalPeerId = 1 };
             var killer = session.AddPlayer(1, "Killer");
             killer.IsAlive = true;
 
@@ -1237,7 +756,7 @@ namespace TCAMultiplayer.Tests
         [Test]
         public void RecordCampaignEntityKill_ZeroKillerOrEntity_Rejected()
         {
-            var session = new GameSession(isHost: true) { LocalPeerId = 1 };
+            var session = new GameSession(isHost: true) { SessionId = 42, MatchId = 7, LocalPeerId = 1 };
             var killer = session.AddPlayer(1, "Killer");
             killer.IsAlive = true;
 
@@ -1257,7 +776,7 @@ namespace TCAMultiplayer.Tests
         [Test]
         public void RecordCampaignEntityKill_UnknownKiller_ConsumesEntityWithoutCredit()
         {
-            var session = new GameSession(isHost: true) { LocalPeerId = 1 };
+            var session = new GameSession(isHost: true) { SessionId = 42, MatchId = 7, LocalPeerId = 1 };
             var known = session.AddPlayer(1, "Known");
             known.IsAlive = true;
 
@@ -1292,13 +811,13 @@ namespace TCAMultiplayer.Tests
                 int hostReceivedScoreEvents = 0;
                 hostConnection.Router.Register(PacketType.ScoreEvent, (_, __) => hostReceivedScoreEvents++);
 
-                var clientSession = new GameSession(isHost: false) { LocalPeerId = 2 };
+                var clientSession = new GameSession(isHost: false) { SessionId = 42, MatchId = 7, LocalPeerId = 2 };
                 var killer = clientSession.AddPlayer(1, "HostPilot");
                 killer.IsAlive = true;
 
                 var tracker = new ScoreTracker(clientSession, new PacketRouter(), () => 123f, clientConnection);
                 tracker.HandleScoreEvent(new ScoreEventPacket
-                {
+                { SessionId = 42, MatchId = 7,
                     VictimId = ScoreEventPacket.CampaignVictimSentinelId,
                     KillerId = 1,
                     LifeId = 42,
@@ -1307,7 +826,7 @@ namespace TCAMultiplayer.Tests
                 });
                 Pump(network, hostConnection, clientConnection, frames: 5);
 
-                Assert.AreEqual(1, killer.Kills);
+                Assert.AreEqual(0, killer.Kills, ClientTotals);
                 Assert.AreEqual(0, killer.Deaths);
                 Assert.AreEqual(1, tracker.KillFeed.Count);
                 Assert.AreEqual("SA-8 Gecko", tracker.KillFeed[0].VictimName);
@@ -1319,7 +838,7 @@ namespace TCAMultiplayer.Tests
         public void HandleScoreEventRaw_CampaignSentinel_OnHost_IgnoredFromClient()
         {
             var router = new PacketRouter();
-            var session = new GameSession(isHost: true) { LocalPeerId = 1 };
+            var session = new GameSession(isHost: true) { SessionId = 42, MatchId = 7, LocalPeerId = 1 };
             var killer = session.AddPlayer(1, "HostPilot");
             killer.IsAlive = true;
 
@@ -1328,7 +847,7 @@ namespace TCAMultiplayer.Tests
             tracker.OnCampaignKillRecorded += _ => campaignEvents++;
 
             var packet = new ScoreEventPacket
-            {
+            { SessionId = 42, MatchId = 7,
                 VictimId = ScoreEventPacket.CampaignVictimSentinelId,
                 KillerId = 1,
                 LifeId = 42,
@@ -1346,13 +865,13 @@ namespace TCAMultiplayer.Tests
         [Test]
         public void HandleScoreEvent_DuplicateCampaignSentinel_Ignored()
         {
-            var session = new GameSession(isHost: false) { LocalPeerId = 2 };
+            var session = new GameSession(isHost: false) { SessionId = 42, MatchId = 7, LocalPeerId = 2 };
             var killer = session.AddPlayer(1, "HostPilot");
             killer.IsAlive = true;
 
             var tracker = new ScoreTracker(session, new PacketRouter(), () => 123f);
             var packet = new ScoreEventPacket
-            {
+            { SessionId = 42, MatchId = 7,
                 VictimId = ScoreEventPacket.CampaignVictimSentinelId,
                 KillerId = 1,
                 LifeId = 42,
@@ -1363,14 +882,14 @@ namespace TCAMultiplayer.Tests
             tracker.HandleScoreEvent(packet);
             tracker.HandleScoreEvent(packet);
 
-            Assert.AreEqual(1, killer.Kills);
+            Assert.AreEqual(0, killer.Kills, ClientTotals);
             Assert.AreEqual(1, tracker.KillFeed.Count);
         }
 
         [Test]
         public void CampaignKill_EntityIdDoesNotCollideWithPlayerLifeId()
         {
-            var session = new GameSession(isHost: true) { LocalPeerId = 1 };
+            var session = new GameSession(isHost: true) { SessionId = 42, MatchId = 7, LocalPeerId = 1 };
             var killer = session.AddPlayer(1, "Killer");
             var victim = session.AddPlayer(2, "Victim");
             killer.IsAlive = true;
@@ -1381,7 +900,7 @@ namespace TCAMultiplayer.Tests
 
             Assert.IsTrue(tracker.RecordCampaignEntityKill(1, 42, "Tank", "AGM-65", 3));
             tracker.HandleScoreEvent(new ScoreEventPacket
-            {
+            { SessionId = 42, MatchId = 7,
                 VictimId = 2,
                 KillerId = 1,
                 LifeId = 42,
@@ -1399,7 +918,7 @@ namespace TCAMultiplayer.Tests
         [Test]
         public void ResetScores_ClearsCampaignKillDedupe()
         {
-            var session = new GameSession(isHost: true) { LocalPeerId = 1 };
+            var session = new GameSession(isHost: true) { SessionId = 42, MatchId = 7, LocalPeerId = 1 };
             var killer = session.AddPlayer(1, "Killer");
             killer.IsAlive = true;
 
@@ -1419,7 +938,7 @@ namespace TCAMultiplayer.Tests
         [Test]
         public void ResetCampaignKillDedupe_ReopensEntityWithoutClearingScores()
         {
-            var session = new GameSession(isHost: true) { LocalPeerId = 1 };
+            var session = new GameSession(isHost: true) { SessionId = 42, MatchId = 7, LocalPeerId = 1 };
             var killer = session.AddPlayer(1, "Killer");
             killer.IsAlive = true;
 
@@ -1449,12 +968,12 @@ namespace TCAMultiplayer.Tests
                 clientConnection.JoinSession("127.0.0.1", 7777);
                 Pump(network, hostConnection, clientConnection, frames: 5);
 
-                var hostSession = new GameSession(isHost: true) { LocalPeerId = 1 };
+                var hostSession = new GameSession(isHost: true) { SessionId = 42, MatchId = 7, LocalPeerId = 1 };
                 var hostKiller = hostSession.AddPlayer(1, "Killer");
                 hostKiller.IsAlive = true;
                 var hostTracker = new ScoreTracker(hostSession, new PacketRouter(), () => 123f, hostConnection);
 
-                var clientSession = new GameSession(isHost: false) { LocalPeerId = 2 };
+                var clientSession = new GameSession(isHost: false) { SessionId = 42, MatchId = 7, LocalPeerId = 2 };
                 var clientKillerView = clientSession.AddPlayer(1, "Killer");
                 clientKillerView.IsAlive = true;
                 // Client tracker listens on the client connection's live router,
@@ -1468,7 +987,7 @@ namespace TCAMultiplayer.Tests
                 Assert.IsTrue(hostTracker.RecordCampaignEntityKill(1, 42, "SA-8 Gecko", "AGM-65", 12));
                 Pump(network, hostConnection, clientConnection, frames: 5);
 
-                Assert.AreEqual(1, clientKillerView.Kills);
+                Assert.AreEqual(0, clientKillerView.Kills, ClientTotals);
                 Assert.AreEqual(0, clientKillerView.Deaths);
                 Assert.AreEqual(1, clientEvents);
                 Assert.AreEqual(1UL, clientEvent.KillerId);
@@ -1484,7 +1003,7 @@ namespace TCAMultiplayer.Tests
         public void HandleLocalDeathReport_CampaignPvEFriendlyKill_CountsUncreditedDeath()
         {
             var session = new GameSession(isHost: true)
-            {
+            { SessionId = 42, MatchId = 7,
                 LocalPeerId = 1,
                 GameMode = Core.MultiplayerGameMode.CampaignPvE
             };
@@ -1498,7 +1017,7 @@ namespace TCAMultiplayer.Tests
             var tracker = new ScoreTracker(session, new PacketRouter(), () => 123f);
 
             tracker.HandleLocalDeathReport(new DeathReportPacket
-            {
+            { SessionId = 42, MatchId = 7,
                 KillerId = 1,
                 VictimId = 2,
                 LifeId = lifeId,
@@ -1518,7 +1037,7 @@ namespace TCAMultiplayer.Tests
         public void GetTeamKills_CreditedPlayerKill_IncrementsKillerTeamOnly()
         {
             var session = new GameSession(isHost: true)
-            {
+            { SessionId = 42, MatchId = 7,
                 LocalPeerId = 1,
                 GameMode = Core.MultiplayerGameMode.TeamDogfight
             };
@@ -1532,7 +1051,7 @@ namespace TCAMultiplayer.Tests
             var tracker = new ScoreTracker(session, new PacketRouter(), () => 123f);
 
             tracker.HandleLocalDeathReport(new DeathReportPacket
-            {
+            { SessionId = 42, MatchId = 7,
                 KillerId = 1,
                 VictimId = 2,
                 LifeId = lifeId,
@@ -1546,10 +1065,10 @@ namespace TCAMultiplayer.Tests
         }
 
         [Test]
-        public void GetTeamKills_DuplicateKillConfirm_CountsOnce()
+        public void GetTeamKills_DuplicateDeathReport_CountsOnce()
         {
             var session = new GameSession(isHost: true)
-            {
+            { SessionId = 42, MatchId = 7,
                 LocalPeerId = 1,
                 GameMode = Core.MultiplayerGameMode.TeamDogfight
             };
@@ -1558,19 +1077,20 @@ namespace TCAMultiplayer.Tests
             killer.Team = Core.MultiplayerTeam.Team1;
             victim.Team = Core.MultiplayerTeam.Team2;
             killer.IsAlive = true;
-            victim.IsAlive = true;
+            uint lifeId = session.BeginPlayerLife(victim.PeerId);
 
             var tracker = new ScoreTracker(session, new PacketRouter(), () => 123f);
-            var packet = new KillConfirmPacket
-            {
+            var packet = new DeathReportPacket
+            { SessionId = 42, MatchId = 7,
                 KillerId = 1,
                 VictimId = 2,
-                DeathSequence = 1,
-                WeaponName = "Guns"
+                LifeId = lifeId,
+                WeaponName = "Guns",
+                Reason = "killed"
             };
 
-            tracker.HandleKillConfirm(packet);
-            tracker.HandleKillConfirm(packet);
+            tracker.HandleLocalDeathReport(packet);
+            tracker.HandleLocalDeathReport(packet);
 
             Assert.AreEqual(1, killer.Kills);
             Assert.AreEqual(1, tracker.GetTeamKills(Core.MultiplayerTeam.Team1));
@@ -1580,7 +1100,7 @@ namespace TCAMultiplayer.Tests
         public void GetTeamKills_CampaignEntityKill_IncrementsAndDedupes()
         {
             var session = new GameSession(isHost: true)
-            {
+            { SessionId = 42, MatchId = 7,
                 LocalPeerId = 1,
                 GameMode = Core.MultiplayerGameMode.CampaignPvE
             };
@@ -1600,7 +1120,7 @@ namespace TCAMultiplayer.Tests
         [Test]
         public void GetTeamKills_NoTeam_NotIncremented()
         {
-            var session = new GameSession(isHost: true) { LocalPeerId = 1 };
+            var session = new GameSession(isHost: true) { SessionId = 42, MatchId = 7, LocalPeerId = 1 };
             var killer = session.AddPlayer(1, "Killer");
             killer.IsAlive = true;
 
@@ -1617,7 +1137,7 @@ namespace TCAMultiplayer.Tests
         public void GetTeamKills_PersistsAfterKillerLeaves()
         {
             var session = new GameSession(isHost: true)
-            {
+            { SessionId = 42, MatchId = 7,
                 LocalPeerId = 1,
                 GameMode = Core.MultiplayerGameMode.TeamDogfight
             };
@@ -1633,7 +1153,7 @@ namespace TCAMultiplayer.Tests
             var tracker = new ScoreTracker(session, new PacketRouter(), () => 123f);
 
             tracker.HandleLocalDeathReport(new DeathReportPacket
-            {
+            { SessionId = 42, MatchId = 7,
                 KillerId = 2,
                 VictimId = 3,
                 LifeId = lifeId,
@@ -1651,7 +1171,7 @@ namespace TCAMultiplayer.Tests
         public void ResetScores_ClearsTeamKills()
         {
             var session = new GameSession(isHost: true)
-            {
+            { SessionId = 42, MatchId = 7,
                 LocalPeerId = 1,
                 GameMode = Core.MultiplayerGameMode.CampaignPvE
             };
@@ -1673,7 +1193,7 @@ namespace TCAMultiplayer.Tests
         public void ResetCampaignKillDedupe_KeepsTeamKills()
         {
             var session = new GameSession(isHost: true)
-            {
+            { SessionId = 42, MatchId = 7,
                 LocalPeerId = 1,
                 GameMode = Core.MultiplayerGameMode.CampaignPvE
             };
@@ -1704,7 +1224,7 @@ namespace TCAMultiplayer.Tests
         }
 
         [Test]
-        public void TeamKills_PlayerKill_HostBroadcast_ConvergesOnClient_EndToEnd()
+        public void TeamKills_PlayerKill_HostBroadcast_LeavesClientTotalsToWorldSnapshot_EndToEnd()
         {
             var network = new FakeNetworkHarness();
             var hostTransport = network.CreateHost(1);
@@ -1718,7 +1238,7 @@ namespace TCAMultiplayer.Tests
                 Pump(network, hostConnection, clientConnection, frames: 5);
 
                 var hostSession = new GameSession(isHost: true)
-                {
+                { SessionId = 42, MatchId = 7,
                     LocalPeerId = 1,
                     GameMode = Core.MultiplayerGameMode.TeamDogfight
                 };
@@ -1731,7 +1251,7 @@ namespace TCAMultiplayer.Tests
                 var hostTracker = new ScoreTracker(hostSession, new PacketRouter(), () => 123f, hostConnection);
 
                 var clientSession = new GameSession(isHost: false)
-                {
+                { SessionId = 42, MatchId = 7,
                     LocalPeerId = 2,
                     GameMode = Core.MultiplayerGameMode.TeamDogfight
                 };
@@ -1740,10 +1260,11 @@ namespace TCAMultiplayer.Tests
                 clientKillerView.Team = Core.MultiplayerTeam.Team1;
                 clientVictimView.Team = Core.MultiplayerTeam.Team2;
                 clientKillerView.IsAlive = true;
+                Assert.IsTrue(clientSession.ApplyHostLife(clientVictimView.PeerId, lifeId));
                 var clientTracker = new ScoreTracker(clientSession, clientConnection.Router, () => 123f, clientConnection);
 
                 hostTracker.HandleLocalDeathReport(new DeathReportPacket
-                {
+                { SessionId = 42, MatchId = 7,
                     KillerId = 1,
                     VictimId = 2,
                     LifeId = lifeId,
@@ -1753,15 +1274,15 @@ namespace TCAMultiplayer.Tests
                 Pump(network, hostConnection, clientConnection, frames: 5);
 
                 Assert.AreEqual(1, hostTracker.GetTeamKills(Core.MultiplayerTeam.Team1));
-                Assert.AreEqual(1, clientTracker.GetTeamKills(Core.MultiplayerTeam.Team1));
+                Assert.AreEqual(0, clientTracker.GetTeamKills(Core.MultiplayerTeam.Team1), ClientTotals);
                 Assert.AreEqual(0, hostTracker.GetTeamKills(Core.MultiplayerTeam.Team2));
                 Assert.AreEqual(0, clientTracker.GetTeamKills(Core.MultiplayerTeam.Team2));
-                Assert.AreEqual(1, clientKillerView.Kills);
+                Assert.AreEqual(0, clientKillerView.Kills, ClientTotals);
             }
         }
 
         [Test]
-        public void TeamKills_CampaignSentinel_HostBroadcast_ConvergesOnClient_EndToEnd()
+        public void TeamKills_CampaignSentinel_HostBroadcast_LeavesClientTotalsToWorldSnapshot_EndToEnd()
         {
             var network = new FakeNetworkHarness();
             var hostTransport = network.CreateHost(1);
@@ -1775,7 +1296,7 @@ namespace TCAMultiplayer.Tests
                 Pump(network, hostConnection, clientConnection, frames: 5);
 
                 var hostSession = new GameSession(isHost: true)
-                {
+                { SessionId = 42, MatchId = 7,
                     LocalPeerId = 1,
                     GameMode = Core.MultiplayerGameMode.CampaignPvE
                 };
@@ -1785,7 +1306,7 @@ namespace TCAMultiplayer.Tests
                 var hostTracker = new ScoreTracker(hostSession, new PacketRouter(), () => 123f, hostConnection);
 
                 var clientSession = new GameSession(isHost: false)
-                {
+                { SessionId = 42, MatchId = 7,
                     LocalPeerId = 2,
                     GameMode = Core.MultiplayerGameMode.CampaignPvE
                 };
@@ -1798,7 +1319,7 @@ namespace TCAMultiplayer.Tests
                 Pump(network, hostConnection, clientConnection, frames: 5);
 
                 Assert.AreEqual(1, hostTracker.GetTeamKills(Core.MultiplayerTeam.Team1));
-                Assert.AreEqual(1, clientTracker.GetTeamKills(Core.MultiplayerTeam.Team1));
+                Assert.AreEqual(0, clientTracker.GetTeamKills(Core.MultiplayerTeam.Team1), ClientTotals);
             }
         }
 

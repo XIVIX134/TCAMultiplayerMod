@@ -1,0 +1,36 @@
+<Project>
+  <!-- The single release definition used by the build and packaging scripts. -->
+  <PropertyGroup>
+    <TcampVersion>1.0.0-T</TcampVersion>
+    <TcampSupportedBranch>T</TcampSupportedBranch>
+    <TcampGameVersion>0.18.2.1T</TcampGameVersion>
+    <TcampSteamBuild>25143682</TcampSteamBuild>
+    <TcampGameModuleId>483b3962-4275-468c-8379-68682a482c9a</TcampGameModuleId>
+    <TcampGameSha256>5da3ccaaf1e10502eed0812a20bbe255b2c8b2566672d79193661441a80d9d8b</TcampGameSha256>
+    <TcampNetworkRevision>12</TcampNetworkRevision>
+    <TcampNumericVersion>$([System.Text.RegularExpressions.Regex]::Replace('$(TcampVersion)', '-[ST]$', ''))</TcampNumericVersion>
+    <TcampGameBranch>$([System.Text.RegularExpressions.Regex]::Match('$(TcampVersion)', '[ST]$').Value)</TcampGameBranch>
+    <Version>$(TcampVersion)</Version>
+    <AssemblyVersion>$(TcampNumericVersion).0</AssemblyVersion>
+    <FileVersion>$(TcampNumericVersion).0</FileVersion>
+    <InformationalVersion>$(TcampVersion)</InformationalVersion>
+  </PropertyGroup>
+  <Target Name="GenerateReleaseMetadata" BeforeTargets="CoreCompile">
+    <Error Condition="'$(TcampGameBranch)' != '$(TcampSupportedBranch)'" Text="Release suffix does not match the verified game branch in Release.props." />
+    <Error Condition="!$([System.Text.RegularExpressions.Regex]::IsMatch('$(TcampVersion)', '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-[ST]$'))" Text="TCAMP version must be Major.Minor.Hotfix-S or -T." />
+    <ItemGroup>
+      <_ReleaseLine Include="namespace TCAMultiplayer.Core { internal static class ReleaseMetadata {" />
+      <_ReleaseLine Include="public const string Version = &quot;$(TcampVersion)&quot;%3B" />
+      <_ReleaseLine Include="public const string NumericVersion = &quot;$(TcampNumericVersion)&quot;%3B" />
+      <_ReleaseLine Include="public const string GameBranch = &quot;$(TcampGameBranch)&quot;%3B" />
+      <_ReleaseLine Include="public const string GameVersion = &quot;$(TcampGameVersion)&quot;%3B" />
+      <_ReleaseLine Include="public const string SteamBuild = &quot;$(TcampSteamBuild)&quot;%3B" />
+      <_ReleaseLine Include="public const string GameModuleId = &quot;$(TcampGameModuleId)&quot;%3B" />
+      <_ReleaseLine Include="public const string GameSha256 = &quot;$(TcampGameSha256)&quot;%3B" />
+      <_ReleaseLine Include="public const string NetworkRevision = &quot;$(TcampNetworkRevision)&quot;%3B" />
+      <_ReleaseLine Include="} }" />
+    </ItemGroup>
+    <WriteLinesToFile File="$(IntermediateOutputPath)ReleaseMetadata.g.cs" Lines="@(_ReleaseLine)" Overwrite="true" WriteOnlyWhenDifferent="true" />
+    <ItemGroup><Compile Include="$(IntermediateOutputPath)ReleaseMetadata.g.cs" /></ItemGroup>
+  </Target>
+</Project>

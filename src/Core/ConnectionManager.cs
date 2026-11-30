@@ -22,7 +22,7 @@ namespace TCAMultiplayer.Core
     /// <see cref="ConnectionTimeoutSeconds"/>, the client automatically
     /// disconnects and fires <see cref="OnConnectionFailed"/> with a reason.</para>
     /// </summary>
-    public class ConnectionManager : IDisposable
+    public partial class ConnectionManager : IDisposable
     {
         private const string Tag = "CONN";
         private const int DefaultDirectPort = 7777;
@@ -31,7 +31,8 @@ namespace TCAMultiplayer.Core
         /// Seconds to wait for a Welcome packet from the host before
         /// giving up and disconnecting. 0 disables the timeout.
         /// </summary>
-        private const float ConnectionTimeoutSeconds = 15f;
+        private float ConnectionTimeoutSeconds => _transport is SteamP2PTransport
+            ? Math.Max(15f, _config.TimeoutSeconds + _config.ReconnectGraceSeconds) : 15f;
 
         private ITransport _transport;
         private ITransportDiagnostics _diagnostics;
@@ -46,6 +47,7 @@ namespace TCAMultiplayer.Core
         // ── Connection timeout (client-side) ──────────────────────────
         private float _connectionElapsed;
         private bool _waitingForWelcome;
+        private bool _transportConnectedAwaitingWelcome;
         private string _pendingJoinAddress = "";
         private int _pendingJoinPort;
 
@@ -96,7 +98,8 @@ namespace TCAMultiplayer.Core
                 var snapshot = _connectedPeersSnapshot;
                 if (snapshot == null)
                 {
-                    snapshot = _transport?.ConnectedPeers?.ToArray() ?? Array.Empty<ulong>();
+                    snapshot = _session?.IsHost == true ? _wireByPeer.Keys.ToArray()
+                        : _transport?.ConnectedPeers?.ToArray() ?? Array.Empty<ulong>();
                     _connectedPeersSnapshot = snapshot;
                 }
                 return snapshot;
@@ -111,6 +114,8 @@ namespace TCAMultiplayer.Core
 
         /// <summary>Transport configuration backing the current connection.</summary>
         public TransportConfig Config => _config;
+        public string JoinAddress => _pendingJoinAddress;
+        public int JoinPort => _pendingJoinPort;
 
         /// <summary>True if the local peer is hosting.</summary>
         public bool IsHost => _transport?.IsHost ?? false;
@@ -131,6 +136,7 @@ namespace TCAMultiplayer.Core
 
             _router = new PacketRouter();
             _reliability = new ReliabilityLayer(_transport, _config);
+            ConfigureTransportAdmission();
 
             // Wire transport events
             _transport.OnPeerConnected += HandlePeerConnected;
@@ -155,6 +161,9 @@ namespace TCAMultiplayer.Core
             if (_transport == newTransport)
                 return;
 
+            if (_session != null) Disconnect();
+            else ClearAdmission();
+
             // Disconnect and cleanup current transport
             if (_transport != null)
             {
@@ -176,6 +185,7 @@ namespace TCAMultiplayer.Core
             _transport = newTransport;
             _diagnostics = _transport as ITransportDiagnostics;
             _reliability = new ReliabilityLayer(_transport, _config);
+            ConfigureTransportAdmission();
             InvalidateConnectedPeersSnapshot();
 
             // Wire new transport events
@@ -200,6 +210,7 @@ namespace TCAMultiplayer.Core
         public void HostSession(string hostName, int port)
         {
             ThrowIfDisposed();
+            RequireLoadedModState();
 
             if (_session != null)
             {
@@ -208,6 +219,7 @@ namespace TCAMultiplayer.Core
             }
 
             _reliability.Clear();
+            ClearAdmission();
             InvalidateConnectedPeersSnapshot();
             SetStatusMessage(FormatHostStatus(port));
             _transport.StartHost(port);
@@ -234,6 +246,7 @@ namespace TCAMultiplayer.Core
         public void JoinSession(string address, int port)
         {
             ThrowIfDisposed();
+            RequireLoadedModState();
 
             if (_session != null)
             {
@@ -242,27 +255,44 @@ namespace TCAMultiplayer.Core
             }
 
             _reliability.Clear();
+            ClearAdmission();
             InvalidateConnectedPeersSnapshot();
+            _joinAttempt = Guid.NewGuid().ToString("N");
             _pendingJoinAddress = address ?? "";
             _pendingJoinPort = port;
             SetStatusMessage(FormatJoinStatus(_pendingJoinAddress, _pendingJoinPort));
             _transport.Connect(address, port);
 
             _session = new GameSession(isHost: false);
-            _session.LocalPeerId = _transport.LocalPeerId;
+            _session.LocalPeerId = 0;
             _session.StateMachine.TryTransition(GameState.ClientLobby);
 
             // Start connection timeout timer
             _connectionElapsed = 0f;
             _waitingForWelcome = ConnectionTimeoutSeconds > 0f;
+            _transportConnectedAwaitingWelcome = false;
 
             Log.Info(Tag, $"Joining session at {address}:{port} (peerId={_session.LocalPeerId})");
             OnSessionCreated?.Invoke(_session);
         }
 
+        private void RequireLoadedModState()
+        {
+            if (!Compatibility.ModManifestCollector.RestartRequired) return;
+            const string reason = "Restart to activate the prepared lobby mods, or cancel that setup before joining or hosting another lobby.";
+            SetStatusMessage(reason);
+            throw new InvalidOperationException(reason);
+        }
+
+        internal void FailSession(string reason)
+        {
+            Disconnect();
+            SetStatusMessage(reason);
+            OnConnectionFailed?.Invoke(reason);
+        }
+
         /// <summary>
-        /// Disconnect from the current session.
-        /// Transitions to Disconnected, disposes the session, and disconnects the transport.
+        /// Disconnect from the current session and clean up its resources.
         /// Safe to call when already disconnected.
         /// </summary>
         public void Disconnect()
@@ -270,6 +300,7 @@ namespace TCAMultiplayer.Core
             if (_disposed) return;
 
             bool hadSession = _session != null;
+            SaveRecovery();
 
             if (_session != null)
             {
@@ -279,7 +310,10 @@ namespace TCAMultiplayer.Core
             }
 
             _transport.Disconnect();
+            ClearAdmission();
             InvalidateConnectedPeersSnapshot();
+            _waitingForWelcome = false;
+            _transportConnectedAwaitingWelcome = false;
 
             _reliability.Clear();
             _router.Clear();
@@ -289,31 +323,6 @@ namespace TCAMultiplayer.Core
 
             SetStatusMessage("Disconnected");
             Log.Info(Tag, "Disconnected");
-        }
-
-        /// <summary>
-        /// Host-side peer kick that keeps the host session alive.
-        /// Clients may call this only for peer 1, which is equivalent to Disconnect().
-        /// </summary>
-        public void DisconnectPeer(ulong peerId)
-        {
-            if (_disposed || peerId == 0)
-                return;
-
-            if (!_transport.IsHost)
-            {
-                if (peerId == 1)
-                    Disconnect();
-                return;
-            }
-
-            if (_session != null)
-                _session.RemovePlayer(peerId);
-            _reliability.RemovePeer(peerId);
-            _transport.DisconnectPeer(peerId);
-            InvalidateConnectedPeersSnapshot();
-            SetStatusMessage($"Peer {peerId} disconnected");
-            OnPeerLeft?.Invoke(peerId);
         }
 
         // ── Update loop ─────────────────────────────────────────────────
@@ -329,6 +338,17 @@ namespace TCAMultiplayer.Core
 
             // Drain receive queue — fires OnDataReceived/OnPeerConnected/OnPeerDisconnected
             _transport.Update();
+            UpdateAdmission(deltaTime);
+            if (_session != null && _session.IsHost && !_transport.IsConnected)
+            {
+                string reason = _diagnostics?.StatusMessage;
+                if (string.IsNullOrWhiteSpace(reason))
+                    reason = "Host transport stopped. Try hosting again.";
+                Disconnect();
+                SetStatusMessage(reason);
+                OnConnectionFailed?.Invoke(reason);
+                return;
+            }
 
             // Retransmit pending reliable packets
             _reliability.Update(deltaTime);
@@ -337,23 +357,15 @@ namespace TCAMultiplayer.Core
             // Only applies during initial connection (ClientLobby state).
             if (_waitingForWelcome && _session != null && !_session.IsHost)
             {
-                // Disable timeout once past initial lobby connection
-                if (_session.StateMachine.CurrentState != GameState.ClientLobby)
+                _connectionElapsed += deltaTime;
+                if (_connectionElapsed > ConnectionTimeoutSeconds)
                 {
                     _waitingForWelcome = false;
-                }
-                else
-                {
-                    _connectionElapsed += deltaTime;
-                    if (_connectionElapsed > ConnectionTimeoutSeconds)
-                    {
-                        _waitingForWelcome = false;
-                        string reason = BuildConnectionTimeoutReason();
-                        Log.Warning(Tag, reason);
-                        Disconnect();
-                        SetStatusMessage(reason);
-                        OnConnectionFailed?.Invoke(reason);
-                    }
+                    string reason = BuildConnectionTimeoutReason();
+                    Log.Warning(Tag, reason);
+                    Disconnect();
+                    SetStatusMessage(reason);
+                    OnConnectionFailed?.Invoke(reason);
                 }
             }
         }
@@ -364,28 +376,32 @@ namespace TCAMultiplayer.Core
         public void SendReliable(ulong peerId, byte[] data)
         {
             ThrowIfDisposed();
-            _reliability.SendReliable(peerId, data);
+            ulong wire = WirePeer(peerId);
+            if (wire != 0) _reliability.SendReliable(wire, data);
         }
 
         /// <summary>Send data unreliably to a specific peer.</summary>
         public void SendUnreliable(ulong peerId, byte[] data)
         {
             ThrowIfDisposed();
-            _reliability.SendUnreliable(peerId, data);
+            ulong wire = WirePeer(peerId);
+            if (wire != 0) _reliability.SendUnreliable(wire, data);
         }
 
         /// <summary>Broadcast data reliably to all connected peers.</summary>
         public void BroadcastReliable(byte[] data, ulong? except = null)
         {
             ThrowIfDisposed();
-            _reliability.BroadcastReliable(data, except);
+            foreach (ulong peer in ConnectedPeers)
+                if (peer != except) SendReliable(peer, data);
         }
 
         /// <summary>Broadcast data unreliably to all connected peers.</summary>
         public void BroadcastUnreliable(byte[] data, ulong? except = null)
         {
             ThrowIfDisposed();
-            _reliability.BroadcastUnreliable(data, except);
+            foreach (ulong peer in ConnectedPeers)
+                if (peer != except) SendUnreliable(peer, data);
         }
 
         /// <summary>
@@ -397,13 +413,30 @@ namespace TCAMultiplayer.Core
         public void BroadcastUnreliableFrame(byte[] buffer, int offset, int length, ulong? except = null)
         {
             ThrowIfDisposed();
-            _reliability.BroadcastUnreliableFrame(buffer, offset, length, except);
+            if (buffer == null || length <= 0) return;
+            if (_transport is IFrameSendTransport frameTransport)
+            {
+                foreach (ulong peer in ConnectedPeers)
+                    if (peer != except) frameTransport.SendFrame(WirePeer(peer), buffer, offset, length, false);
+            }
+            else
+            {
+                var copy = new byte[length];
+                Buffer.BlockCopy(buffer, offset, copy, 0, length);
+                BroadcastUnreliable(copy, except);
+            }
         }
 
         /// <summary>Number of reliable packets still awaiting ACK for a peer.</summary>
         public int GetReliablePendingCount(ulong peerId)
         {
-            return _reliability.GetPendingCount(peerId);
+            return _reliability.GetPendingCount(WirePeer(peerId));
+        }
+
+        /// <summary>Per-peer smoothed reliable RTT in milliseconds, or -1 if unmeasured.</summary>
+        public float GetPeerSmoothedRttMs(ulong peerId)
+        {
+            return _reliability.GetPeerSmoothedRttMs(WirePeer(peerId));
         }
 
         public int GetReliablePendingCount()
@@ -452,6 +485,8 @@ namespace TCAMultiplayer.Core
 
         private string BuildConnectionTimeoutReason()
         {
+            if (_transportConnectedAwaitingWelcome)
+                return $"Connected to host, but lobby synchronization did not finish within {ConnectionTimeoutSeconds:F0}s. Try joining again.";
             if (_pendingJoinPort > 0)
             {
                 string address = string.IsNullOrWhiteSpace(_pendingJoinAddress)
@@ -494,54 +529,22 @@ namespace TCAMultiplayer.Core
         private void HandlePeerConnected(ulong peerId)
         {
             InvalidateConnectedPeersSnapshot();
+            AdmissionContact(peerId);
+        }
 
-            if (_session == null) return;
-
-            // On CLIENT: transport assigns our real peer ID during handshake.
-            // Update session's LocalPeerId and add ourselves to the roster.
-            if (!_session.IsHost && _session.LocalPeerId == 0 && _transport.LocalPeerId != 0)
-            {
-                _session.LocalPeerId = _transport.LocalPeerId;
-                var username = ModConfig.Username?.Value ?? "Player";
-                _session.AddPlayer(_session.LocalPeerId, username);
-                _waitingForWelcome = false; // Connection succeeded — cancel timeout
-                Log.Info(Tag, $"Client assigned peer ID {_session.LocalPeerId}");
-                SetStatusMessage("Connected");
-            }
-
-            // For Steam transport, LocalPeerId is set upfront (SteamID), so the above
-            // condition never triggers. Cancel timeout when host (peer 1) connects.
-            if (!_session.IsHost && peerId == 1)
-            {
-                _waitingForWelcome = false;
-                Log.Debug(Tag, "Host connected — cancelling connection timeout");
-            }
-
-            // Add the remote peer (host sees client, client sees host)
-            _session.AddPlayer(peerId, $"Peer_{peerId}");
-            Log.Info(Tag, $"Peer {peerId} connected");
-            SetStatusMessage(_session.IsHost ? $"Peer {peerId} connected" : "Connected");
-
-            // HOST: send Welcome packet with the new peer's assigned ID
-            if (_session.IsHost)
-            {
-                try
-                {
-                    var welcomePkt = new Protocol.LobbyWelcomePacket
-                    {
-                        AssignedPeerId = peerId,
-                        HostName = _session.HostName ?? "Host"
-                    };
-                    var payload = Protocol.PacketSerializer.SerializeLobbyWelcome(welcomePkt);
-                    var frame = Protocol.PacketSerializer.Serialize(Protocol.PacketType.LobbyWelcome, payload);
-                    SendReliable(peerId, frame);
-                    Log.Info(Tag, $"Sent Welcome to peer {peerId}");
-                }
-                catch (System.Exception ex)
-                {
-                    Log.Error(Tag, $"Failed to send Welcome: {ex.Message}");
-                }
-            }
+        internal bool TryCompleteLobbyWelcome(ulong fromPeerId, ulong assignedPeerId, ulong sessionId)
+        {
+            if (_disposed || _session == null || _session.IsHost || !_waitingForWelcome
+                || fromPeerId != 1 || assignedPeerId <= 1 || sessionId == 0
+                || (_session.SessionId != 0 && _session.SessionId != sessionId)
+                || _session.StateMachine.CurrentState != GameState.ClientLobby)
+                return false;
+            _session.SessionId = sessionId;
+            _waitingForWelcome = false;
+            _transportConnectedAwaitingWelcome = false;
+            _connectionElapsed = 0;
+            SetStatusMessage("Connected");
+            return true;
         }
 
         private void HandlePeerDisconnected(ulong peerId)
@@ -553,29 +556,32 @@ namespace TCAMultiplayer.Core
             if (!_session.IsHost && peerId == 1)
             {
                 _reliability.RemovePeer(peerId);
-                string rejectionStatus = GetTransportRejectionStatus();
-                if (string.IsNullOrWhiteSpace(rejectionStatus))
-                {
-                    SetStatusMessage("Host disconnected");
-                    Log.Warning(Tag, "Host disconnected — ending client session");
-                }
-                else
-                {
-                    SetStatusMessage(rejectionStatus);
-                    Log.Warning(Tag, $"Host rejected connection — ending client session: {rejectionStatus}");
-                }
+                string reason = _diagnostics?.StatusMessage;
+                if (string.IsNullOrWhiteSpace(reason))
+                    reason = "Host disconnected";
+                Log.Warning(Tag, $"Ending client session: {reason}");
 
                 OnPeerLeft?.Invoke(peerId);
                 Disconnect();
-                if (!string.IsNullOrWhiteSpace(rejectionStatus))
-                    SetStatusMessage(rejectionStatus);
+                SetStatusMessage(reason);
                 return;
             }
 
-            _session.RemovePlayer(peerId);
-            _reliability.RemovePeer(peerId);
-            Log.Info(Tag, $"Peer {peerId} disconnected");
-            SetStatusMessage($"Peer {peerId} disconnected");
+            ulong wire = peerId;
+            _pendingAdmission.Remove(wire); _rejectedAdmission.Remove(wire); _lastAdmissionReplyAt.Remove(wire);
+            _admissionAttempts.Remove(wire); _returningWires.Remove(wire);
+            _reliability.RemovePeer(wire);
+            if (!_peerByWire.TryGetValue(wire, out peerId)) return;
+            _peerByWire.Remove(wire); _wireByPeer.Remove(peerId);
+            var player = _session.GetPlayer(peerId);
+            if (player != null)
+            {
+                if (player.AwaitingFirstAircraft && player.IsAlive) _session.EndPlayerLife(peerId);
+                player.IsConnected = false; player.DisconnectedAt = _sessionClock;
+                player.IsReady = false; player.IsLoaded = false;
+                player.IsJoiningMission = true;
+            }
+            SetStatusMessage($"Player disconnected; place reserved for {(int)RejoinReservationSeconds} seconds");
             OnPeerLeft?.Invoke(peerId);
         }
 
@@ -585,6 +591,25 @@ namespace TCAMultiplayer.Core
         /// </summary>
         private void HandleDataReceived(ulong peerId, byte[] data)
         {
+            // Queued packets from a replaced connection cannot recreate reliability
+            // state or reach the new owner of its logical player ID. Unadmitted wires
+            // cannot enter FragmentReassembly or send oversized payloads; rejected
+            // wires may only ACK their refusal packet.
+            if (_session?.IsHost == true && !_peerByWire.ContainsKey(peerId))
+            {
+                if (_rejectedAdmission.ContainsKey(peerId))
+                {
+                    if (!ReliabilityLayer.IsAckFrame(data)) return;
+                }
+                else if (_pendingAdmission.ContainsKey(peerId))
+                {
+                    if (!ReliabilityLayer.IsAllowedUnadmittedFrame(data)) return;
+                }
+                else
+                {
+                    return;
+                }
+            }
             _reliability.HandleReceived(peerId, data);
         }
 
@@ -594,19 +619,22 @@ namespace TCAMultiplayer.Core
         /// </summary>
         private void HandleDataReady(ulong peerId, byte[] data)
         {
-            _router.Route(peerId, data);
-        }
-
-        private string GetTransportRejectionStatus()
-        {
-            string status = _diagnostics?.StatusMessage ?? string.Empty;
-            if (status.IndexOf("version mismatch", StringComparison.OrdinalIgnoreCase) >= 0
-                || status.IndexOf("rejected", StringComparison.OrdinalIgnoreCase) >= 0)
+            // Admission runs before the router's per-handler isolation. One malformed
+            // frame from an unadmitted wire must not escape into the transport/update loop.
+            bool admission;
+            try { admission = ReceiveAdmission(peerId, data); }
+            catch (Exception ex)
             {
-                return status;
+                Log.Warning(Tag, $"Dropped malformed admission frame from wire {peerId}: {ex.GetType().Name}");
+                return;
             }
-
-            return string.Empty;
+            if (admission) return;
+            if (_session?.IsHost == true)
+            {
+                if (!_peerByWire.TryGetValue(peerId, out var logicalPeer)) return;
+                peerId = logicalPeer;
+            }
+            _router.Route(peerId, data);
         }
 
         // ── Guards ──────────────────────────────────────────────────────

@@ -5,22 +5,13 @@ namespace TCAMultiplayer.Transport
     /// </summary>
     public class TransportConfig
     {
-        /// <summary>Default port for direct UDP connections</summary>
-        public int Port { get; set; } = 7777;
 
         /// <summary>
         /// Optional local IP address to bind the UDP socket to. Leave blank to
-        /// let the OS choose. Set this to a VPN adapter IP (for example a
+        /// follow OS route changes automatically. Set this to a VPN adapter IP (for example a
         /// Radmin 26.x address) when another TUN/VPN adapter steals routes.
         /// </summary>
         public string LocalBindAddress { get; set; } = "";
-
-        /// <summary>
-        /// Automatically choose the best local route for the remote address.
-        /// This keeps Radmin/Hamachi/Tailscale-style direct VPN play out of the
-        /// user's hands while still allowing LocalBindAddress as an override.
-        /// </summary>
-        public bool AutoVpnBind { get; set; } = true;
 
         /// <summary>
         /// Stable per-client token sent in UDP handshakes. 0 means the
@@ -70,7 +61,10 @@ namespace TCAMultiplayer.Transport
         /// <summary>Maximum packet size in bytes</summary>
         public int MaxPacketSize { get; set; } = 1400; // Below MTU to avoid fragmentation
 
-        /// <summary>Maximum number of simultaneous client connections (0 = unlimited)</summary>
+        /// <summary>Sentinel value for <see cref="MaxConnections"/> meaning no transport-level peer cap.</summary>
+        public const int UnlimitedConnections = -1;
+
+        /// <summary>Maximum number of simultaneous client connections (0 = host only, &lt; 0 = unlimited)</summary>
         public int MaxConnections { get; set; } = 7;
     }
 }

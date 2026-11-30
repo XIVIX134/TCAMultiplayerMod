@@ -61,6 +61,8 @@ namespace TCAMultiplayer.Protocol
         LobbyWelcome = 70,          // Host welcomes client with assigned PeerID
         LobbyReturnToLobby = 71,    // Host forces all players back to lobby
         LobbyTeamSelect = 72,       // Player selected multiplayer team
+        SessionHello = 73,          // Connection attempt and private returning-player proof
+        SessionControl = 74,        // Scoped join/loading/catch-up lifecycle
 
         // ── Mod Compatibility (sent during handshake) ────────────────
         ModManifest = 75,            // Client sends mod manifest to host
@@ -99,6 +101,18 @@ namespace TCAMultiplayer.Protocol
         Ping = 100,
         Pong = 101,
         Chat = 102,
+
+        // Host-owned world replication. All messages carry session + match scope.
+        WorldState = 110,
+        WorldInventory = 111,
+        WorldRepairRequest = 112,
+        WorldRemove = 113,
+        WorldInput = 114,
+        WorldClockRequest = 115,
+        WorldClockReply = 116,
+        WorldInputResult = 117,
+        WorldStateBatch = 118,
+        WorldPoseInput = 119,
     }
 
     /// <summary>

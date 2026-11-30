@@ -87,6 +87,24 @@ namespace TCAMultiplayer.Transport
     }
 
     /// <summary>
+    /// Allows the session layer to inspect a bounded number of handshakes at full
+    /// transport capacity. This is not permission to join or receive game state.
+    /// </summary>
+    internal interface ITransportAdmission
+    {
+        Func<bool> CanAcceptPendingConnection { get; set; }
+        /// <summary>True once the session layer has admitted the wire as a lobby member.</summary>
+        Func<ulong, bool> IsAdmittedWire { get; set; }
+        int ConnectionLimit { get; }
+    }
+
+    /// <summary>Maximum frame size supported by the transport's unreliable send path.</summary>
+    internal interface ITransportFrameLimits
+    {
+        int MaxFrameBytes { get; }
+    }
+
+    /// <summary>
     /// Optional transport capability: send a payload that lives inside a larger
     /// buffer without first copying it into an exact-size array.
     ///

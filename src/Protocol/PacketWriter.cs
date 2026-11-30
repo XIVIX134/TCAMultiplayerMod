@@ -22,7 +22,7 @@ namespace TCAMultiplayer.Protocol
         /// Lets downstream layers (reliability marker+seq = 5 bytes, UDP
         /// DATA_V2 header = 10 bytes) stamp their headers in place instead
         /// of allocating a new array and copying the payload after them.
-        /// Must be >= the largest single header stamped before DataOffset.
+        /// Must be >= the largest single header stamped before the data.
         /// </summary>
         public const int FrameHeadroom = 16;
 
@@ -56,20 +56,6 @@ namespace TCAMultiplayer.Protocol
             _buffer = new byte[InitialCapacity];
             _position = FrameHeadroom;
         }
-
-        /// <summary>
-        /// Backing buffer for zero-copy sends. Written data occupies
-        /// [<see cref="DataOffset"/>, <see cref="DataOffset"/> + <see cref="DataLength"/>),
-        /// with <see cref="FrameHeadroom"/> writable bytes before DataOffset.
-        /// Only valid until <see cref="ToArray"/> or <see cref="Release"/> is called.
-        /// </summary>
-        public byte[] FrameBuffer => _buffer;
-
-        /// <summary>Offset of the first written data byte in <see cref="Buffer"/>.</summary>
-        public int DataOffset => FrameHeadroom;
-
-        /// <summary>Number of data bytes written.</summary>
-        public int DataLength => _position - FrameHeadroom;
 
         /// <summary>
         /// Gets a reset writer. Uses a take-and-null cache pattern so that
@@ -201,6 +187,17 @@ namespace TCAMultiplayer.Protocol
             _position += buffer.Length;
         }
 
+        public void Write(byte[] buffer, int offset, int count)
+        {
+            if (buffer == null)
+                throw new ArgumentNullException(nameof(buffer));
+            if (count <= 0)
+                return;
+            EnsureCapacity(count);
+            Buffer.BlockCopy(buffer, offset, _buffer, _position, count);
+            _position += count;
+        }
+
         public void Write(string value)
         {
             if (value == null)
@@ -210,6 +207,133 @@ namespace TCAMultiplayer.Protocol
             Write7BitEncodedInt(byteCount);
             EnsureCapacity(byteCount);
             _position += StrictUtf8.GetBytes(value, 0, value.Length, _buffer, _position);
+        }
+
+        public void WriteVarUInt32(uint value)
+        {
+            EnsureCapacity(5);
+            while (value >= 0x80u)
+            {
+                _buffer[_position++] = (byte)(value | 0x80u);
+                value >>= 7;
+            }
+            _buffer[_position++] = (byte)value;
+        }
+
+        public void WriteVarUInt64(ulong value)
+        {
+            EnsureCapacity(10);
+            while (value >= 0x80ul)
+            {
+                _buffer[_position++] = (byte)(value | 0x80ul);
+                value >>= 7;
+            }
+            _buffer[_position++] = (byte)value;
+        }
+
+        public void WriteZigZagVarInt64(long value)
+        {
+            ulong zz = (ulong)((value << 1) ^ (value >> 63));
+            WriteVarUInt64(zz);
+        }
+
+        // Millimeter fixed-point position (±2,000 km range, <= 0.5 mm worst-case error, 12 B instead of 24 B).
+        internal const double CompactPosLimitMeters = 2_000_000.0;
+        // 0.1 ms fixed-point timestamp (0..111 hours, <= 0.05 ms error, 4 B instead of 8 B).
+        internal const double CompactTimeLimitSeconds = 400_000.0;
+
+        internal static bool CanPackMillimeters(double x, double y, double z)
+            => !double.IsNaN(x) && !double.IsInfinity(x) && Math.Abs(x) <= CompactPosLimitMeters
+                && !double.IsNaN(y) && !double.IsInfinity(y) && Math.Abs(y) <= CompactPosLimitMeters
+                && !double.IsNaN(z) && !double.IsInfinity(z) && Math.Abs(z) <= CompactPosLimitMeters;
+
+        internal static bool CanPackCompactTime(double seconds)
+            => !double.IsNaN(seconds) && !double.IsInfinity(seconds)
+                && seconds >= 0.0 && seconds <= CompactTimeLimitSeconds;
+
+        public void WriteMillimeters(double meters)
+            => Write((int)Math.Round(meters * 1000.0));
+
+        public void WriteCompactTime(double seconds)
+            => Write((uint)Math.Round(seconds * 10000.0));
+
+        // 5-byte (40-bit) smallest-three mixed-radix quaternion: 4 * 6501^3 < 2^40.
+        // Uses all 40 bits (3250 levels per half-axis vs 2047 in 12-bit packing):
+        // worst-case angular error <= 0.0432 deg (6.36x sharper than legacy 10-bit, 11 bytes smaller than raw floats).
+        internal const double CompactQuatRange = 0.7071067811865475244;
+        internal const int CompactQuatMax = 3250;
+        internal const ulong CompactQuatRadix = 6501ul;
+        internal const ulong CompactQuatRadix2 = CompactQuatRadix * CompactQuatRadix;
+        internal const ulong CompactQuatRadix3 = CompactQuatRadix2 * CompactQuatRadix;
+
+        public void WriteCompactQuaternion(float x, float y, float z, float w)
+        {
+            double dx = x, dy = y, dz = z, dw = w;
+            if (double.IsNaN(dx) || double.IsInfinity(dx) || double.IsNaN(dy) || double.IsInfinity(dy)
+                || double.IsNaN(dz) || double.IsInfinity(dz) || double.IsNaN(dw) || double.IsInfinity(dw))
+            {
+                dx = 0; dy = 0; dz = 0; dw = 1;
+            }
+            else
+            {
+                double magSq = dx * dx + dy * dy + dz * dz + dw * dw;
+                if (magSq < 1e-12)
+                {
+                    dx = 0; dy = 0; dz = 0; dw = 1;
+                }
+                else
+                {
+                    double inv = 1.0 / Math.Sqrt(magSq);
+                    dx *= inv; dy *= inv; dz *= inv; dw *= inv;
+                }
+            }
+
+            int largest = 0;
+            double largestAbs = Math.Abs(dx);
+            double abs = Math.Abs(dy);
+            if (abs > largestAbs) { largest = 1; largestAbs = abs; }
+            abs = Math.Abs(dz);
+            if (abs > largestAbs) { largest = 2; largestAbs = abs; }
+            if (Math.Abs(dw) > largestAbs) { largest = 3; }
+
+            double largestVal = largest == 0 ? dx : largest == 1 ? dy : largest == 2 ? dz : dw;
+            if (largestVal < 0.0)
+            {
+                dx = -dx; dy = -dy; dz = -dz; dw = -dw;
+            }
+
+            double a, b, c;
+            switch (largest)
+            {
+                case 0: a = dy; b = dz; c = dw; break;
+                case 1: a = dx; b = dz; c = dw; break;
+                case 2: a = dx; b = dy; c = dw; break;
+                default: a = dx; b = dy; c = dz; break;
+            }
+
+            ulong qa = QuantizeCompactQuat(a);
+            ulong qb = QuantizeCompactQuat(b);
+            ulong qc = QuantizeCompactQuat(c);
+            ulong packed = (ulong)largest * CompactQuatRadix3
+                + qa * CompactQuatRadix2
+                + qb * CompactQuatRadix
+                + qc;
+            EnsureCapacity(5);
+            _buffer[_position] = (byte)packed;
+            _buffer[_position + 1] = (byte)(packed >> 8);
+            _buffer[_position + 2] = (byte)(packed >> 16);
+            _buffer[_position + 3] = (byte)(packed >> 24);
+            _buffer[_position + 4] = (byte)(packed >> 32);
+            _position += 5;
+        }
+
+        private static ulong QuantizeCompactQuat(double v)
+        {
+            double scaled = v * (CompactQuatMax / CompactQuatRange);
+            int q = (int)Math.Round(scaled);
+            if (q < -CompactQuatMax) q = -CompactQuatMax;
+            else if (q > CompactQuatMax) q = CompactQuatMax;
+            return (ulong)(q + CompactQuatMax);
         }
 
         private void Write7BitEncodedInt(int value)

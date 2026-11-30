@@ -1,6 +1,7 @@
 using NUnit.Framework;
 using TCAMultiplayer.Game;
 using TCAMultiplayer.Protocol;
+using TCAMultiplayer.Sync;
 
 namespace TCAMultiplayer.Tests
 {
@@ -74,6 +75,34 @@ namespace TCAMultiplayer.Tests
             Assert.IsFalse(DeathReportPacket.IsEjectionReason("friendly-fire"));
             Assert.IsFalse(DeathReportPacket.IsEjectionReason(null));
             Assert.IsFalse(DeathReportPacket.IsEjectionReason(""));
+        }
+
+        [Test]
+        public void CriticalBurnFireTick_PreservesRealKillerWeaponName()
+        {
+            // Missile or gun puts jet into critical burn, then 3s later native
+            // DamageEffectsByHP finishes the hull with Weapon="Fire".
+            Assert.AreEqual("AIM-9M-8", NativeWorldReplication.ResolveTrackedWeapon(
+                previousAttacker: 2, previousWeapon: "AIM-9M-8", secondsSincePreviousHit: 3.2,
+                newAttacker: 2, newWeapon: "Fire"));
+            Assert.AreEqual("M61A1C", NativeWorldReplication.ResolveTrackedWeapon(
+                previousAttacker: 1, previousWeapon: "M61A1C", secondsSincePreviousHit: 3.8,
+                newAttacker: 0, newWeapon: "Fire"));
+            // A real newer weapon from the same or different attacker still updates normally.
+            Assert.AreEqual("AIM-120C", NativeWorldReplication.ResolveTrackedWeapon(
+                previousAttacker: 2, previousWeapon: "M61A1C", secondsSincePreviousHit: 1.5,
+                newAttacker: 2, newWeapon: "AIM-120C"));
+            Assert.AreEqual("AIM-9L", NativeWorldReplication.ResolveTrackedWeapon(
+                previousAttacker: 2, previousWeapon: "M61A1C", secondsSincePreviousHit: 1.5,
+                newAttacker: 3, newWeapon: "AIM-9L"));
+            // After the 8s attribution window expires, Fire is no longer attributed to the old hit.
+            Assert.AreEqual("Fire", NativeWorldReplication.ResolveTrackedWeapon(
+                previousAttacker: 2, previousWeapon: "AIM-9M-8", secondsSincePreviousHit: 9.5,
+                newAttacker: 2, newWeapon: "Fire"));
+            // Different attacker's Fire tick does not steal the prior attacker's weapon.
+            Assert.AreEqual("Fire", NativeWorldReplication.ResolveTrackedWeapon(
+                previousAttacker: 2, previousWeapon: "AIM-9M-8", secondsSincePreviousHit: 2.0,
+                newAttacker: 3, newWeapon: "Fire"));
         }
     }
 }

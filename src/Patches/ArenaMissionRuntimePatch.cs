@@ -1,8 +1,12 @@
 using System;
+using System.Collections.Generic;
 using System.Reflection;
+using System.Reflection.Emit;
 using Falcon.Damage;
 using Falcon.Game2;
 using Falcon.Game2.Arena2;
+using Falcon.Targeting;
+using Falcon.UniversalAircraft;
 using HarmonyLib;
 using TCAMultiplayer.Core;
 
@@ -62,14 +66,70 @@ namespace TCAMultiplayer.Patches
             // tickets are set from host packets.
             if (IsAttritionAuthority?.Invoke() == true)
             {
+                ApplyingTicketDamage = true;
                 try { ApplyTicketDamage?.Invoke(__instance, new object[] { destroyedEvent }); }
                 catch (Exception ex)
                 {
                     var root = (ex as TargetInvocationException)?.InnerException ?? ex;
                     Log.Warning("CAMPAIGN-PVE", $"native ticket damage failed: {root.GetType().Name}: {root.Message}");
                 }
+                finally { ApplyingTicketDamage = false; }
             }
             return false; // skip the original (no native pilot decrement / fail)
+        }
+
+        /// <summary>Host: true for another human player's aircraft replica.</summary>
+        public static Func<Falcon.Targeting.Target, bool> IsRemotePlayerTarget;
+        [ThreadStatic] internal static bool ApplyingTicketDamage;
+    }
+
+    /// <summary>
+    /// Native ticket damage recognizes only the host's own aircraft as "the player",
+    /// so a mission's PlayerTicketCost (e.g. T02's free player losses) applied to the
+    /// host alone while each client loss cost the aircraft's full attrition value.
+    ///
+    /// Transpiles ApplyTicketDamageFromDestruction directly instead of patching the
+    /// tiny 38-IL-byte private IsPlayer(Target) helper, which Mono JIT can inline
+    /// into ApplyTicketDamageFromDestruction.
+    /// </summary>
+    [HarmonyPatch(typeof(ArenaMissionRuntime), "ApplyTicketDamageFromDestruction")]
+    internal static class ArenaMissionRuntimePlayerTicketPatch
+    {
+        private static readonly MethodInfo NativeIsPlayerTarget =
+            AccessTools.Method(typeof(ArenaMissionRuntime), "IsPlayer", new[] { typeof(Target) });
+        private static readonly MethodInfo ReplacementIsPlayerOrRemote =
+            AccessTools.Method(typeof(ArenaMissionRuntimePlayerTicketPatch), nameof(IsPlayerOrRemote));
+
+        internal static bool IsPlayerOrRemote(ArenaMissionRuntime runtime, Target target)
+        {
+            if (target == null) return false;
+            if (UniAircraft.Player != null && target == UniAircraft.Player.Target) return true;
+            return ArenaMissionRuntimePatch.ApplyingTicketDamage
+                && ArenaMissionRuntimePatch.IsRemotePlayerTarget?.Invoke(target) == true;
+        }
+
+        [HarmonyTranspiler]
+        private static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions)
+        {
+            int replaced = 0;
+            foreach (var instruction in instructions)
+            {
+                if ((instruction.opcode == OpCodes.Call || instruction.opcode == OpCodes.Callvirt)
+                    && NativeIsPlayerTarget != null
+                    && Equals(instruction.operand, NativeIsPlayerTarget))
+                {
+                    replaced++;
+                    yield return new CodeInstruction(OpCodes.Call, ReplacementIsPlayerOrRemote)
+                        .WithLabels(instruction.labels)
+                        .WithBlocks(instruction.blocks);
+                }
+                else
+                {
+                    yield return instruction;
+                }
+            }
+            if (replaced == 0)
+                Log.Warning("CAMPAIGN-PVE", "ApplyTicketDamageFromDestruction transpiler did not find IsPlayer(Target) call.");
         }
     }
 }

@@ -32,15 +32,29 @@ namespace TCAMultiplayer.Protocol
         private const int AckPacketSize = 5;
         // Reliable header: marker(1) + seq(4) = 5 bytes before payload
         private const int ReliableHeaderSize = 5;
+        // Unadmitted wires may only transmit SessionHello (<= 160 bytes) and ACKs.
+        internal const int MaxUnadmittedFrameBytes = 512;
+
+        internal static bool IsAckFrame(byte[] data)
+            => data != null && data.Length == AckPacketSize && data[0] == ACK;
+
+        internal static bool IsAllowedUnadmittedFrame(byte[] data)
+        {
+            if (data == null || data.Length == 0) return false;
+            if (data[0] == ACK) return data.Length == AckPacketSize;
+            if (data.Length > MaxUnadmittedFrameBytes) return false;
+            if (data[0] == RELIABLE_DATA)
+                return data.Length > ReliableHeaderSize && data[ReliableHeaderSize] != RELIABLE_FRAGMENT;
+            return true;
+        }
         // Fragment payload header: marker(1) + transferId(4) + index(4) + count(4) + totalBytes(4)
         private const int FragmentHeaderSize = 17;
         private const int TransportEnvelopeBytes = 16;
-        private const int MinFragmentChunkBytes = 128;
-        private const int MaxFragmentCount = 8192;
-        private const int MaxFragmentedPayloadBytes = 128 * 1024 * 1024;
+        private const int MinFragmentChunkBytes = FragmentReassembly.MinChunkBytes;
 
         // Dedup window: sequences within [highestReceived - WindowSize + 1, highestReceived] are tracked
-        private const int DedupWindowSize = 8192;
+        // Covers a maximum-size manifest even with the minimum 128-byte chunks.
+        private const int DedupWindowSize = 65536;
 
         private readonly ITransport _transport;
         private readonly TransportConfig _config;
@@ -50,11 +64,17 @@ namespace TCAMultiplayer.Protocol
         private readonly Dictionary<ulong, uint> _sendTransferIds = new Dictionary<ulong, uint>();
         private readonly Dictionary<ulong, Dictionary<uint, PendingPacket>> _pendingByPeer =
             new Dictionary<ulong, Dictionary<uint, PendingPacket>>();
+        private readonly Dictionary<ulong, PeerRttState> _peerRtt = new Dictionary<ulong, PeerRttState>();
+        private readonly Dictionary<ulong, uint> _peerRetransmitCursor = new Dictionary<ulong, uint>();
+        private readonly List<ulong> _peerScratch = new List<ulong>();
+        private readonly List<List<PendingPacket>> _overduePerPeer = new List<List<PendingPacket>>();
+        private int _roundRobinPeerOffset;
+
+        private const float MaxAdaptiveRtoSeconds = 1.5f;
 
         // ── Per-peer receive state ────────────────────────────────────
         private readonly Dictionary<ulong, ReceiveState> _receiveStates = new Dictionary<ulong, ReceiveState>();
-        private readonly Dictionary<ulong, Dictionary<uint, FragmentTransfer>> _incomingFragments =
-            new Dictionary<ulong, Dictionary<uint, FragmentTransfer>>();
+        private readonly FragmentReassembly _fragments;
 
         private long _totalReliableSent;
         private long _totalReliableAcked;
@@ -71,6 +91,11 @@ namespace TCAMultiplayer.Protocol
         {
             _transport = transport ?? throw new ArgumentNullException(nameof(transport));
             _config = config ?? throw new ArgumentNullException(nameof(config));
+            // Leave abandoned data longer than the normal sender retry horizon.
+            double retryHorizon = Math.Max(0, config.MaxRetransmitAttempts + 1d)
+                * Math.Max(0, config.RetransmitInterval);
+            _fragments = new FragmentReassembly(double.IsNaN(retryHorizon) || double.IsInfinity(retryHorizon)
+                ? 120 : Math.Max(120, retryHorizon * 2));
         }
 
         // ═══════════════════════════════════════════════════════════════
@@ -114,6 +139,7 @@ namespace TCAMultiplayer.Protocol
                 SequenceNumber = seq,
                 FramedData = framed,
                 TimeSinceSend = 0f,
+                FirstSendAge = 0f,
                 RetryCount = 0
             };
 
@@ -124,13 +150,16 @@ namespace TCAMultiplayer.Protocol
         private void SendReliableFragmented(ulong peerId, byte[] data, int maxReliablePayloadBytes)
         {
             int chunkSize = Math.Max(MinFragmentChunkBytes, maxReliablePayloadBytes - FragmentHeaderSize);
-            int fragmentCount = (data.Length + chunkSize - 1) / chunkSize;
-            if (fragmentCount > MaxFragmentCount)
+            long fragmentCountLong = (data.Length + (long)chunkSize - 1) / chunkSize;
+            if (data.Length > FragmentReassembly.MaxPayloadBytes
+                || chunkSize > FragmentReassembly.MaxChunkBytes
+                || fragmentCountLong > FragmentReassembly.MaxFragmentCount)
             {
                 Log.Warning(Tag, $"Reliable payload to peer {peerId} is too large to fragment: " +
-                                 $"{data.Length} bytes in {fragmentCount} fragments");
+                                 $"{data.Length} bytes in {fragmentCountLong} fragments");
                 return;
             }
+            int fragmentCount = (int)fragmentCountLong;
 
             uint transferId = NextTransferId(peerId);
             Log.Info(Tag, $"Fragmenting reliable payload to peer {peerId}: " +
@@ -162,35 +191,6 @@ namespace TCAMultiplayer.Protocol
             }
 
             _transport.Send(peerId, data, false);
-        }
-
-        /// <summary>Broadcast data reliably to all connected peers.</summary>
-        public void BroadcastReliable(byte[] data, ulong? except = null)
-        {
-            if (data == null || data.Length == 0)
-            {
-                Log.Warning(Tag, "BroadcastReliable called with null/empty data");
-                return;
-            }
-
-            foreach (var peerId in _transport.ConnectedPeers)
-            {
-                if (except.HasValue && peerId == except.Value)
-                    continue;
-                SendReliable(peerId, data);
-            }
-        }
-
-        /// <summary>Broadcast data unreliably to all connected peers.</summary>
-        public void BroadcastUnreliable(byte[] data, ulong? except = null)
-        {
-            if (data == null || data.Length == 0)
-            {
-                Log.Warning(Tag, "BroadcastUnreliable called with null/empty data");
-                return;
-            }
-
-            _transport.Broadcast(data, false, except);
         }
 
         /// <summary>
@@ -265,21 +265,36 @@ namespace TCAMultiplayer.Protocol
         /// </summary>
         public void Update(float deltaTime)
         {
+            _fragments.Update(deltaTime);
+            if (_pendingByPeer.Count == 0)
+                return;
+
             List<(ulong peerId, uint seq)> toRemove = null;
-            int retransmitsThisUpdate = 0;
             int retransmitBudget = _config.MaxReliableRetransmitsPerUpdate;
 
-            foreach (var kvp in _pendingByPeer)
-            {
-                ulong peerId = kvp.Key;
-                var pending = kvp.Value;
+            _peerScratch.Clear();
+            foreach (ulong peerId in _pendingByPeer.Keys)
+                _peerScratch.Add(peerId);
+            _peerScratch.Sort();
 
+            // Phase 1: advance timers, expire exhausted packets, and collect overdue packets per peer.
+            int activePeers = 0;
+            for (int pIdx = 0; pIdx < _peerScratch.Count; pIdx++)
+            {
+                ulong peerId = _peerScratch[pIdx];
+                var pending = _pendingByPeer[peerId];
+                if (pending.Count == 0) continue;
+
+                List<PendingPacket> overdue = null;
                 foreach (var pkvp in pending)
                 {
                     var packet = pkvp.Value;
                     packet.TimeSinceSend += deltaTime;
+                    if (packet.RetryCount == 0)
+                        packet.FirstSendAge += deltaTime;
 
-                    if (packet.TimeSinceSend < _config.RetransmitInterval)
+                    float rto = GetRetransmitTimeout(peerId, packet.RetryCount);
+                    if (packet.TimeSinceSend < rto)
                         continue;
 
                     if (packet.RetryCount >= _config.MaxRetransmitAttempts)
@@ -296,25 +311,82 @@ namespace TCAMultiplayer.Protocol
                     }
                     else
                     {
+                        if (overdue == null)
+                        {
+                            if (activePeers < _overduePerPeer.Count)
+                            {
+                                overdue = _overduePerPeer[activePeers];
+                                overdue.Clear();
+                            }
+                            else
+                            {
+                                overdue = new List<PendingPacket>();
+                                _overduePerPeer.Add(overdue);
+                            }
+                            activePeers++;
+                        }
+                        overdue.Add(packet);
+                    }
+                }
+
+                // Order overdue packets per peer starting past that peer's last
+                // retransmit sequence cursor so deep queues rotate and expire fairly.
+                if (overdue != null && overdue.Count > 1)
+                {
+                    uint cursor = _peerRetransmitCursor.TryGetValue(peerId, out uint c) ? c : 0u;
+                    overdue.Sort((a, b) =>
+                    {
+                        uint da = unchecked(a.SequenceNumber - cursor);
+                        uint db = unchecked(b.SequenceNumber - cursor);
+                        return da.CompareTo(db);
+                    });
+                }
+            }
+
+            // Phase 2: fair round-robin 1-packet-per-peer retransmission across all overdue peers
+            // so one stalled/blacked-out peer can never starve other peers' reliable traffic.
+            if (activePeers > 0)
+            {
+                int retransmitsThisUpdate = 0;
+                int startOffset = _roundRobinPeerOffset % activePeers;
+                _roundRobinPeerOffset = (startOffset + 1) % activePeers;
+
+                var peerIndices = new int[activePeers];
+                bool progress = true;
+                while (progress && (retransmitBudget <= 0 || retransmitsThisUpdate < retransmitBudget))
+                {
+                    progress = false;
+                    for (int step = 0; step < activePeers; step++)
+                    {
                         if (retransmitBudget > 0 && retransmitsThisUpdate >= retransmitBudget)
+                            break;
+                        int slot = (startOffset + step) % activePeers;
+                        var queue = _overduePerPeer[slot];
+                        int idx = peerIndices[slot];
+                        if (idx >= queue.Count)
                             continue;
+
+                        var packet = queue[idx];
+                        peerIndices[slot] = idx + 1;
+                        progress = true;
 
                         packet.RetryCount++;
                         packet.TimeSinceSend = 0f;
+                        _peerRetransmitCursor[packet.PeerId] = unchecked(packet.SequenceNumber + 1u);
                         retransmitsThisUpdate++;
                         Interlocked.Increment(ref _totalReliableRetransmitted);
-                        _transport.Send(peerId, packet.FramedData, false);
+                        _transport.Send(packet.PeerId, packet.FramedData, false);
 
                         if (packet.RetryCount == 5 || packet.RetryCount % 25 == 0)
                         {
                             Log.Warning(Tag,
-                                $"Reliable packet seq={packet.SequenceNumber} to peer {peerId} still unacked " +
+                                $"Reliable packet seq={packet.SequenceNumber} to peer {packet.PeerId} still unacked " +
                                 $"after {packet.RetryCount}/{_config.MaxRetransmitAttempts} attempts");
                         }
                         else
                         {
                             Log.Debug(Tag,
-                                $"Retransmit seq={packet.SequenceNumber} to peer {peerId}, " +
+                                $"Retransmit seq={packet.SequenceNumber} to peer {packet.PeerId}, " +
                                 $"attempt {packet.RetryCount}/{_config.MaxRetransmitAttempts}");
                         }
                     }
@@ -333,6 +405,27 @@ namespace TCAMultiplayer.Protocol
             }
         }
 
+        private float GetRetransmitTimeout(ulong peerId, int retryCount)
+        {
+            float floor = Math.Max(0.01f, _config.RetransmitInterval);
+            float baseRto = floor;
+            if (_peerRtt.TryGetValue(peerId, out var rtt) && rtt.Initialized)
+            {
+                // RFC 6298: RTO = SRTT + max(G, 4 * RTTVAR), bounded below by config floor
+                // so low-latency LAN still respects RetransmitInterval while high-RTT WAN
+                // avoids premature retransmissions before ACKs can return.
+                float adaptive = rtt.Srtt + Math.Max(0.04f, 4f * rtt.RttVar);
+                baseRto = Math.Max(floor, Math.Min(MaxAdaptiveRtoSeconds, adaptive));
+            }
+            if (retryCount <= 0)
+                return baseRto;
+            float backoff = 1 << Math.Min(retryCount, 3);
+            float cap = Math.Max(baseRto, MaxAdaptiveRtoSeconds);
+            return Math.Min(cap, baseRto * backoff);
+        }
+
+        internal float GetEstimatedRto(ulong peerId) => GetRetransmitTimeout(peerId, 0);
+
         // ═══════════════════════════════════════════════════════════════
         //  Peer cleanup
         // ═══════════════════════════════════════════════════════════════
@@ -345,8 +438,10 @@ namespace TCAMultiplayer.Protocol
             _sendSequences.Remove(peerId);
             _sendTransferIds.Remove(peerId);
             _pendingByPeer.Remove(peerId);
+            _peerRtt.Remove(peerId);
+            _peerRetransmitCursor.Remove(peerId);
             _receiveStates.Remove(peerId);
-            _incomingFragments.Remove(peerId);
+            _fragments.RemovePeer(peerId);
         }
 
         /// <summary>
@@ -357,8 +452,11 @@ namespace TCAMultiplayer.Protocol
             _sendSequences.Clear();
             _sendTransferIds.Clear();
             _pendingByPeer.Clear();
+            _peerRtt.Clear();
+            _peerRetransmitCursor.Clear();
+            _roundRobinPeerOffset = 0;
             _receiveStates.Clear();
-            _incomingFragments.Clear();
+            _fragments.Clear();
         }
 
         /// <summary>Number of reliable packets awaiting ACK for a peer.</summary>
@@ -366,6 +464,14 @@ namespace TCAMultiplayer.Protocol
         {
             return _pendingByPeer.TryGetValue(peerId, out var pending) ? pending.Count : 0;
         }
+
+        /// <summary>Per-peer RFC 6298 smoothed RTT in milliseconds, or -1 if no ACK sample exists yet.</summary>
+        public float GetPeerSmoothedRttMs(ulong peerId)
+        {
+            return _peerRtt.TryGetValue(peerId, out var rtt) && rtt.Initialized ? rtt.Srtt * 1000f : -1f;
+        }
+
+        internal FragmentReassembly FragmentState => _fragments;
 
         public int GetTotalPendingCount()
         {
@@ -402,85 +508,37 @@ namespace TCAMultiplayer.Protocol
 
             uint seq = BitConverter.ToUInt32(data, 1);
 
-            // Always ACK (even duplicates, in case our previous ACK was lost)
-            SendAck(peerId, seq);
-
-            // Dedup check
-            if (!_receiveStates.TryGetValue(peerId, out var state))
+            _receiveStates.TryGetValue(peerId, out var state);
+            if (state != null && state.IsDuplicate(seq))
             {
-                state = new ReceiveState();
-                _receiveStates[peerId] = state;
-            }
-
-            if (state.IsDuplicate(seq))
-            {
+                SendAck(peerId, seq);
                 Log.Debug(Tag, $"Duplicate reliable seq={seq} from peer {peerId}, re-ACKed");
                 return;
             }
 
+            byte[] payload;
+            if (data[ReliableHeaderSize] == RELIABLE_FRAGMENT)
+            {
+                // A capacity refusal must remain retryable: do not ACK or dedup it.
+                // Inspect the received frame directly, before making any payload copy.
+                if (!_fragments.TryAccept(peerId, data, ReliableHeaderSize, out payload))
+                    return;
+            }
+            else
+            {
+                payload = new byte[data.Length - ReliableHeaderSize];
+                Array.Copy(data, ReliableHeaderSize, payload, 0, payload.Length);
+            }
+
+            if (state == null)
+            {
+                state = new ReceiveState();
+                _receiveStates[peerId] = state;
+            }
             state.MarkReceived(seq);
+            SendAck(peerId, seq);
 
-            // Extract payload (strip marker + seq header)
-            byte[] payload = new byte[data.Length - ReliableHeaderSize];
-            Array.Copy(data, ReliableHeaderSize, payload, 0, payload.Length);
-
-            if (payload.Length > 0 && payload[0] == RELIABLE_FRAGMENT)
-            {
-                HandleReliableFragment(peerId, payload);
-                return;
-            }
-
-            OnDataReady?.Invoke(peerId, payload);
-        }
-
-        private void HandleReliableFragment(ulong peerId, byte[] data)
-        {
-            if (data.Length < FragmentHeaderSize)
-            {
-                Log.Warning(Tag, $"Truncated reliable fragment from peer {peerId}: {data.Length} bytes");
-                return;
-            }
-
-            uint transferId = ReadUInt32LE(data, 1);
-            int chunkIndex = ReadInt32LE(data, 5);
-            int chunkCount = ReadInt32LE(data, 9);
-            int totalBytes = ReadInt32LE(data, 13);
-
-            if (transferId == 0
-                || chunkIndex < 0
-                || chunkCount <= 0
-                || chunkCount > MaxFragmentCount
-                || chunkIndex >= chunkCount
-                || totalBytes <= 0
-                || totalBytes > MaxFragmentedPayloadBytes)
-            {
-                Log.Warning(Tag, $"Rejected malformed reliable fragment from peer {peerId}");
-                return;
-            }
-
-            int chunkBytes = data.Length - FragmentHeaderSize;
-            if (!_incomingFragments.TryGetValue(peerId, out var transfers))
-            {
-                transfers = new Dictionary<uint, FragmentTransfer>();
-                _incomingFragments[peerId] = transfers;
-            }
-
-            if (!transfers.TryGetValue(transferId, out var transfer))
-            {
-                transfer = new FragmentTransfer(transferId, chunkCount, totalBytes);
-                transfers[transferId] = transfer;
-                Log.Info(Tag, $"Receiving fragmented reliable payload from peer {peerId}: " +
-                              $"{totalBytes} bytes in {chunkCount} fragments");
-            }
-
-            if (!transfer.TryAdd(chunkIndex, data, FragmentHeaderSize, chunkBytes))
-                return;
-
-            if (!transfer.IsComplete)
-                return;
-
-            transfers.Remove(transferId);
-            OnDataReady?.Invoke(peerId, transfer.Assemble());
+            if (payload != null) OnDataReady?.Invoke(peerId, payload);
         }
 
         private void HandleAck(ulong peerId, byte[] data)
@@ -495,12 +553,34 @@ namespace TCAMultiplayer.Protocol
 
             if (_pendingByPeer.TryGetValue(peerId, out var pending))
             {
-                if (pending.Remove(seq))
+                if (pending.TryGetValue(seq, out var acked))
                 {
+                    pending.Remove(seq);
+                    // Karn's algorithm: only update SRTT/RTTVAR from unambiguous first-attempt ACKs.
+                    if (acked.RetryCount == 0 && acked.FirstSendAge > 0f && acked.FirstSendAge <= 5f)
+                        ObserveRttSample(peerId, acked.FirstSendAge);
                     Interlocked.Increment(ref _totalReliableAcked);
                     Log.Debug(Tag, $"ACK received seq={seq} from peer {peerId}");
                 }
             }
+        }
+
+        private void ObserveRttSample(ulong peerId, float sampleSeconds)
+        {
+            if (!_peerRtt.TryGetValue(peerId, out var state))
+                state = default;
+            if (!state.Initialized)
+            {
+                state.Srtt = sampleSeconds;
+                state.RttVar = sampleSeconds * 0.5f;
+                state.Initialized = true;
+            }
+            else
+            {
+                state.RttVar = 0.75f * state.RttVar + 0.25f * Math.Abs(state.Srtt - sampleSeconds);
+                state.Srtt = 0.875f * state.Srtt + 0.125f * sampleSeconds;
+            }
+            _peerRtt[peerId] = state;
         }
 
         private void SendAck(ulong peerId, uint seq)
@@ -534,6 +614,8 @@ namespace TCAMultiplayer.Protocol
         private int GetMaxReliablePayloadBytes()
         {
             int maxPacketSize = _config.MaxPacketSize > 0 ? _config.MaxPacketSize : 1400;
+            if (_transport is ITransportFrameLimits limits && limits.MaxFrameBytes > 0)
+                maxPacketSize = Math.Min(maxPacketSize, limits.MaxFrameBytes);
             return Math.Max(MinFragmentChunkBytes, maxPacketSize - TransportEnvelopeBytes - ReliableHeaderSize);
         }
 
@@ -554,27 +636,21 @@ namespace TCAMultiplayer.Protocol
             buffer[offset + 3] = (byte)(value >> 24);
         }
 
-        private static uint ReadUInt32LE(byte[] buffer, int offset)
-        {
-            return (uint)(buffer[offset]
-                | (buffer[offset + 1] << 8)
-                | (buffer[offset + 2] << 16)
-                | (buffer[offset + 3] << 24));
-        }
-
         private static void WriteInt32LE(byte[] buffer, int offset, int value)
         {
             WriteUInt32LE(buffer, offset, unchecked((uint)value));
         }
 
-        private static int ReadInt32LE(byte[] buffer, int offset)
-        {
-            return unchecked((int)ReadUInt32LE(buffer, offset));
-        }
-
         // ═══════════════════════════════════════════════════════════════
         //  Internal types
         // ═══════════════════════════════════════════════════════════════
+
+        private struct PeerRttState
+        {
+            public bool Initialized;
+            public float Srtt;
+            public float RttVar;
+        }
 
         private class PendingPacket
         {
@@ -582,63 +658,8 @@ namespace TCAMultiplayer.Protocol
             public uint SequenceNumber;
             public byte[] FramedData;   // Full wire packet (marker + seq + payload)
             public float TimeSinceSend;
+            public float FirstSendAge;
             public int RetryCount;
-        }
-
-        private sealed class FragmentTransfer
-        {
-            private readonly byte[][] _chunks;
-            private int _receivedCount;
-
-            public FragmentTransfer(uint transferId, int chunkCount, int totalBytes)
-            {
-                TransferId = transferId;
-                ChunkCount = chunkCount;
-                TotalBytes = totalBytes;
-                _chunks = new byte[chunkCount][];
-            }
-
-            public uint TransferId { get; }
-            public int ChunkCount { get; }
-            public int TotalBytes { get; }
-            public bool IsComplete => _receivedCount == ChunkCount;
-
-            public bool TryAdd(int index, byte[] source, int offset, int length)
-            {
-                if (index < 0 || index >= ChunkCount || source == null || length < 0)
-                    return false;
-                if (_chunks[index] != null)
-                    return false;
-
-                var chunk = new byte[length];
-                if (length > 0)
-                    Buffer.BlockCopy(source, offset, chunk, 0, length);
-                _chunks[index] = chunk;
-                _receivedCount++;
-                return true;
-            }
-
-            public byte[] Assemble()
-            {
-                var result = new byte[TotalBytes];
-                int offset = 0;
-                for (int i = 0; i < _chunks.Length; i++)
-                {
-                    var chunk = _chunks[i];
-                    if (chunk == null)
-                        throw new InvalidOperationException("Reliable fragment transfer is incomplete");
-                    if (offset + chunk.Length > result.Length)
-                        throw new InvalidOperationException("Reliable fragment transfer overflow");
-
-                    Buffer.BlockCopy(chunk, 0, result, offset, chunk.Length);
-                    offset += chunk.Length;
-                }
-
-                if (offset != result.Length)
-                    throw new InvalidOperationException("Reliable fragment transfer size mismatch");
-
-                return result;
-            }
         }
 
         public struct ReliabilityStats
@@ -656,9 +677,10 @@ namespace TCAMultiplayer.Protocol
         ///
         /// Window logic:
         ///   - Track highest received sequence
-        ///   - Keep a HashSet of sequences within [highest - WindowSize + 1, highest]
+        ///   - Keep one bit per sequence within [highest - WindowSize + 1, highest],
+        ///     stored at slot (sequence mod WindowSize)
         ///   - Sequences below the window are assumed already received (stale)
-        ///   - Sequences above the window advance it
+        ///   - Sequences above the window advance it, clearing only the slots they reuse
         ///
         /// Wraparound: uses signed distance (int cast of uint difference)
         /// to correctly handle uint overflow at the 32-bit boundary.
@@ -667,7 +689,9 @@ namespace TCAMultiplayer.Protocol
         {
             private uint _highestSeq;
             private bool _initialized;
-            private readonly HashSet<uint> _receivedSet = new HashSet<uint>();
+            // A full-set prune ran on every new sequence once the window was full;
+            // a ring bitmap keeps marking and window advance O(1) amortized.
+            private readonly ulong[] _receivedBits = new ulong[DedupWindowSize / 64];
 
             /// <summary>
             /// Signed distance from <paramref name="a"/> to <paramref name="b"/>.
@@ -694,8 +718,8 @@ namespace TCAMultiplayer.Protocol
                 if (dist < -(DedupWindowSize - 1))
                     return true;
 
-                // Within window — check if we've seen it
-                return _receivedSet.Contains(seq);
+                // Within window (or ahead of it, whose slots are clear) — check if we've seen it
+                return dist <= 0 && IsMarked(seq);
             }
 
             /// <summary>
@@ -707,46 +731,36 @@ namespace TCAMultiplayer.Protocol
                 {
                     _highestSeq = seq;
                     _initialized = true;
-                    _receivedSet.Add(seq);
+                    Array.Clear(_receivedBits, 0, _receivedBits.Length);
+                    SetMarked(seq);
                     return;
                 }
 
                 int dist = SequenceDistance(_highestSeq, seq);
 
-                if (dist > 0)
-                {
-                    // New highest — advance window
-                    _highestSeq = seq;
-                    PruneWindow();
-                }
-
-                _receivedSet.Add(seq);
-            }
-
-            /// <summary>
-            /// Remove entries that have fallen outside the dedup window.
-            /// </summary>
-            private void PruneWindow()
-            {
-                if (_receivedSet.Count <= DedupWindowSize)
+                // Its slot now belongs to a newer in-window sequence.
+                if (dist < -(DedupWindowSize - 1))
                     return;
 
-                // Remove sequences that are below the window floor
-                var toRemove = new List<uint>();
-                foreach (uint s in _receivedSet)
+                if (dist > 0)
                 {
-                    int dist = SequenceDistance(_highestSeq, s);
-                    if (dist < -(DedupWindowSize - 1))
-                    {
-                        toRemove.Add(s);
-                    }
+                    // New highest — advance window. Each reused slot held a
+                    // sequence that has just fallen below the window floor.
+                    if (dist >= DedupWindowSize)
+                        Array.Clear(_receivedBits, 0, _receivedBits.Length);
+                    else
+                        for (int step = 1; step <= dist; step++)
+                            ClearMarked(unchecked(_highestSeq + (uint)step));
+                    _highestSeq = seq;
                 }
 
-                foreach (uint s in toRemove)
-                {
-                    _receivedSet.Remove(s);
-                }
+                SetMarked(seq);
             }
+
+            private bool IsMarked(uint seq) => (_receivedBits[Slot(seq) >> 6] & (1UL << (Slot(seq) & 63))) != 0;
+            private void SetMarked(uint seq) => _receivedBits[Slot(seq) >> 6] |= 1UL << (Slot(seq) & 63);
+            private void ClearMarked(uint seq) => _receivedBits[Slot(seq) >> 6] &= ~(1UL << (Slot(seq) & 63));
+            private static int Slot(uint seq) => (int)(seq & (DedupWindowSize - 1));
         }
     }
 }

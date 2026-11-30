@@ -1,0 +1,656 @@
+// Managed native boundaries only. Production packet acceptance, adapter bodies,
+// codec, world store, dispatcher, receipt tracker, scheduler and join readback
+// are copied verbatim by TerminalCampaignConsistencyFixture.ps1. No game runs.
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Reflection;
+using System.Reflection.Emit;
+using Falcon.Damage;
+using Falcon.Factions;
+using Falcon.Targeting;
+using Falcon.UniversalAircraft;
+using Falcon.Vehicles;
+using TCAMultiplayer.Core;
+using TCAMultiplayer.Game;
+using TCAMultiplayer.Protocol;
+using TCAMultiplayer.Sync;
+using UnityEngine;
+
+static class Checks
+{
+    static int passed, failed;
+    internal static void Require(bool value, string message) { if (!value) throw new Exception(message); }
+    internal static void At(float time) { Time.time = Time.unscaledTime = Time.fixedTime = time; Time.frameCount++; }
+    internal static void Run(string name, Action action)
+    {
+        At(100); TargetManagement.Reset(); JVehicle2.FactoryCalls = 0; AircraftSpawner.FactoryCalls = 0;
+        TCAMultiplayer.Patches.DamagePatch.NetworkDamageDepth = 0; Log.Warnings.Clear();
+        try { action(); passed++; Console.WriteLine("PASS " + name); }
+        catch (Exception e) { failed++; Console.WriteLine("FAIL " + name + ": " + e); }
+    }
+    internal static CampaignEntityStatePacket Packet(byte type, bool alive = false, bool destroyed = true, uint id = 1, uint sequence = 20)
+        => new CampaignEntityStatePacket { EntityId = id, EntityType = type, SequenceNumber = sequence,
+            DataName = type == 1 ? "AI" : "M113", FactionName = "blue", Coalition = 1,
+            PosX = 100 + id * 10, PosZ = 200, RotW = 1, IsAlive = alive, Destroyed = destroyed };
+    internal static CampaignEntityStatePacket Dead(CampaignEntityStatePacket live, bool destroyed = true)
+    { live.SequenceNumber++; live.IsAlive = false; live.Destroyed = destroyed; return live; }
+    internal static void NoFactories() => Require(JVehicle2.FactoryCalls == 0 && AircraftSpawner.FactoryCalls == 0,
+        "terminal path called a live factory: vehicle=" + JVehicle2.FactoryCalls + " aircraft=" + AircraftSpawner.FactoryCalls);
+    static int Main()
+    {
+        CampaignEntityStateManager.RunChecks(); NativeWorldReplication.RunChecks();
+        Console.WriteLine("RESULT " + passed + " passed; " + failed + " failed"); return failed == 0 ? 0 : 1;
+    }
+}
+
+namespace HarmonyLib
+{
+    public static class AccessTools
+    {
+        public delegate ref F FieldRef<T,F>(T instance);
+        public static FieldRef<T,F> FieldRefAccess<T,F>(string name)
+        {
+            var field = typeof(T).GetField(name, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+            var assembly = AppDomain.CurrentDomain.DefineDynamicAssembly(new AssemblyName("TerminalRefs" + Guid.NewGuid().ToString("N")), AssemblyBuilderAccess.Run);
+            var type = assembly.DefineDynamicModule("refs").DefineType("Refs", TypeAttributes.Public);
+            var method = type.DefineMethod("fieldref", MethodAttributes.Public | MethodAttributes.Static, typeof(F).MakeByRefType(), new[] { typeof(T) });
+            var il = method.GetILGenerator(); il.Emit(OpCodes.Ldarg_0); il.Emit(OpCodes.Ldflda, field); il.Emit(OpCodes.Ret);
+            return (FieldRef<T,F>)Delegate.CreateDelegate(typeof(FieldRef<T,F>), type.CreateType().GetMethod("fieldref"));
+        }
+    }
+}
+namespace UnityEngine
+{
+    public class Object
+    {
+        public bool Gone, RefuseDestroy; public int ThrowOnDestroy, DestroyAttempts;
+        public virtual string name { get; set; }
+        static bool Missing(Object o) => ReferenceEquals(o, null) || o.Gone
+            || (o is Component c && c.gameObject.HierarchyGone) || (o is GameObject g && g.HierarchyGone);
+        public static bool operator ==(Object a, Object b) => Missing(a) ? Missing(b) : !Missing(b) && ReferenceEquals(a,b);
+        public static bool operator !=(Object a, Object b) => !(a == b);
+        public override bool Equals(object o) => ReferenceEquals(this, o);
+        public override int GetHashCode() => System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(this);
+        public static void Destroy(Object o)
+        {
+            if (ReferenceEquals(o, null)) return;
+            o.DestroyAttempts++;
+            if (o.ThrowOnDestroy-- > 0) throw new InvalidOperationException("injected native deletion exception");
+            // Refusal also models deferred Unity Destroy before the next frame.
+            if (!o.RefuseDestroy) o.Gone = true;
+        }
+    }
+    public class GameObject : Object
+    {
+        public Transform transform; public bool activeSelf = true;
+        public bool HierarchyGone => Gone || (transform.parent != null && transform.parent.gameObject.HierarchyGone);
+        public bool activeInHierarchy => activeSelf && !HierarchyGone && (transform.parent == null || transform.parent.gameObject.activeInHierarchy);
+        internal List<Component> components = new List<Component>();
+        public GameObject(string n = "object") { name = n; transform = new Transform { gameObject = this }; components.Add(transform); }
+        public void SetActive(bool value) { activeSelf = value; }
+        public T AddComponent<T>() where T : Component, new() { var c = new T { gameObject = this }; components.Add(c); return c; }
+        public T GetComponent<T>() where T : class => components.FirstOrDefault(c => c is T && c != null) as T;
+        public GameObject Child(string n) { var g = new GameObject(n); g.transform.parent = transform; transform.children.Add(g.transform); return g; }
+    }
+    public class Component : Object
+    {
+        public GameObject gameObject; public Transform transform => gameObject.transform;
+        public override string name { get => gameObject.name; set => gameObject.name = value; }
+        public T GetComponent<T>() where T : class => gameObject.GetComponent<T>();
+        public T GetComponentInParent<T>() where T : class
+        { for (var p = transform; p != null; p = p.parent) { var c = p.GetComponent<T>(); if (c != null) return c; } return null; }
+        public T[] GetComponentsInChildren<T>(bool include = true) where T : class
+            => gameObject.components.Where(c => c is T && c != null).Cast<T>()
+                .Concat(transform.children.SelectMany(c => c.GetComponentsInChildren<T>(include))).ToArray();
+        public T GetComponentInChildren<T>(bool include = true) where T : class => GetComponentsInChildren<T>(include).FirstOrDefault();
+    }
+    public class Behaviour : Component { public bool enabled = true; public bool isActiveAndEnabled => enabled; }
+    public class Transform : Component
+    {
+        public Transform parent; public List<Transform> children = new List<Transform>(); public Vector3 position; public Quaternion rotation;
+        public void SetPositionAndRotation(Vector3 p, Quaternion r) { position = p; rotation = r; }
+    }
+    public struct Vector3
+    {
+        public float x,y,z; public Vector3(float a,float b,float c) { x=a; y=b; z=c; }
+        public float sqrMagnitude => x*x+y*y+z*z;
+        public static Vector3 operator -(Vector3 a,Vector3 b) => new Vector3(a.x-b.x,a.y-b.y,a.z-b.z);
+    }
+    public struct Quaternion
+    {
+        public float x,y,z,w; public Quaternion(float a,float b,float c,float d) { x=a; y=b; z=c; w=d; }
+        public static Quaternion identity => new Quaternion(0,0,0,1);
+    }
+    public static class Time { public static float time, unscaledTime, fixedTime; public static int frameCount; }
+}
+namespace UnityEngine.AI
+{
+    public class NavMeshAgent : Behaviour { public bool updatePosition { get; set; } = true; public bool updateRotation { get; set; } = true; public bool isStopped { get; set; } }
+}
+namespace Falcon.Factions
+{
+    public enum Coalition : byte { Neutral, Blue, Red }
+    public class JFaction { public string Name; public Coalition Coalition; }
+}
+namespace Falcon { public static class GameDataFactions { public static JFaction GetByName(string n) => new JFaction { Name = n, Coalition = n == "blue" ? Coalition.Blue : Coalition.Red }; } }
+public class NativeData { public string Name; }
+namespace Falcon.Targeting
+{
+    public enum TargetType { Structure, Vehicle, Aircraft }
+    public class Target : Behaviour
+    {
+        public string Faction, DataName; public Coalition Coalition; public bool IsDestroyed; public TargetType TargetType;
+        public static bool IsSurfaceTarget(TargetType t) => t != TargetType.Aircraft;
+    }
+    public class Radar : Behaviour { public bool IsActive; public void SetActive(bool b) { IsActive = b; } }
+    public static class TargetManagement
+    {
+        internal static List<Target> Registry = new List<Target>(); internal static bool Unavailable; internal static int ThrowReads;
+        public static List<Target> AllTargets { get { if (ThrowReads-- > 0) throw new InvalidOperationException("injected registry discovery exception"); return Unavailable ? null : Registry; } }
+        internal static void Reset() { Registry.Clear(); Unavailable = false; ThrowReads = 0; }
+    }
+}
+namespace Falcon.Damage
+{
+    public class Damageable : Behaviour
+    {
+        public bool IsDestroyed, IsInvincible, RefuseDeath; public int DeathEvents, InstantCalls;
+        public void InstantlyDestroy() { InstantCalls++; if (!RefuseDeath && !IsDestroyed) { IsDestroyed = true; DeathEvents++; } }
+    }
+}
+namespace Falcon.UniversalAircraft
+{
+    public class UniAircraft : Behaviour { public Target Target; public NativeData Data; public bool Lights; public void SetLightsOn(bool b) { Lights = b; } }
+}
+namespace Falcon.Vehicles
+{
+    public class JVehicle2 : Behaviour
+    {
+        public Target Target; public Damageable Damage; public NativeData Data;
+        public int DestroyVehicleCalls, ControllerStopTouches; public bool RemoveAllocationOnDeath;
+        public static int FactoryCalls;
+        public void DestroyVehicle()
+        {
+            DestroyVehicleCalls++; Damage?.InstantlyDestroy();
+            // Two native boundaries: a retained noncombat body, or a separate
+            // wreck plus completed deletion of this original JVehicle2 allocation.
+            if (RemoveAllocationOnDeath && Damage != null && Damage.IsDestroyed) UnityEngine.Object.Destroy(gameObject);
+        }
+        public static JVehicle2 SpawnVehicle(string name, JFaction f, Vector3 p, Quaternion q, bool groundClamp)
+        { FactoryCalls++; return SceneVehicle(name, f.Name, (byte)f.Coalition, p); }
+        internal static JVehicle2 SceneVehicle(string name, string faction, byte coalition, Vector3 p)
+        {
+            var g = new GameObject(name); g.transform.position = p; var v = g.AddComponent<JVehicle2>(); v.Data = new NativeData { Name = name };
+            v.Target = g.AddComponent<Target>(); v.Target.Faction = faction; v.Target.Coalition = (Coalition)coalition; v.Target.TargetType = TargetType.Vehicle;
+            v.Damage = g.AddComponent<Damageable>(); TargetManagement.Registry.Add(v.Target); return v;
+        }
+    }
+}
+namespace TCAMultiplayer.Core
+{
+    public enum MultiplayerGameMode { CampaignPvE, Dogfight }
+    public class GameSession { public bool IsHost; public ulong LocalPeerId = 2; public MultiplayerGameMode GameMode = MultiplayerGameMode.CampaignPvE; public object GetPlayer(ulong id) => null; }
+    public static class ModConfig { public static ConfigValue RemoteInterpolationDelaySeconds; }
+    public class ConfigValue { public float Value; }
+    public static class Log { public static List<string> Warnings = new List<string>(); public static void Debug(string a,string b) { } public static void Info(string a,string b) { } public static void Warning(string a,string b) { Warnings.Add(b); } }
+    public static class PerfProbe { public static void CountAcquireAttempt() { } }
+}
+namespace TCAMultiplayer.Patches { public static class DamagePatch { public static int NetworkDamageDepth; } }
+namespace TCAMultiplayer.Protocol
+{
+    public static partial class PacketSerializer
+    {
+        const string Tag = "fixture"; static void LogWarning(string message) => Log.Warning(Tag,message);
+        internal static object DeserializeCampaignRuntimeSnapshot(byte[] b) => throw new InvalidOperationException("unrelated campaign runtime adapter invoked");
+    }
+    internal class WorldActorState { internal bool Alive; internal static WorldActorState Deserialize(byte[] b) => throw new InvalidOperationException("unrelated player aircraft codec invoked"); }
+    internal class WorldDamageState { internal ulong Actor; internal static WorldDamageState Deserialize(byte[] b) => throw new InvalidOperationException("unrelated damage codec invoked"); }
+}
+namespace TCAMultiplayer.Game
+{
+    public class FloatingOriginService { public Vector3 AbsoluteToLocal(double x,double y,double z) => new Vector3((float)x,(float)y,(float)z); }
+    public class AircraftSpawner
+    {
+        internal readonly Dictionary<uint,UniAircraft> Aircraft = new Dictionary<uint,UniAircraft>(); internal static int FactoryCalls;
+        // Managed allocation boundary: independent root ownership survives the
+        // UniAircraft component becoming Unity fake-null. Production spawner
+        // methods are not extracted by this fixture; the receipt says so.
+        internal readonly Dictionary<uint,GameObject> Roots = new Dictionary<uint,GameObject>();
+        public UniAircraft GetCampaignAircraft(uint id) => Aircraft.TryGetValue(id,out var a) ? a : null;
+        internal GameObject GetCampaignAircraftRoot(uint id) => Roots.TryGetValue(id,out var root) ? root : null;
+        public void DestroyCampaignAircraft(uint id)
+        {
+            if (Roots.TryGetValue(id,out var root)) { if(root!=null) UnityEngine.Object.Destroy(root); Roots.Remove(id); }
+            if (Aircraft.TryGetValue(id,out var a) && a!=null && a.gameObject!=null) UnityEngine.Object.Destroy(a.gameObject);
+            Aircraft.Remove(id);
+        }
+        public JFaction ResolveCampaignFaction(string n, byte c) => new JFaction { Name=n, Coalition=(Coalition)c };
+        public UniAircraft SpawnCampaignAircraft(uint id,string n,string f,byte c,Vector3 p,Quaternion q)
+        {
+            FactoryCalls++; var g = new GameObject(n); g.transform.position = p; var a = g.AddComponent<UniAircraft>(); a.Data = new NativeData { Name=n };
+            a.Target = g.AddComponent<Target>(); a.Target.Faction=f; a.Target.Coalition=(Coalition)c; a.Target.TargetType=TargetType.Aircraft; Aircraft[id]=a; Roots[id]=g; return a;
+        }
+    }
+    internal class CampaignPvEManager
+    {
+        internal bool WorldSnapshotMatches(object p) => throw new InvalidOperationException("unrelated runtime adapter");
+        internal bool EnsureWorldSnapshot(object p) => throw new InvalidOperationException("unrelated runtime adapter");
+    }
+    public sealed partial class CampaignEntityStateManager
+    {
+        // Fields/native configuration only; method logic is extracted production.
+        bool _disposed; readonly GameSession _session = new GameSession(); readonly AircraftSpawner _spawner = new AircraftSpawner();
+        readonly FloatingOriginService _originService = new FloatingOriginService();
+        readonly Dictionary<uint,ClientEntityState> _clientAircraft = new Dictionary<uint,ClientEntityState>();
+        readonly Dictionary<uint,ClientVehicleState> _clientVehicles = new Dictionary<uint,ClientVehicleState>();
+        readonly Dictionary<UniAircraft,uint> _clientAircraftByInstance = new Dictionary<UniAircraft,uint>();
+        readonly Dictionary<JVehicle2,uint> _boundClientVehicles = new Dictionary<JVehicle2,uint>();
+        readonly Dictionary<Target,JVehicle2> _bindScanCache = new Dictionary<Target,JVehicle2>();
+        readonly HashSet<uint> _endedEntityTombstones = new HashSet<uint>(); readonly List<uint> _staleClientScratch = new List<uint>();
+        readonly Queue<uint> _pendingAircraftSpawns = new Queue<uint>(); int _spawnBudgetFrame = -1, _bindScanCacheFrame = -1;
+        class HostEntityState { internal uint EntityId; internal JVehicle2 Vehicle; }
+        readonly Dictionary<int,HostEntityState> _hostVehicles = new Dictionary<int,HostEntityState>();
+        internal Action<CampaignEntityStatePacket,Target> PublishWorldState = (p,t) => { };
+        public Func<ulong,Target> TargetResolver;
+        static bool GetAreLightsOn(UniAircraft a) => a.Lights;
+#if BEFORE_TERMINAL_API
+        // Frozen source had no API. Absence must fail these new assertions;
+        // these shims do not implement terminal semantics or change dispatch.
+        internal bool EnsureTerminalClientReplica(CampaignEntityStatePacket p) => false;
+        internal bool TerminalClientReplicaMatches(CampaignEntityStatePacket p) => false;
+#endif
+        internal void Pump() { ProcessPendingAircraftSpawns(); CleanupTimedOutClientEntities(); }
+        internal void Prime(CampaignEntityStatePacket p)
+        {
+            HandleStatePacket(p); Pump(); Checks.Require(EnsureClientReplica(p.EntityId), "living setup did not materialize");
+        }
+        internal static JVehicle2 Scene(CampaignEntityStatePacket p, float offset = 0)
+            => JVehicle2.SceneVehicle(p.DataName,p.FactionName,p.Coalition,new Vector3((float)p.PosX+offset,(float)p.PosY,(float)p.PosZ));
+        internal static void RunChecks()
+        {
+            foreach(byte type in new byte[] { 1, 2 })
+            {
+                byte kind=type;
+                Checks.Run("Adapter " + kind + " component-only loss preserves conflicting root ownership", () => {
+                    var m=new CampaignEntityStateManager(); var live=Checks.Packet(kind,true,false); m.Prime(live);
+                    Component body=kind==1 ? (Component)m.GetAircraft(1) : m.GetVehicle(1); var root=body.gameObject;
+                    var target=root.GetComponent<Target>();
+                    if(kind==1) m._clientAircraftByInstance[(UniAircraft)body]=99;
+                    else m._boundClientVehicles[(JVehicle2)body]=99;
+                    UnityEngine.Object.Destroy(body);
+                    Checks.Require(body==null && !ReferenceEquals(body,null) && root!=null && target!=null, "component-only ownership setup invalid");
+                    var dead=Checks.Dead(live); m.HandleStatePacket(dead);
+                    bool repaired=m.EnsureTerminalClientReplica(dead);
+                    Console.WriteLine("MEASURE component_owner " + kind + " rootAlive="+(root!=null)+" rootDestroyAttempts="+root.DestroyAttempts+" repaired="+repaired);
+                    Checks.Require(root!=null && root.activeInHierarchy && root.DestroyAttempts==0 && target!=null, "fake-null component bypassed conflicting root ownership");
+                    Checks.Require(!repaired && !m.TerminalClientReplicaMatches(dead), "foreign retained root was certified absent");
+                });
+            }
+            Checks.Run("Adapter component-only vehicle loss quiet despawn deletes retained root without death", () => {
+                var m=new CampaignEntityStateManager(); var live=Checks.Packet(2,true,false); m.Prime(live); var body=m.GetVehicle(1);
+                var root=body.gameObject; var target=body.Target; var damage=body.Damage; UnityEngine.Object.Destroy(body);
+                Checks.Require(body==null && root!=null && target!=null && damage!=null, "component-only quiet setup invalid");
+                var dead=Checks.Dead(live,false); m.HandleStatePacket(dead);
+                Checks.Require(root==null && m.EnsureTerminalClientReplica(dead) && m.TerminalClientReplicaMatches(dead), "quiet despawn leaked retained root");
+                Checks.Require(body.DestroyVehicleCalls==0 && damage.DeathEvents==0, "quiet component cleanup emitted death");
+            });
+            foreach(bool foreign in new[] { false, true })
+            {
+                bool conflict=foreign;
+                Checks.Run("Adapter component-only vehicle loss repair release " + (conflict ? "preserves foreign root" : "deletes owned root"), () => {
+                    var m=new CampaignEntityStateManager(); var live=Checks.Packet(2,true,false); m.Prime(live); var body=m.GetVehicle(1);
+                    var root=body.gameObject; var target=body.Target; var damage=body.Damage; var state=m._clientVehicles[1];
+                    if(conflict) m._boundClientVehicles[body]=99;
+                    UnityEngine.Object.Destroy(body);
+                    Checks.Require(body==null && root!=null && target!=null, "component-only repair setup invalid");
+                    Checks.Require(m.InvalidateClientReplicaForRepair(1,target), "same accepted binding was not released for repair");
+                    Checks.Require(conflict ? root!=null && root.activeInHierarchy && root.DestroyAttempts==0 : root==null && root.DestroyAttempts==1,
+                        "repair release ignored retained root ownership");
+                    Checks.Require(state.BoundRoot==null && !state.IsEnded && !m._endedEntityTombstones.Contains(1)
+                        && state.LastPacket.SequenceNumber==live.SequenceNumber && body.DestroyVehicleCalls==0 && damage.DeathEvents==0,
+                        "temporary repair changed canonical lifetime or emitted death");
+                });
+            }
+            foreach (byte type in new byte[] { 1, 2 })
+            {
+                byte kind = type;
+                Checks.Run("Adapter " + kind + " absent terminal requires accepted packet", () => {
+                    var m=new CampaignEntityStateManager(); var p=Checks.Packet(kind);
+                    Checks.Require(!m.TerminalClientReplicaMatches(p) && !m.EnsureTerminalClientReplica(p), "unaccepted absence verified");
+                    m.HandleStatePacket(p); Checks.Require(m.EnsureTerminalClientReplica(p) && m.TerminalClientReplicaMatches(p), "accepted absence pending");
+                    Checks.Require(!m.EnsureClientReplica(p.EntityId), "terminal accepted as living"); m.Pump(); Checks.NoFactories();
+                });
+                Checks.Run("Adapter " + kind + " stale terminal then newer living, then terminal is irreversible", () => {
+                    var m=new CampaignEntityStateManager(); var live=Checks.Packet(kind,true,false,1,20); m.Prime(live);
+                    var stale=Checks.Dead(live); stale.SequenceNumber=19; m.HandleStatePacket(stale);
+                    Checks.Require(m.ClientReplicaMatches(1) && !m.EnsureTerminalClientReplica(stale), "stale terminal accepted");
+                    live.SequenceNumber=21; m.HandleStatePacket(live); Checks.Require(m.EnsureClientReplica(1), "new living packet rejected");
+                    var dead=Checks.Dead(live); m.HandleStatePacket(dead); Checks.Require(m.EnsureTerminalClientReplica(dead), "terminal failed");
+                    live.SequenceNumber=100; m.HandleStatePacket(live); m.Pump();
+                    Checks.Require(!m.ClientReplicaMatches(1) && m.TerminalClientReplicaMatches(dead), "newer living packet resurrected terminal id");
+                });
+                Checks.Run("Adapter " + kind + " refused deletion remains pending after maps are removed", () => {
+                    var m=new CampaignEntityStateManager(); var live=Checks.Packet(kind,true,false); m.Prime(live);
+                    var native=kind==1 ? m.GetAircraft(1).gameObject : m.GetVehicle(1).gameObject;
+                    native.RefuseDestroy=true; var dead=Checks.Dead(live,false); m.HandleStatePacket(dead);
+                    Checks.Require(!m.TerminalClientReplicaMatches(dead) && !m.EnsureTerminalClientReplica(dead) && native!=null, "dropped maps counted as deletion");
+                    native.RefuseDestroy=false; Checks.At(101);
+                    Checks.Require(m.EnsureTerminalClientReplica(dead) && native==null && m.TerminalClientReplicaMatches(dead), "captured allocation not retried");
+                });
+                Checks.Run("Adapter " + kind + " terminal receipt rejects altered descriptor", () => {
+                    var m=new CampaignEntityStateManager(); var p=Checks.Packet(kind); m.HandleStatePacket(p);
+                    var variants=new List<CampaignEntityStatePacket>(); var q=p; q.SequenceNumber++; variants.Add(q);
+                    q=p; q.DataName="foreign"; variants.Add(q); q=p; q.FactionName="red"; variants.Add(q); q=p; q.Coalition=2; variants.Add(q);
+                    q=p; q.Destroyed=!q.Destroyed; variants.Add(q); q=p; q.EntityType=(byte)(3-kind); variants.Add(q);
+                    foreach(var forged in variants) Checks.Require(!m.EnsureTerminalClientReplica(forged) && !m.TerminalClientReplicaMatches(forged), "altered terminal verified");
+                    Checks.Require(m.TerminalClientReplicaMatches(p), "original receipt lost"); Checks.NoFactories();
+                });
+            }
+            Checks.Run("Adapter healthy destroyed wreck retained through 60 seconds, cleanup after", () => {
+                var m=new CampaignEntityStateManager(); var live=Checks.Packet(2,true,false); m.Prime(live); var v=m.GetVehicle(1); var d=v.Damage; var dead=Checks.Dead(live);
+                m.HandleStatePacket(dead); Checks.Require(m.EnsureTerminalClientReplica(dead), "wreck unverified");
+                for(int i=0;i<5;i++) { m.HandleStatePacket(dead); Checks.Require(m.EnsureTerminalClientReplica(dead), "duplicate readback"); }
+                Checks.At(160); m.Pump(); Checks.Require(v!=null && m.TerminalClientReplicaMatches(dead), "wreck removed before retention boundary");
+                Checks.At(160.01f); m.Pump(); Checks.Require(v==null && m.TerminalClientReplicaMatches(dead), "cleanup not verified");
+                Checks.Require(v.DestroyVehicleCalls==1 && d.DeathEvents==1, "duplicate native death");
+            });
+            Checks.Run("Adapter native death completed original allocation cleanup", () => {
+                var m=new CampaignEntityStateManager(); var live=Checks.Packet(2,true,false); m.Prime(live); var v=m.GetVehicle(1); v.RemoveAllocationOnDeath=true;
+                var dead=Checks.Dead(live); m.HandleStatePacket(dead);
+                Checks.Require(v==null && m.EnsureTerminalClientReplica(dead) && m.TerminalClientReplicaMatches(dead), "completed native deletion pending");
+                Checks.Require(v.DestroyVehicleCalls==1, "native death replay");
+            });
+            Checks.Run("Adapter failed native death cleaned without replaying kill", () => {
+                var m=new CampaignEntityStateManager(); var live=Checks.Packet(2,true,false); m.Prime(live); var v=m.GetVehicle(1); v.Damage.RefuseDeath=true; var dead=Checks.Dead(live);
+                m.HandleStatePacket(dead); Checks.Require(!m.TerminalClientReplicaMatches(dead), "bad wreck verified");
+                Checks.Require(m.EnsureTerminalClientReplica(dead) && v==null && v.DestroyVehicleCalls==1 && v.Damage.DeathEvents==0, "repair replayed kill or left bad body");
+            });
+            Checks.Run("Adapter quiet vehicle despawn emits no death", () => {
+                var m=new CampaignEntityStateManager(); var live=Checks.Packet(2,true,false); m.Prime(live); var v=m.GetVehicle(1); var dead=Checks.Dead(live,false);
+                m.HandleStatePacket(dead); Checks.Require(m.EnsureTerminalClientReplica(dead) && v==null && v.DestroyVehicleCalls==0 && v.Damage.DeathEvents==0, "quiet despawn caused death");
+            });
+            Checks.Run("Adapter swapped visible Vehicle and foreign controller preserve foreign body", () => {
+                var m=new CampaignEntityStateManager(); var p=Checks.Packet(2,true,false); m.Prime(p); var owned=m.GetVehicle(1);
+                Checks.At(101); m.Prime(Checks.Packet(2,true,false,2)); var foreign=m.GetVehicle(2); var controller=m._clientVehicles[2].Controller;
+                m._clientVehicles[1].Vehicle=foreign; m._clientVehicles[1].Controller=controller; var dead=Checks.Dead(p); m.HandleStatePacket(dead);
+                Checks.Require(m.EnsureTerminalClientReplica(dead) && owned==null && foreign!=null && m.ClientReplicaMatches(2), "visible swap damaged foreign body");
+                Checks.Require(foreign.DestroyVehicleCalls==0 && controller.StopCalls==0 && foreign.ControllerStopTouches==0, "foreign native event");
+            });
+            Checks.Run("Adapter unknown foreign BoundVehicle without ownership proof is untouched", () => {
+                var m=new CampaignEntityStateManager(); var p=Checks.Packet(2,true,false); m.Prime(p); var foreign=Scene(Checks.Packet(2,true,false,8));
+                m._clientVehicles[1].BoundVehicle=foreign; var dead=Checks.Dead(p); m.HandleStatePacket(dead);
+                Checks.Require(!m.EnsureTerminalClientReplica(dead) && !m.TerminalClientReplicaMatches(dead), "unknown bound foreign verified");
+                Checks.Require(foreign!=null && foreign.gameObject.activeSelf && foreign.DestroyVehicleCalls==0 && foreign.gameObject.DestroyAttempts==0, "unowned allocation deleted");
+            });
+            Checks.Run("Adapter another registered BoundVehicle is untouched", () => {
+                var m=new CampaignEntityStateManager(); var p=Checks.Packet(2,true,false); m.Prime(p); Checks.At(101); m.Prime(Checks.Packet(2,true,false,2));
+                var foreign=m.GetVehicle(2); m._clientVehicles[1].BoundVehicle=foreign; var dead=Checks.Dead(p); m.HandleStatePacket(dead);
+                Checks.Require(!m.EnsureTerminalClientReplica(dead) && foreign!=null && m.ClientReplicaMatches(2) && foreign.DestroyVehicleCalls==0, "foreign reverse ownership ignored");
+            });
+            Checks.Run("Adapter swapped Aircraft and controller preserve foreign instance", () => {
+                var m=new CampaignEntityStateManager(); var p=Checks.Packet(1,true,false); m.Prime(p); var owned=m.GetAircraft(1);
+                Checks.At(101); m.Prime(Checks.Packet(1,true,false,2)); var foreign=m.GetAircraft(2); var controller=m._clientAircraft[2].Controller;
+                m._clientAircraft[1].Aircraft=foreign; m._clientAircraft[1].Controller=controller; var dead=Checks.Dead(p); m.HandleStatePacket(dead);
+                Checks.Require(m.EnsureTerminalClientReplica(dead) && owned==null && foreign!=null && controller!=null && m.ClientReplicaMatches(2), "foreign aircraft/controller deleted");
+            });
+            Checks.Run("Adapter conflicting aircraft reverse owner blocks deletion", () => {
+                var m=new CampaignEntityStateManager(); var p=Checks.Packet(1,true,false); m.Prime(p); var a=m.GetAircraft(1); m._clientAircraftByInstance[a]=99;
+                var dead=Checks.Dead(p); m.HandleStatePacket(dead);
+                Checks.Require(!m.EnsureTerminalClientReplica(dead) && a!=null && a.gameObject.activeSelf && a.gameObject.DestroyAttempts==0, "conflicting aircraft ownership deleted");
+            });
+            Checks.Run("Adapter partially registered aircraft still belongs to spawner", () => {
+                var m=new CampaignEntityStateManager(); var p=Checks.Packet(1,true,false); m.Prime(p); var a=m.GetAircraft(1); m._clientAircraftByInstance.Remove(a);
+                var dead=Checks.Dead(p); m.HandleStatePacket(dead); Checks.Require(m.EnsureTerminalClientReplica(dead) && a==null, "partial registration leaked allocation");
+            });
+            Checks.Run("Adapter lost spawner map retains reverse-owned aircraft for cleanup", () => {
+                var m=new CampaignEntityStateManager(); var p=Checks.Packet(1,true,false); m.Prime(p); var a=m.GetAircraft(1); m._spawner.Aircraft.Remove(1);
+                // Independent root ownership now attempts cleanup immediately;
+                // delay native deletion to retain the original retry assertion.
+                var root=a.gameObject; root.RefuseDestroy=true;
+                var dead=Checks.Dead(p); m.HandleStatePacket(dead);
+                Checks.Require(!m.TerminalClientReplicaMatches(dead) && a!=null, "lost map falsely proved absence");
+                root.RefuseDestroy=false;
+                Checks.Require(m.EnsureTerminalClientReplica(dead) && a==null && m.TerminalClientReplicaMatches(dead), "reverse-owned allocation leaked");
+            });
+            Checks.Run("Adapter terminal aircraft cleanup exception can retry", () => {
+                var m=new CampaignEntityStateManager(); var p=Checks.Packet(1,true,false); m.Prime(p); var a=m.GetAircraft(1); a.gameObject.ThrowOnDestroy=1; var dead=Checks.Dead(p);
+                bool threw=false; try { m.HandleStatePacket(dead); } catch(InvalidOperationException) { threw=true; }
+                Checks.Require(threw && !m.TerminalClientReplicaMatches(dead), "exception injection did not interrupt cleanup");
+                var alive=p; alive.SequenceNumber=99; m.HandleStatePacket(alive);
+                Checks.Require(m.EnsureTerminalClientReplica(dead) && a==null && !m.ClientReplicaMatches(1), "interrupted acceptance lost terminal state");
+            });
+            Checks.Run("Adapter child controllers stopped, drift audited without repeating event", () => {
+                var m=new CampaignEntityStateManager(); var p=Checks.Packet(2,true,false); m.Prime(p); var v=m.GetVehicle(1);
+                var child=v.gameObject.Child("turret").AddComponent<CampaignVehiclePuppetController>(); child._vehicle=v;
+                var agent=v.gameObject.Child("movement").AddComponent<UnityEngine.AI.NavMeshAgent>(); var dead=Checks.Dead(p); m.HandleStatePacket(dead);
+                Checks.Require(m.TerminalClientReplicaMatches(dead) && !child.enabled && child.StopCalls==1 && !agent.enabled, "child motion remained active");
+                child.enabled=true; Checks.Require(!m.TerminalClientReplicaMatches(dead), "enabled child controller not audited");
+                child.enabled=false; agent.enabled=true; Checks.Require(!m.TerminalClientReplicaMatches(dead), "enabled child agent not audited");
+                Checks.Require(m.EnsureTerminalClientReplica(dead) && v==null && child.StopCalls==1 && v.DestroyVehicleCalls==1, "drift repair replayed destruction");
+            });
+            Checks.Run("Adapter foreign child controller binding never stops foreign vehicle", () => {
+                var m=new CampaignEntityStateManager(); var p=Checks.Packet(2,true,false); m.Prime(p); var v=m.GetVehicle(1);
+                var foreign=Scene(Checks.Packet(2,true,false,8)); var child=v.gameObject.Child("foreign-bound").AddComponent<CampaignVehiclePuppetController>(); child._vehicle=foreign;
+                var dead=Checks.Dead(p); m.HandleStatePacket(dead); Checks.Require(!child.enabled && child.StopCalls==0, "foreign-bound controller stop invoked");
+                Checks.Require(m.EnsureTerminalClientReplica(dead) && v==null && foreign!=null && foreign.ControllerStopTouches==0 && foreign.DestroyVehicleCalls==0, "foreign vehicle mutated");
+            });
+            Checks.Run("Adapter late join dead record binds scene vehicle, never factory", () => {
+                var m=new CampaignEntityStateManager(); var p=Checks.Packet(2); var v=Scene(p); m.HandleStatePacket(p);
+                Checks.Require(m.EnsureTerminalClientReplica(p) && v.DestroyVehicleCalls==1 && v.Damage.IsDestroyed, "scene native not ended"); m.Pump(); Checks.NoFactories();
+            });
+            Checks.Run("Adapter ambiguous scene stays pending until unique resolution", () => {
+                var m=new CampaignEntityStateManager(); var p=Checks.Packet(2); var a=Scene(p); var b=Scene(p,1); m.HandleStatePacket(p);
+                Checks.Require(!m.TerminalClientReplicaMatches(p) && !m.EnsureTerminalClientReplica(p) && a.DestroyVehicleCalls==0 && b.DestroyVehicleCalls==0, "ambiguous scene verified or mutated");
+                TargetManagement.Registry.Remove(b.Target); Checks.At(101);
+                Checks.Require(m.EnsureTerminalClientReplica(p) && a.DestroyVehicleCalls==1 && b.DestroyVehicleCalls==0, "unique retry failed"); Checks.NoFactories();
+            });
+            Checks.Run("Adapter unavailable scene registry stays pending until available", () => {
+                var m=new CampaignEntityStateManager(); var p=Checks.Packet(2); var v=Scene(p); TargetManagement.Unavailable=true; m.HandleStatePacket(p);
+                Checks.Require(!m.TerminalClientReplicaMatches(p) && !m.EnsureTerminalClientReplica(p) && v.DestroyVehicleCalls==0, "unavailable registry proved absence");
+                TargetManagement.Unavailable=false; Checks.At(101); Checks.Require(m.EnsureTerminalClientReplica(p) && v.DestroyVehicleCalls==1, "discovery did not retry"); Checks.NoFactories();
+            });
+            Checks.Run("Adapter interrupted scene discovery retries accepted terminal", () => {
+                var m=new CampaignEntityStateManager(); var p=Checks.Packet(2); var v=Scene(p); TargetManagement.ThrowReads=1;
+                bool threw=false; try { m.HandleStatePacket(p); } catch(InvalidOperationException) { threw=true; }
+                Checks.Require(threw && !m.TerminalClientReplicaMatches(p), "discovery interruption not pending");
+                Checks.At(101); Checks.Require(m.EnsureTerminalClientReplica(p) && m.TerminalClientReplicaMatches(p) && v.DestroyVehicleCalls==1, "accepted receipt could not retry discovery"); Checks.NoFactories();
+            });
+        }
+    }
+}
+namespace TCAMultiplayer.Sync
+{
+    // Interpolation/controller/native callbacks are boundaries, not replicated
+    // lifetime or terminal decisions. Stop touches the bound vehicle deliberately
+    // so an unsafe foreign invocation is observable.
+    public struct InterpolationSample { public double PosX,PosY,PosZ; public float RotX,RotY,RotZ,RotW,VelX,VelY,VelZ,AngVelX,AngVelY,AngVelZ,RemoteTimestamp,LocalReceiveTime; public byte Flags; }
+    public class InterpolationBuffer
+    {
+        InterpolationSample last; public int Count;
+        public InterpolationBuffer(int capacity=120,float interpolationDelay=.18f) { }
+        public void AddSample(InterpolationSample p) { last=p; Count++; } public void Clear() { Count=0; }
+        public InterpolationSample GetInterpolatedState(float now) => last;
+    }
+    public class RemoteAircraftController : Behaviour
+    { public InterpolationBuffer _buffer; public UniAircraft _aircraft; public bool WorldCountermeasures; public void Initialize(InterpolationBuffer b,FloatingOriginService o) { _buffer=b; _aircraft=GetComponent<UniAircraft>(); } }
+    public class CampaignVehiclePuppetController : Behaviour
+    {
+        public InterpolationBuffer _buffer; public JVehicle2 _vehicle; public int StopCalls;
+        public void Initialize(InterpolationBuffer b,FloatingOriginService o,Func<ulong,Target> resolver=null) { _buffer=b; _vehicle=GetComponentInParent<JVehicle2>(); enabled=true; }
+        public void StopForDestruction() { StopCalls++; enabled=false; if (_vehicle!=null) _vehicle.ControllerStopTouches++; }
+        public void SetTurretStates(TurretAimState[] s) { } public void SetAirDefenseFormation(string s) { }
+    }
+    internal sealed partial class NativeWorldReplication
+    {
+        // The transport/clock wrapper only exposes dependencies used by the real
+        // scheduler. Canonical storage and acceptance are the real ReplicatedWorld.
+        sealed class StateBoundary { internal ReplicatedWorld World; internal int RepairRecordsRequested; }
+        sealed class InputBoundary { internal bool HasClock=true; internal double HostTime; internal int RejectedInputs; }
+        readonly StateBoundary _states; readonly InputBoundary _inputs=new InputBoundary();
+        readonly GameSession _session=new GameSession(); readonly CampaignEntityStateManager _campaign=new CampaignEntityStateManager();
+        readonly CampaignPvEManager _campaignRuntime=new CampaignPvEManager();
+        readonly Dictionary<ulong,View> _views=new Dictionary<ulong,View>(); readonly NativeViewSchedule _viewSchedule=new NativeViewSchedule();
+        readonly List<ulong> _nativeViewBatch=new List<ulong>(), _nativeRetryBatch=new List<ulong>(), _scratch=new List<ulong>();
+        readonly Dictionary<ulong,double> _retireAt=new Dictionary<ulong,double>(); readonly Dictionary<ulong,Target> _targets=new Dictionary<ulong,Target>();
+        readonly Dictionary<Target,ulong> _targetIds=new Dictionary<Target,ulong>();
+        readonly Dictionary<ulong,ulong> _actorOwners=new Dictionary<ulong,ulong>();
+        float _nextDiagnostics; bool _disposed; long NativeChecks,NativeMismatches,NativeRepairs; WorldInventory _joinBaseline;
+        internal event Action<string> Fault; internal WorldScope Scope => World.Scope; internal ReplicatedWorld World => _states.World;
+        NativeWorldReplication()
+        {
+            _states=new StateBoundary { World=new ReplicatedWorld(false,new WorldScope(123,7)) }; World.Changed+=OnRecord;
+        }
+        // Unrelated dispatch branches fail loudly if accidentally reached.
+        bool ApplyScores(View v) => throw new InvalidOperationException("unrelated scores adapter");
+        bool ApplyCountermeasure(View v) => throw new InvalidOperationException("unrelated countermeasure adapter");
+        bool ApplyBullet(View v) => throw new InvalidOperationException("unrelated bullet adapter");
+        bool ApplyMunition(View v) => throw new InvalidOperationException("unrelated munition adapter");
+        bool ApplyDamageState(View v) => throw new InvalidOperationException("unrelated damage adapter");
+        bool ApplyMapState(View v) => throw new InvalidOperationException("unrelated map adapter");
+        bool ApplyAircraft(View v) => throw new InvalidOperationException("unrelated player aircraft adapter");
+        void UpdatePlayerWorldLifetimes() => throw new InvalidOperationException("unexpected host scheduler branch");
+        void ObserveAuthoritativeInputCoverage(WorldRecord r) { }
+        void ObserveRearmSelection(object p,WorldRecord before,WorldRecord after) { }
+        void BindDamage(ulong id,Target target) { }
+        void ForgetDamage(ulong id) { }
+        View Accept(CampaignEntityStatePacket packet,uint version=1,ulong id=1)
+        {
+            var record=new WorldRecord(Scope,id,version,packet.EntityType==1 ? WorldObjectKind.CampaignAircraft : WorldObjectKind.Vehicle,1,0,packet.DataName,PacketSerializer.SerializeCampaignEntityState(packet));
+            Checks.Require(World.Accept(record), "world rejected setup record"); return _views[id];
+        }
+        void Baseline(params View[] views)
+        { _joinBaseline=new WorldInventory { Scope=Scope,Sequence=1,HighWater=100,Objects=views.Select(v=>new WorldVersion(v.Record.Id,v.Record.Version)).ToArray() }; }
+        void Tick(float now) { Checks.At(now); _campaign.Pump(); UpdateNativeViews(); }
+        internal static void RunChecks()
+        {
+            foreach(byte type in new byte[] { 1, 2 })
+            {
+                byte kind=type;
+                foreach(bool defer in new[] { false, true })
+                {
+                    bool deferred=defer;
+                    Checks.Run("Dispatcher " + kind + " component-only loss before terminal " + (deferred ? "waits for retained root deletion" : "cleans retained root"), () => {
+                        var n=new NativeWorldReplication(); var live=Checks.Packet(kind,true,false); var v=n.Accept(live); n.Baseline(v); n.Tick(100);
+                        // Campaign aircraft use the real deferred spawn queue;
+                        // its next pump must complete before component loss.
+                        n.Tick(100.25f); Checks.Require(n.JoinBaselineApplied(), "living dispatcher setup did not finish materializing");
+                        Component body=kind==1 ? (Component)n._campaign.GetAircraft(1) : n._campaign.GetVehicle(1);
+                        var root=body.gameObject; var target=root.GetComponent<Target>(); var damage=root.GetComponent<Damageable>();
+                        UnityEngine.Object.Destroy(body); root.RefuseDestroy=deferred;
+                        Checks.Require(body==null && !ReferenceEquals(body,null) && root!=null && target!=null
+                            && (kind==1 || damage!=null && !damage.IsDestroyed), "component-only dispatcher setup invalid");
+                        AircraftSpawner.FactoryCalls=JVehicle2.FactoryCalls=0;
+                        n.Accept(Checks.Dead(live),2); n.Baseline(v); n.Tick(101);
+                        Console.WriteLine("MEASURE component_before_terminal " + kind + " deferred="+deferred+" rootAlive="+(root!=null)
+                            +" verified="+v.Application.IsVerified(2)+" catchup="+n.JoinBaselineApplied());
+                        if(deferred)
+                        {
+                            Checks.Require(root!=null && root.DestroyAttempts>0 && v.Application.Pending && !v.Application.IsVerified(2)
+                                && !n.JoinBaselineApplied(), "surviving root passed actual dispatcher receipt and join predicate");
+                            root.RefuseDestroy=false; n.Tick(102);
+                        }
+                        Checks.Require(root==null && target==null && v.Application.IsVerified(2) && n.JoinBaselineApplied(), "retained root cleanup failed to recover catchup");
+                        Checks.Require(n.World.Objects.Count==1 && n.World.Objects[v.Record.Id].Version==2 && !n.World.IsRetired(v.Record.Id), "terminal canonical identity lost");
+                        if(kind==2) Checks.Require(((JVehicle2)body).DestroyVehicleCalls==0 && damage.DeathEvents==0, "component-only cleanup replayed death");
+                        Checks.NoFactories();
+                    });
+                }
+            }
+            foreach(bool defer in new[] { false, true })
+            {
+                bool deferred=defer;
+                Checks.Run("Dispatcher retained wreck component-only loss at sixty-second cleanup " + (deferred ? "stays pending until root gone" : "removes original root"), () => {
+                    var n=new NativeWorldReplication(); var live=Checks.Packet(2,true,false); var v=n.Accept(live); n.Baseline(v); n.Tick(100);
+                    var body=n._campaign.GetVehicle(1); var root=body.gameObject; var damage=body.Damage; var dead=Checks.Dead(live);
+                    n.Accept(dead,2); n.Baseline(v); n.Tick(101);
+                    Checks.Require(body!=null && root!=null && n.JoinBaselineApplied() && body.DestroyVehicleCalls==1, "retained-wreck setup invalid");
+                    UnityEngine.Object.Destroy(body); root.RefuseDestroy=deferred;
+                    Checks.Require(body==null && root!=null && damage!=null, "component-only wreck setup invalid");
+                    Checks.Require(!n._campaign.TerminalClientReplicaMatches(dead), "component fake-null certified surviving wreck root");
+                    AircraftSpawner.FactoryCalls=JVehicle2.FactoryCalls=0; n.Tick(162);
+                    Console.WriteLine("MEASURE component_after_retention deferred="+deferred+" rootAlive="+(root!=null)
+                        +" verified="+v.Application.IsVerified(2)+" catchup="+n.JoinBaselineApplied());
+                    if(deferred)
+                    {
+                        Checks.Require(root!=null && v.Application.Pending && !v.Application.IsVerified(2) && !n.JoinBaselineApplied(), "expired surviving root passed receipt/join");
+                        root.RefuseDestroy=false; n.Tick(163);
+                    }
+                    Checks.Require(root==null && n.JoinBaselineApplied() && v.Application.IsVerified(2), "expired retained root leaked or receipt stayed pending");
+                    Checks.Require(body.DestroyVehicleCalls==1 && damage.DeathEvents==1, "retained root cleanup replayed native death"); Checks.NoFactories();
+                });
+            }
+            for(int scenario=0;scenario<4;scenario++)
+            {
+                int which=scenario;
+                string label=new[] { "aircraft absent", "destroyed vehicle retained wreck", "destroyed vehicle completed cleanup", "quiet vehicle absent" }[which];
+                Checks.Run("Dispatcher " + label + " verifies catchup and survives 65 seconds", () => {
+                    var n=new NativeWorldReplication(); int faults=0; n.Fault+=s=>faults++;
+                    var packet=Checks.Packet(which==0 ? (byte)1 : (byte)2,false,which!=3); JVehicle2 vehicle=null;
+                    if(which==1 || which==2) { vehicle=CampaignEntityStateManager.Scene(packet); vehicle.RemoveAllocationOnDeath=which==2; }
+                    var v=n.Accept(packet); n.Baseline(v); Checks.Require(!n.JoinBaselineApplied(), "packet receipt alone completed catchup");
+                    for(int second=0;second<=65;second++) n.Tick(100+second);
+                    Console.WriteLine("MEASURE " + label + " faults=" + faults + " checks=" + v.Application.Checks + " verified=" + v.Application.IsVerified(1) + " catchup=" + n.JoinBaselineApplied() + " retainedRecords=" + n.World.Objects.Count);
+                    Checks.Require(faults==0 && v.Application.IsVerified(1) && !v.Application.Pending && !v.Application.Deferred && v.Application.FailureSince<0, "terminal remained pending or caused false reconnect fault");
+                    Checks.Require(n.JoinBaselineApplied() && n.World.Objects.Count==1 && !n.World.IsRetired(v.Record.Id), "terminal canonical record lost or catchup blocked");
+                    Checks.Require(n.NativeChecks>=60 && n.NativeMismatches==0 && n.NativeRepairs==0, "healthy terminal did not remain periodically audited");
+                    if(!ReferenceEquals(vehicle,null)) Checks.Require(vehicle.DestroyVehicleCalls==1, "native destruction repeated"); Checks.NoFactories();
+                });
+            }
+            Checks.Run("Dispatcher all terminal kinds share one scheduler pass without live birth budget", () => {
+                var n=new NativeWorldReplication(); var air=n.Accept(Checks.Packet(1),1,1); var wreck=n.Accept(Checks.Packet(2,false,true,2),1,2); var quiet=n.Accept(Checks.Packet(2,false,false,3),1,3);
+                n.Baseline(air,wreck,quiet); n.Tick(100);
+                Checks.Require(n.JoinBaselineApplied() && new[] {air,wreck,quiet}.All(v=>v.Application.IsVerified(1)), "terminal records consumed live birth budget"); Checks.NoFactories();
+            });
+            Checks.Run("Dispatcher refused deletion faults after 30 seconds and recovery clears pending", () => {
+                var n=new NativeWorldReplication(); var live=Checks.Packet(2,true,false); n._campaign.Prime(live); var body=n._campaign.GetVehicle(1); body.gameObject.RefuseDestroy=true;
+                var v=n.Accept(Checks.Dead(live,false)); n.Baseline(v); int faults=0; n.Fault+=s=>faults++;
+                n.Tick(100); Checks.Require(v.Application.Pending && !n.JoinBaselineApplied() && body!=null, "refused deletion verified");
+                n.Tick(130); Checks.Require(faults==0, "fault before threshold"); n.Tick(131);
+                Checks.Require(faults==1 && !n.JoinBaselineApplied() && v.Application.FailureSince==100, "real scheduler did not report prolonged failure");
+                body.gameObject.RefuseDestroy=false; n.Tick(132);
+                Checks.Require(body==null && n.JoinBaselineApplied() && v.Application.IsVerified(1) && v.Application.FailureSince<0, "native cleanup recovery still pending");
+            });
+            Checks.Run("Dispatcher terminal has no live target while historical attribution survives", () => {
+                var n=new NativeWorldReplication(); var live=Checks.Packet(2,true,false); var v=n.Accept(live); n.Baseline(v); n.Tick(100);
+                Checks.Require(n.JoinBaselineApplied() && v.Native!=null, "live setup failed"); var oldTarget=n._targets[v.Record.Id]; var dead=Checks.Dead(live,false); n.Accept(dead,2); n.Baseline(v); n.Tick(101);
+                Checks.Require(n.JoinBaselineApplied() && v.Application.IsVerified(2) && v.Native==null, "terminal retained live view");
+                Checks.Require(n.ResolveTarget(v.Record.Id)==null && n.ResolveTargetId(oldTarget)==v.Record.Id, "native target remained live or historical attribution lost");
+                n.Tick(140); Checks.Require(n.JoinBaselineApplied() && n.World.Objects[v.Record.Id].Version==2, "terminal audit regressed");
+            });
+            Checks.Run("Dispatcher native deletion deferred past maps stays pending until frame completion", () => {
+                var n=new NativeWorldReplication(); var p=Checks.Packet(2); var body=CampaignEntityStateManager.Scene(p); body.RemoveAllocationOnDeath=true; body.gameObject.RefuseDestroy=true;
+                var v=n.Accept(p); n.Baseline(v); n.Tick(100);
+                // Native death may leave a valid noncombat wreck until Destroy
+                // finishes. Corrupt one required facet to force owned cleanup.
+                body.enabled=true; n.Tick(101);
+                Checks.Require(v.Application.Pending && !n.JoinBaselineApplied() && body!=null, "dictionary cleanup treated as native completion");
+                body.gameObject.Gone=true; n.Tick(102);
+                Checks.Require(v.Application.IsVerified(1) && n.JoinBaselineApplied() && body.DestroyVehicleCalls==1, "completed deferred removal not accepted");
+            });
+            Checks.Run("Dispatcher reordered world and inner packet sequence cannot resurrect terminal", () => {
+                var n=new NativeWorldReplication(); var live=Checks.Packet(2,true,false); var v=n.Accept(live,2); n.Baseline(v); n.Tick(100);
+                var stale=Checks.Dead(live); stale.SequenceNumber=19;
+                var old=new WorldRecord(n.Scope,1,1,WorldObjectKind.Vehicle,1,0,stale.DataName,PacketSerializer.SerializeCampaignEntityState(stale));
+                Checks.Require(!n.World.Accept(old) && n.JoinBaselineApplied(), "old world version accepted");
+                n.Accept(stale,3); n.Tick(101); Checks.Require(v.Application.Pending && !n.JoinBaselineApplied() && n._campaign.ClientReplicaMatches(1), "stale inner terminal verified");
+                var dead=Checks.Dead(live); n.Accept(dead,4); n.Tick(102); Checks.Require(n.JoinBaselineApplied(), "fresh terminal failed");
+                live.SequenceNumber=99; n.Accept(live,5); n.Tick(103);
+                Checks.Require(!n.JoinBaselineApplied() && !n._campaign.ClientReplicaMatches(1) && v.Application.Pending, "malicious newer living record resurrected native");
+            });
+            Checks.Run("Dispatcher join requires clock, correct scope and verified current version", () => {
+                var n=new NativeWorldReplication(); var p=Checks.Packet(1); var v=n.Accept(p); n.Baseline(v); n.Tick(100); Checks.Require(n.JoinBaselineApplied(), "terminal initial apply failed");
+                n._inputs.HasClock=false; Checks.Require(!n.JoinBaselineApplied(), "missing clock accepted"); n._inputs.HasClock=true;
+                n._joinBaseline.Scope=new WorldScope(123,8); Checks.Require(!n.JoinBaselineApplied(), "foreign baseline accepted"); n.Baseline(v);
+                v.Application.Invalidate(); Checks.Require(!n.JoinBaselineApplied(), "applied version alone bypassed readback"); n.Tick(101); Checks.Require(n.JoinBaselineApplied(), "invalidated receipt not reverified");
+                var foreign=new WorldRecord(new WorldScope(123,8),1,2,WorldObjectKind.CampaignAircraft,1,0,p.DataName,PacketSerializer.SerializeCampaignEntityState(p));
+                Checks.Require(!n.World.Accept(foreign) && n.World.Objects[1].Version==1, "wrong match changed canonical state");
+            });
+            Checks.Run("Dispatcher discovery exception stays pending then catchup retries", () => {
+                var n=new NativeWorldReplication(); var p=Checks.Packet(2); var body=CampaignEntityStateManager.Scene(p); var v=n.Accept(p); n.Baseline(v); TargetManagement.ThrowReads=1;
+                n.Tick(100); Checks.Require(v.Application.Pending && !n.JoinBaselineApplied() && body.DestroyVehicleCalls==0, "discovery exception falsely verified");
+                n.Tick(101); Checks.Require(n.JoinBaselineApplied() && body.DestroyVehicleCalls==1, "dispatcher failed accepted discovery retry"); Checks.NoFactories();
+            });
+        }
+    }
+}

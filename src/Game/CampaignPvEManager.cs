@@ -16,6 +16,7 @@ using Falcon.World;
 using HarmonyLib;
 using TCAMultiplayer.Core;
 using TCAMultiplayer.Protocol;
+using TCAMultiplayer.Sync;
 using UnityEngine;
 using UnityEngine.SceneManagement;
 
@@ -24,7 +25,7 @@ namespace TCAMultiplayer.Game
     /// <summary>
     /// Owns Campaign PvE lifecycle and host-authoritative Arena runtime sync.
     /// </summary>
-    public sealed class CampaignPvEManager : IDisposable
+    public sealed partial class CampaignPvEManager : IDisposable
     {
         private const string Tag = "CAMPAIGN-PVE";
         private const float SnapshotInterval = 1.0f;
@@ -68,7 +69,6 @@ namespace TCAMultiplayer.Game
         private bool _loggedMissingStrategicTargets;
         private CampaignEntityStateManager _entityStateManager;
 
-        public ArenaMissionParams MissionParams => _missionParams;
         public ArenaMissionRuntime Runtime => _runtime;
         public bool IsActive => _runtime != null;
 
@@ -85,6 +85,7 @@ namespace TCAMultiplayer.Game
         public float MissionStartTimeHours => _missionStartTimeHours;
         public bool MissionTimePasses => _missionTimePasses;
         public int RejectedRuntimePacketCount { get; private set; }
+        internal Action<CampaignRuntimeSnapshotPacket> PublishWorldSnapshot;
 
         /// <summary>Shared mission pilot pool (host-authoritative, synced via snapshots).</summary>
         public int PilotsAvailable => _runtime?.PilotsAvailable ?? 0;
@@ -118,6 +119,10 @@ namespace TCAMultiplayer.Game
         }
         public event Action<bool> OnMissionCompleted;
         public event Action OnMissionStarted;
+        /// <summary>Host-only: raised once per objective when it flips to completed (name, isPrimary, displayName).</summary>
+        public event Action<string, bool, string> OnObjectiveCompleted;
+        private readonly HashSet<string> _awardedCompletedObjectives = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private bool _objectiveBaselineCaptured;
         public CampaignEntityStateManager EntityStateManager
         {
             get => _entityStateManager;
@@ -131,17 +136,15 @@ namespace TCAMultiplayer.Game
             _router = router ?? throw new ArgumentNullException(nameof(router));
 
             _router.Register(PacketType.CampaignMissionStart, HandleMissionStartRaw);
-            _router.Register(PacketType.CampaignRuntimeSnapshot, HandleRuntimeSnapshotRaw);
             _router.Register(PacketType.CampaignObjectiveEvent, HandleObjectiveEventRaw);
             _router.Register(PacketType.CampaignAttritionEvent, HandleAttritionEventRaw);
             _router.Register(PacketType.CampaignStrategicTargetEvent, HandleStrategicTargetEventRaw);
             _router.Register(PacketType.CampaignMissionComplete, HandleMissionCompleteRaw);
-            _router.Register(PacketType.CampaignEntityState, HandleEntityStateRaw);
         }
 
-        public async UniTask<bool> LoadArenaSceneAndInitialize(LoadingScreen loadingScreen)
+        public async UniTask<bool> LoadArenaSceneAndInitialize(LoadingScreen loadingScreen, Func<bool> isCurrent)
         {
-            if (_session.GameMode != TCAMultiplayer.Core.MultiplayerGameMode.CampaignPvE)
+            if (_disposed || !isCurrent() || _session.GameMode != TCAMultiplayer.Core.MultiplayerGameMode.CampaignPvE)
                 return false;
 
             var descriptor = _catalog.Resolve(_session.CampaignMission);
@@ -174,9 +177,13 @@ namespace TCAMultiplayer.Game
                 _arenaSceneLoaded = true;
             }
 
+            if (_disposed || !isCurrent()) return false;
+
             float timeout = Time.realtimeSinceStartup + 10f;
-            while (ArenaGame.Instance == null && Time.realtimeSinceStartup < timeout)
+            while (ArenaGame.Instance == null && Time.realtimeSinceStartup < timeout && !_disposed && isCurrent())
                 await UniTask.Yield();
+
+            if (_disposed || !isCurrent()) return false;
 
             if (ArenaGame.Instance == null)
             {
@@ -277,7 +284,7 @@ namespace TCAMultiplayer.Game
         /// <summary>
         /// Present the briefing map as the mission-failed screen: MISSION FAILED
         /// banner, the host's TAKE OFF button repurposed as RETRY MISSION
-        /// (restarts the mission for everyone), and Return to Lobby for all.
+        /// (returns the group to the same mission lobby for ready checks), and Return to Lobby for all.
         /// Returns false when the native menu isn't available so the caller can
         /// fall back to the legacy overlay.
         /// </summary>
@@ -292,7 +299,7 @@ namespace TCAMultiplayer.Game
             {
                 menu.ShowMissionFailedText(true);
                 if (_session.IsHost && onRetry != null)
-                    TCAMultiplayer.UI.MapMenuUI.SetTakeOffState(menu, true, "Retry Mission >>>");
+                    TCAMultiplayer.UI.MapMenuUI.SetTakeOffState(menu, true, "Prepare Replay >>>");
                 else
                     TCAMultiplayer.UI.MapMenuUI.SetTakeOffState(menu, false, "Waiting for Host");
             }
@@ -408,6 +415,7 @@ namespace TCAMultiplayer.Game
                 try
                 {
                     _runtime.Tick();
+                    CheckNewlyCompletedObjectives();
                     ThrottledUpdateArenaMenu();
                     if (_runtime.IsMissionComplete && !_missionCompleteBroadcasted)
                     {
@@ -427,6 +435,40 @@ namespace TCAMultiplayer.Game
             else
             {
                 ThrottledUpdateArenaMenu();
+            }
+        }
+
+        private void CheckNewlyCompletedObjectives()
+        {
+            if (_runtime == null || _missionParams?.Arena?.Objectives == null) return;
+            var completed = Traverse.Create(_runtime).Field("CompletedObjectives").GetValue<HashSet<string>>();
+            if (!_objectiveBaselineCaptured)
+            {
+                // Defend / no-loss objectives (e.g. ProtectStaging, NoBlueLosses) start already
+                // marked completed at t=0 and stay completed unless failed. Snapshot them on the
+                // first tick so pilots only receive immediate objective points when a task
+                // genuinely flips from incomplete -> completed during the mission.
+                _objectiveBaselineCaptured = true;
+                if (completed != null)
+                {
+                    foreach (var initialName in completed)
+                    {
+                        if (!string.IsNullOrEmpty(initialName))
+                            _awardedCompletedObjectives.Add(initialName);
+                    }
+                }
+                return;
+            }
+            if (OnObjectiveCompleted == null || completed == null || completed.Count == 0) return;
+
+            var objectives = _missionParams.Arena.Objectives;
+            for (int i = 0; i < objectives.Count; i++)
+            {
+                var obj = objectives[i];
+                if (obj == null || string.IsNullOrEmpty(obj.Name)) continue;
+                if (!completed.Contains(obj.Name)) continue;
+                if (!_awardedCompletedObjectives.Add(obj.Name)) continue;
+                OnObjectiveCompleted?.Invoke(obj.Name, obj.IsPrimary, obj.Name);
             }
         }
 
@@ -453,19 +495,6 @@ namespace TCAMultiplayer.Game
             catch
             {
                 return null;
-            }
-        }
-
-        public string GetHomeBaseAirfieldName()
-        {
-            try
-            {
-                var airfield = GetHomeBaseAirfieldObject();
-                return airfield != null ? AirfieldHelper.GetAirfieldName(airfield) ?? "" : "";
-            }
-            catch
-            {
-                return "";
             }
         }
 
@@ -502,7 +531,7 @@ namespace TCAMultiplayer.Game
 
         public string GetFallbackLoadout(string aircraftName, string current)
         {
-            string recommended = GetRecommendedLoadout();
+            string recommended = LoadoutHelper.ResolveLoadoutForAircraft(aircraftName, GetRecommendedLoadout());
             if (!string.IsNullOrWhiteSpace(recommended))
                 return recommended;
 
@@ -515,10 +544,7 @@ namespace TCAMultiplayer.Game
 
         public string GetRecommendedAmmoBelt(string aircraftName)
         {
-            var belt = _missionParams?.Arena?.PlayerAmmoBelt;
-            return string.IsNullOrWhiteSpace(belt)
-                ? GameDataLoadouts.GetDefaultAmmoBeltName(aircraftName ?? "")
-                : belt;
+            return AmmoBeltState.ResolveBeltNameForAircraft(aircraftName ?? "", _missionParams?.Arena?.PlayerAmmoBelt);
         }
 
         public void FailMissionFromAllPlayersDead()
@@ -560,6 +586,7 @@ namespace TCAMultiplayer.Game
         private void InitializeArenaRuntime(ArenaMissionParams missionParams)
         {
             TeardownRuntimeOnly();
+            _missionParams = missionParams;
 
             var arenaGame = ArenaGame.Instance;
             var arena = missionParams.Arena;
@@ -568,9 +595,8 @@ namespace TCAMultiplayer.Game
             arenaGame.SelectedAircraft = string.IsNullOrWhiteSpace(arena.SelectedAircraft)
                 ? GetRecommendedAircraft("")
                 : arena.SelectedAircraft;
-            arenaGame.SelectedAmmoBelt = string.IsNullOrWhiteSpace(arena.PlayerAmmoBelt)
-                ? GameDataLoadouts.GetDefaultAmmoBeltName(arenaGame.SelectedAircraft)
-                : arena.PlayerAmmoBelt;
+            arenaGame.SelectedAmmoBelt = AmmoBeltState.ResolveBeltNameForAircraft(
+                arenaGame.SelectedAircraft, arena.PlayerAmmoBelt);
 
             SetArenaGameProperty("IsArenaRunning", true);
             SetArenaGameProperty("IsArenaClosing", false);
@@ -953,7 +979,8 @@ namespace TCAMultiplayer.Game
             // wire content of sent packets is byte-identical to the pre-gate
             // behavior (still monotonically increasing, no gaps).
             snapshot.Sequence = ++_snapshotSequence;
-            BroadcastReliable(PacketType.CampaignRuntimeSnapshot, PacketSerializer.SerializeCampaignRuntimeSnapshot(snapshot));
+            // The world publishes the runtime snapshot as a canonical record.
+            PublishWorldSnapshot?.Invoke(snapshot);
         }
 
         /// <summary>
@@ -1217,7 +1244,26 @@ namespace TCAMultiplayer.Game
 
         private void BroadcastReliable(PacketType type, byte[] payload)
         {
-            _connection.BroadcastReliable(PacketSerializer.Serialize(type, payload));
+            var writer = PacketWriter.Acquire();
+            writer.Write(_session.SessionId); writer.Write(_session.MatchId); writer.Write(payload);
+            _connection.BroadcastReliable(PacketSerializer.Serialize(type, writer.ToArray()));
+        }
+
+        private byte[] ReadScopedPayload(byte[] data)
+        {
+            var (_, payload) = PacketSerializer.Deserialize(data);
+            var reader = PacketReader.Acquire(payload);
+            try
+            {
+                var phase = _session.StateMachine.CurrentState;
+                ulong session = reader.ReadUInt64(); uint match = reader.ReadUInt32();
+                if (session == 0 || session != _session.SessionId || match == 0 || match != _session.MatchId
+                    || (phase != Core.GameState.Loading && phase != Core.GameState.CatchingUp && phase != Core.GameState.Spawning && phase != Core.GameState.InGame && phase != Core.GameState.Respawning))
+                { RejectedRuntimePacketCount++; return null; }
+                return reader.ReadBytes(reader.Length - reader.Position);
+            }
+            catch (System.IO.IOException) { RejectedRuntimePacketCount++; return null; }
+            finally { reader.Release(); }
         }
 
         private void HandleMissionStartRaw(ulong from, byte[] data)
@@ -1231,7 +1277,7 @@ namespace TCAMultiplayer.Game
             if (_session.IsHost) return;
             if (!IsFromHost(from, "CampaignMissionStart")) return;
 
-            var (_, payload) = PacketSerializer.Deserialize(data);
+            var payload = ReadScopedPayload(data);
             if (payload == null) return;
             ValidateMissionAgainstSelection(PacketSerializer.DeserializeCampaignMissionStart(payload));
         }
@@ -1277,23 +1323,12 @@ namespace TCAMultiplayer.Game
             Log.Info(Tag, $"Campaign mission start validated: {packet.CampaignName}/{packet.CampaignMissionName} -> {packet.ArenaMissionName} ({descriptor.MapName})");
         }
 
-        private void HandleRuntimeSnapshotRaw(ulong from, byte[] data)
-        {
-            if (!CanAcceptHostRuntimePacket(from, "CampaignRuntimeSnapshot"))
-                return;
-
-            var (_, payload) = PacketSerializer.Deserialize(data);
-            if (payload == null) return;
-            var packet = PacketSerializer.DeserializeCampaignRuntimeSnapshot(payload);
-            ApplySnapshot(packet);
-        }
-
         private void HandleObjectiveEventRaw(ulong from, byte[] data)
         {
             if (!CanAcceptHostRuntimePacket(from, "CampaignObjectiveEvent"))
                 return;
 
-            var (_, payload) = PacketSerializer.Deserialize(data);
+            var payload = ReadScopedPayload(data);
             if (payload == null) return;
             var packet = PacketSerializer.DeserializeCampaignObjectiveEvent(payload);
             // Apply the objective change immediately (low-latency) so the briefing
@@ -1341,7 +1376,7 @@ namespace TCAMultiplayer.Game
             if (!CanAcceptHostRuntimePacket(from, "CampaignAttritionEvent"))
                 return;
 
-            var (_, payload) = PacketSerializer.Deserialize(data);
+            var payload = ReadScopedPayload(data);
             if (payload == null) return;
             var packet = PacketSerializer.DeserializeCampaignAttritionEvent(payload);
             ApplyAttrition(packet);
@@ -1352,7 +1387,7 @@ namespace TCAMultiplayer.Game
             if (!CanAcceptHostRuntimePacket(from, "CampaignStrategicTargetEvent"))
                 return;
 
-            var (_, payload) = PacketSerializer.Deserialize(data);
+            var payload = ReadScopedPayload(data);
             if (payload == null) return;
             var packet = PacketSerializer.DeserializeCampaignStrategicTargetEvent(payload);
             ApplyStrategicTarget(packet);
@@ -1391,20 +1426,10 @@ namespace TCAMultiplayer.Game
             if (!CanAcceptHostRuntimePacket(from, "CampaignMissionComplete"))
                 return;
 
-            var (_, payload) = PacketSerializer.Deserialize(data);
+            var payload = ReadScopedPayload(data);
             if (payload == null) return;
             var packet = PacketSerializer.DeserializeCampaignMissionComplete(payload);
             ApplyMissionComplete(packet);
-        }
-
-        private void HandleEntityStateRaw(ulong from, byte[] data)
-        {
-            if (!CanAcceptHostRuntimePacket(from, "CampaignEntityState"))
-                return;
-
-            var (_, payload) = PacketSerializer.Deserialize(data);
-            if (payload == null) return;
-            _entityStateManager?.HandleStatePacket(PacketSerializer.DeserializeCampaignEntityState(payload));
         }
 
         private bool CanAcceptHostRuntimePacket(ulong from, string packetName)
@@ -1433,30 +1458,9 @@ namespace TCAMultiplayer.Game
             return false;
         }
 
-        private void ApplySnapshot(CampaignRuntimeSnapshotPacket packet)
+
+        private void ApplySnapshotClock(CampaignRuntimeSnapshotPacket packet)
         {
-            if (_runtime == null)
-                return;
-
-            if (_hasAppliedSnapshot && !IsNewerSequence(packet.Sequence, _lastAppliedSnapshotSequence))
-            {
-                Log.Debug(Tag, $"Ignoring stale campaign snapshot seq={packet.Sequence} (last={_lastAppliedSnapshotSequence})");
-                return;
-            }
-            _lastAppliedSnapshotSequence = packet.Sequence;
-            _hasAppliedSnapshot = true;
-
-            _runtime.TicketsBlue = packet.TicketsBlue;
-            _runtime.TicketsRed = packet.TicketsRed;
-            _runtime.PilotsAvailable = packet.PilotsAvailable;
-            ApplyObjectiveStates(packet.Objectives);
-            if (packet.IsMissionComplete)
-                SetRuntimeMissionComplete(packet.CompletionReason);
-
-            if (packet.StrategicTargets != null)
-                foreach (var target in packet.StrategicTargets)
-                    ApplyStrategicTargetState(target);
-
             // Track the freshest authoritative clock so any later fallback apply
             // (ApplyBestKnownMissionTime / Plugin.ApplyCampaignTimeOfDay) uses it
             // instead of the mission's designed start hour.
@@ -1540,6 +1544,7 @@ namespace TCAMultiplayer.Game
                 return;
             if (!StrategicTarget2.AllLoadedTargetsByMapName.TryGetValue(state.TargetName, out var target))
                 return;
+            if (target == null || !string.Equals(target.name, state.TargetName, StringComparison.Ordinal)) return;
 
             // Skip the native faction re-apply when unchanged (perf plan 3.6):
             // SetFaction does a faction lookup and visual refresh per call, and
@@ -1637,7 +1642,7 @@ namespace TCAMultiplayer.Game
                 _runtime.CompletedReason = (ArenaMissionCompleteReason)reason;
                 HarmonyLib.Traverse.Create(_runtime).Property("IsMissionComplete").SetValue(true);
                 SetArenaGameProperty("IsArenaMissionComplete", true);
-                StrategicTarget2.StopArenaLogic();
+                if (StrategicTarget2.IsArenaRunning) StrategicTarget2.StopArenaLogic();
             }
             catch (Exception ex)
             {
@@ -1756,8 +1761,7 @@ namespace TCAMultiplayer.Game
                     SetArenaGameProperty("Runtime", null);
                     SetArenaGameProperty("IsArenaRunning", false);
                     SetArenaGameProperty("IsArenaSortieRunning", false);
-                    if (arenaGame.MenuUI != null)
-                        arenaGame.MenuUI.Show(false);
+                    TCAMultiplayer.UI.MapMenuUI.HideForTeardown(arenaGame.MenuUI);
                 }
             }
             catch (Exception ex)
@@ -1768,6 +1772,8 @@ namespace TCAMultiplayer.Game
             _runtime = null;
             _missionParams = null;
             _missionCompleteBroadcasted = false;
+            _awardedCompletedObjectives.Clear();
+            _objectiveBaselineCaptured = false;
             _lastAppliedSnapshotSequence = 0;
             _hasAppliedSnapshot = false;
             _lastSentSnapshotHash = 0;
@@ -1861,12 +1867,10 @@ namespace TCAMultiplayer.Game
             _disposed = true;
 
             _router.Unregister(PacketType.CampaignMissionStart, HandleMissionStartRaw);
-            _router.Unregister(PacketType.CampaignRuntimeSnapshot, HandleRuntimeSnapshotRaw);
             _router.Unregister(PacketType.CampaignObjectiveEvent, HandleObjectiveEventRaw);
             _router.Unregister(PacketType.CampaignAttritionEvent, HandleAttritionEventRaw);
             _router.Unregister(PacketType.CampaignStrategicTargetEvent, HandleStrategicTargetEventRaw);
             _router.Unregister(PacketType.CampaignMissionComplete, HandleMissionCompleteRaw);
-            _router.Unregister(PacketType.CampaignEntityState, HandleEntityStateRaw);
             OnMissionStarted = null;
             OnMissionCompleted = null;
 
@@ -1878,20 +1882,8 @@ namespace TCAMultiplayer.Game
         private void DisposeNativeArena()
         {
             TeardownRuntimeOnly();
-
-            if (!_arenaSceneLoaded)
-                return;
-
-            try
-            {
-                var arenaScene = SceneManager.GetSceneByName(GameScenes.G2Arena);
-                if (arenaScene.IsValid() && arenaScene.isLoaded)
-                    SceneManager.UnloadSceneAsync(arenaScene);
-            }
-            catch (Exception ex)
-            {
-                Log.Warning(Tag, $"Failed to unload Arena scene: {ex}");
-            }
+            // PluginRunner owns and awaits the Arena/FlightGame scene teardown.
+            _arenaSceneLoaded = false;
         }
     }
 

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using UnityEngine;
 using Falcon;
 using Falcon.Game2.Arena2;
@@ -7,6 +8,10 @@ using Falcon.UniversalAircraft;
 using Falcon.Factions;
 using Falcon.Utilities;
 using TCAMultiplayer.Core;
+using TCAMultiplayer.Protocol;
+using TCAMultiplayer.Sync;
+using MultiplayerGameMode = TCAMultiplayer.Core.MultiplayerGameMode;
+using LobbySpawnType = TCAMultiplayer.Core.LobbySpawnType;
 
 namespace TCAMultiplayer.Game
 {
@@ -21,7 +26,7 @@ namespace TCAMultiplayer.Game
         private const string DefaultAircraftType = "F-16C";
 
         private static readonly Vector3 AirSpawnDefault = new Vector3(0f, 1000f, 0f);
-        private static readonly Quaternion AirSpawnRotation = Quaternion.Euler(0f, 0f, 0f);
+        private static readonly Quaternion AirSpawnRotation = new Quaternion(0f, 0f, 0f, 1f);
 
         private readonly GameSession _session;
         private readonly AircraftSpawner _spawner;
@@ -29,9 +34,12 @@ namespace TCAMultiplayer.Game
         private readonly GameEventBridge _eventBridge;
         private readonly CampaignPvEManager _campaignPvE;
         private JFaction _localFaction; // lazy-initialized in EnsureLocalFaction()
+        private object _factionMap;
 
         private UniAircraft _localAircraft;
         private UniAircraft _deadHusk; // previous life's airframe (lingers after ejection)
+        private (uint Match, uint Life) _localAircraftIdentity, _deadHuskIdentity;
+        private (uint Match, uint Life) _notifiedLocalLoss;
         private bool _disposed;
 
         /// <summary>Fired after the local player's aircraft is spawned and configured.</summary>
@@ -42,6 +50,334 @@ namespace TCAMultiplayer.Game
 
         /// <summary>The local player's currently active aircraft, or null.</summary>
         public UniAircraft LocalAircraft => _localAircraft;
+
+        internal UniAircraft GetLocalAircraftForLife(uint lifeId)
+        {
+            if (_disposed || lifeId == 0 || _session.GetLocalPlayer()?.LifeId != lifeId) return null;
+            var identity = (_session.MatchId, lifeId);
+            if (_localAircraftIdentity == identity && !ReferenceEquals(_localAircraft, null)) return _localAircraft;
+            return _deadHuskIdentity == identity ? _deadHusk : null;
+        }
+
+        // Bound by PluginRunner to the existing world. A returning living pilot
+        // must recreate that life, independently of the queued next selection.
+        internal Func<WorldRecord> ReturningAircraftRecord { get; set; }
+
+        // Continuity of the owner's flight, not another world/combat ledger. Fuel
+        // is not on the wire; retain only the last observation of this exact root.
+        private LocalAircraftContinuity _repairContinuity;
+        private static readonly System.Reflection.FieldInfo RepairSelectedWeaponGroup =
+            HarmonyLib.AccessTools.Field(typeof(Falcon.Vehicles.FireControl), "selectedGroupIndex");
+
+        internal sealed class LocalAircraftContinuity
+        {
+            internal WorldScope Scope;
+            internal ulong Actor;
+            internal uint Life, Epoch;
+            internal UniAircraft Root;
+            internal GameObject NativeRoot;
+            internal double X, Y, Z;
+            internal Quaternion Rotation;
+            internal Vector3 Velocity, AngularVelocity;
+            internal Falcon.Controls.FlightInput FlightInput;
+            internal bool Enabled, PilotBypassed, Kinematic, Collisions, ForceFrozen;
+            internal bool GearDown, NavMode;
+            internal string SelectedWeapon;
+            internal readonly Dictionary<string, List<int>> LauncherOrder = new Dictionary<string, List<int>>();
+            internal RigidbodyConstraints Constraints;
+            internal float Fuel;
+            internal readonly List<(float Capacity, float Fuel)> ExternalFuel = new List<(float, float)>();
+        }
+
+        internal sealed class LocalAircraftRepair
+        {
+            internal WorldRecord Record;
+            internal UniAircraft ExpectedRoot, Aircraft;
+            internal LocalAircraftContinuity Continuity;
+            internal bool Committed, Completed;
+        }
+
+        // Called before every destructive factory step and on every continuation.
+        // A newer version of this actor is allowed; a different epoch/life is not.
+        internal static bool IsSameLifeRepairCurrent(GameSession session, WorldRecord requested,
+            WorldRecord current, uint epoch)
+        {
+            if (session == null || requested == null || current == null || epoch == 0
+                || session.RestoreAircraftOnJoin || session.StateMachine.CurrentState != GameState.InGame
+                || !requested.Scope.IsValid || !requested.Scope.Equals(new WorldScope(session.SessionId, session.MatchId))
+                || !current.Scope.Equals(requested.Scope) || requested.Id != current.Id
+                || requested.Kind != WorldObjectKind.Aircraft || current.Kind != WorldObjectKind.Aircraft
+                || current.Owner != session.LocalPeerId || requested.Owner != current.Owner
+                || requested.Life != current.Life || ReplicatedWorld.Newer(requested.Version, current.Version)
+                || string.IsNullOrWhiteSpace(current.Archetype) || current.Archetype != requested.Archetype) return false;
+            var player = session.GetLocalPlayer();
+            if (player == null || !player.IsConnected || player.IsJoiningMission || player.AwaitingFirstAircraft
+                || player.ParticipatedMatch != requested.Scope.Match || player.LoadoutEpoch != epoch
+                || !session.IsCurrentLiveLife(player.PeerId, requested.Life)) return false;
+            var actor = WorldActorState.Deserialize(current.Payload);
+            var original = WorldActorState.Deserialize(requested.Payload);
+            return actor != null && original != null && original.Alive && actor.Alive
+                && original.LoadoutEpoch == epoch && actor.LoadoutEpoch == epoch
+                && original.Motion.PlayerId == player.PeerId && actor.Motion.PlayerId == player.PeerId;
+        }
+
+        internal bool OwnsLocalAircraftReference(WorldRecord record, UniAircraft expectedRoot)
+            => !_disposed && record != null && record.Scope.Equals(new WorldScope(_session.SessionId, _session.MatchId))
+                && _localAircraftIdentity == (record.Scope.Match, record.Life)
+                && ReferenceEquals(_localAircraft, expectedRoot);
+
+        internal void RememberLocalAircraftContinuity(WorldRecord record)
+        {
+            uint epoch = _session.GetLocalPlayer()?.LoadoutEpoch ?? 0;
+            if (!IsSameLifeRepairCurrent(_session, record, record, epoch)
+                || !OwnsLocalAircraftReference(record, _localAircraft) || _localAircraft == null
+                || _localAircraft.Rigidbody == null || _localAircraft.Fuel == null) return;
+            var aircraft = _localAircraft;
+            var sample = _repairContinuity ?? (_repairContinuity = new LocalAircraftContinuity());
+            if (!ReferenceEquals(sample.Root, aircraft) || !sample.Scope.Equals(record.Scope)
+                || sample.Life != record.Life || sample.Epoch != epoch) sample.LauncherOrder.Clear();
+            sample.Scope = record.Scope; sample.Actor = record.Id; sample.Life = record.Life; sample.Epoch = epoch;
+            sample.Root = aircraft; sample.NativeRoot = aircraft.gameObject;
+            _originService.LocalToAbsolute(aircraft.transform.position, out sample.X, out sample.Y, out sample.Z);
+            sample.Rotation = aircraft.transform.rotation;
+            sample.Velocity = aircraft.Rigidbody.velocity; sample.AngularVelocity = aircraft.Rigidbody.angularVelocity;
+            sample.FlightInput = aircraft.FlightControls;
+            sample.GearDown = aircraft.LandingGear?.IsGearLowered ?? false;
+            sample.NavMode = aircraft.FireControl?.IsNavMode ?? true;
+            if (aircraft.FireControl != null)
+            {
+                int selected = RepairSelectedWeaponGroup == null ? -1 : (int)RepairSelectedWeaponGroup.GetValue(aircraft.FireControl);
+                int groupIndex = 0;
+                sample.SelectedWeapon = null;
+                foreach (var group in aircraft.FireControl.GetAllWeaponGroups())
+                {
+                    if (group == null) { groupIndex++; continue; }
+                    if (groupIndex++ == selected) sample.SelectedWeapon = group.Name;
+                    if (!sample.LauncherOrder.TryGetValue(group.Name, out var stations))
+                        sample.LauncherOrder[group.Name] = stations = new List<int>();
+                    stations.Clear();
+                    foreach (var launcher in group.Launchers)
+                        if (launcher != null) stations.Add(launcher.StationNumber);
+                }
+            }
+            sample.Enabled = aircraft.enabled; sample.PilotBypassed = aircraft.IsPilotBypassed;
+            sample.Kinematic = aircraft.Rigidbody.isKinematic; sample.Constraints = aircraft.Rigidbody.constraints;
+            sample.Collisions = aircraft.Rigidbody.detectCollisions; sample.ForceFrozen = aircraft.ForceFrozen;
+            sample.Fuel = aircraft.Fuel.CurrentFuelWeightKg;
+            sample.ExternalFuel.Clear();
+            foreach (var tank in aircraft.Fuel.ExternalTanks)
+                sample.ExternalFuel.Add((tank.MaxFuelWeightKg, tank.CurrentFuelWeightKg));
+        }
+
+        internal bool TryPrepareLocalAircraftRepair(WorldRecord record, UniAircraft expectedRoot,
+            out LocalAircraftRepair repair)
+        {
+            repair = null;
+            uint epoch = _session.GetLocalPlayer()?.LoadoutEpoch ?? 0;
+            if (!IsSameLifeRepairCurrent(_session, record, ReturningAircraftRecord?.Invoke(), epoch)
+                || !OwnsLocalAircraftReference(record, expectedRoot)) return false;
+            RememberLocalAircraftContinuity(record);
+            var sample = _repairContinuity;
+            if (sample == null || !sample.Scope.Equals(record.Scope) || sample.Actor != record.Id
+                || sample.Life != record.Life || sample.Epoch != epoch || !ReferenceEquals(sample.Root, expectedRoot)
+                || sample.FlightInput.IsEjecting || !FiniteRepairFuel(sample.Fuel)
+                || sample.ExternalFuel.Any(tank => !FiniteRepairFuel(tank.Fuel) || !FiniteRepairFuel(tank.Capacity))) return false;
+            // A vanished root has no current owner pose. Only the host's current
+            // position is authoritative in that case; cached fuel still belongs to it.
+            if (expectedRoot == null)
+            {
+                var motion = WorldActorState.Deserialize(record.Payload).Motion;
+                sample.X = motion.PosX; sample.Y = motion.PosY; sample.Z = motion.PosZ;
+                sample.Rotation = new Quaternion(motion.RotX, motion.RotY, motion.RotZ, motion.RotW);
+                sample.Velocity = new Vector3(motion.VelX, motion.VelY, motion.VelZ);
+                sample.AngularVelocity = new Vector3(motion.AngVelX, motion.AngVelY, motion.AngVelZ);
+                sample.GearDown = motion.GearDown; sample.NavMode = motion.IsNavMode;
+            }
+            else
+            {
+                // A missing rigidbody can prevent a complete new sample while
+                // its surviving transform still has the owner's actual pose.
+                _originService.LocalToAbsolute(expectedRoot.transform.position, out sample.X, out sample.Y, out sample.Z);
+                sample.Rotation = expectedRoot.transform.rotation;
+            }
+            repair = new LocalAircraftRepair { Record = record, ExpectedRoot = expectedRoot, Continuity = sample };
+            return true;
+        }
+
+        internal bool HoldLocalAircraftForRepair(LocalAircraftRepair repair, Func<UniAircraft, bool> current)
+        {
+            if (repair == null || !current(repair.ExpectedRoot)
+                || !OwnsLocalAircraftReference(repair.Record, repair.ExpectedRoot)) return false;
+            if (repair.ExpectedRoot == null) return true;
+            repair.ExpectedRoot.enabled = false;
+            if (!current(repair.ExpectedRoot)) return false;
+            if (repair.ExpectedRoot.Rigidbody != null)
+            {
+                repair.ExpectedRoot.Rigidbody.isKinematic = true;
+                repair.ExpectedRoot.Rigidbody.detectCollisions = false;
+            }
+            return true;
+        }
+
+        // Explicit same-life factory. It deliberately bypasses airfield selection,
+        // life grants, dead-husk cleanup and OnPlayerSpawned (a new-sortie event).
+        internal bool CreateLocalAircraftRepair(LocalAircraftRepair repair, Func<UniAircraft, bool> current)
+        {
+            if (repair == null || repair.Committed || !current(repair.ExpectedRoot)
+                || !OwnsLocalAircraftReference(repair.Record, repair.ExpectedRoot)) return false;
+            try
+            {
+                EnsureLocalFaction();
+                if (!current(repair.ExpectedRoot)) return false;
+                var saved = repair.Continuity;
+                // Air-start bypasses the native terrain/spawn-offset adjustment.
+                // GameDataAircraft.SpawnAircraft allocates before initializing and
+                // loses its reference if initialization throws. Use those same
+                // verified native factory steps with explicit allocation ownership.
+                var data = GameDataAircraft.GetByName(repair.Record.Archetype);
+                var prefab = Resources.Load<UniAircraft>("Aircraft/_UnifiedAircraft");
+                if (data == null || prefab == null || !current(repair.ExpectedRoot)) return false;
+                repair.Aircraft = UnityEngine.Object.Instantiate(prefab,
+                    _originService.AbsoluteToLocal(saved.X, saved.Y, saved.Z), saved.Rotation);
+                if (!current(repair.ExpectedRoot)) return false;
+                repair.Aircraft.InitializeAircraft(data, ResolveLocalFaction(), PilotSkill.Ace, true);
+                if (!current(repair.ExpectedRoot)) return false;
+                var aircraft = repair.Aircraft;
+                if (aircraft == null || aircraft.Rigidbody == null || aircraft.Fuel == null || aircraft.Stores == null) return false;
+                aircraft.name = $"MP_Local_{repair.Record.Archetype}";
+                aircraft.enabled = false;
+                aircraft.IsPilotBypassed = true;
+                aircraft.WeaponControls = new Falcon.Controls.WeaponInput();
+                aircraft.Rigidbody.isKinematic = true;
+                aircraft.Rigidbody.detectCollisions = false;
+                if (aircraft.Stores != null) aircraft.Stores.InitializeWithLoadout = false;
+                if (!current(repair.ExpectedRoot)) return false;
+                var actor = WorldActorState.Deserialize(ReturningAircraftRecord().Payload);
+                if (!ApplyLoadout(aircraft, actor.Loadout, actor.AmmoBelt)) return false;
+                if (!current(repair.ExpectedRoot)) return false;
+                ApplyRepairFuel(aircraft, saved);
+                ApplyRepairPose(aircraft, saved);
+                if (!current(repair.ExpectedRoot) || !OwnsLocalAircraftReference(repair.Record, repair.ExpectedRoot)) return false;
+                if (!ReferenceEquals(repair.ExpectedRoot, null))
+                {
+                    repair.ExpectedRoot.OnAircraftDestroyed -= HandleAircraftDestroyed;
+                    _eventBridge.UnsubscribeFromAircraft(repair.ExpectedRoot);
+                }
+                if (!current(repair.ExpectedRoot)) return false;
+                var oldObject = saved.NativeRoot;
+                if (oldObject != null)
+                {
+                    // Never call DespawnLocalPlayer here: it could destroy a
+                    // different/new life and would clear the host-issued identity.
+                    var actualRoot = oldObject.GetComponent<UniAircraft>();
+                    if (actualRoot != null && !ReferenceEquals(actualRoot, repair.ExpectedRoot)) return false;
+                    if (repair.ExpectedRoot != null) repair.ExpectedRoot.enabled = false;
+                    if (!current(repair.ExpectedRoot)) return false;
+                    UnityEngine.Object.Destroy(oldObject);
+                }
+                if (!current(repair.ExpectedRoot)) return false;
+                _localAircraft = aircraft;
+                repair.Committed = true;
+                if (!current(aircraft)) return false;
+                Log.Info(Tag, $"Created same-life native replacement actor={repair.Record.Id} life={repair.Record.Life}");
+                return true;
+            }
+            finally
+            {
+                // Only an uncommitted factory object is ours to discard here.
+                // A current aircraft or terminal husk belongs to the normal flow.
+                DiscardUncommittedLocalAircraftRepair(repair);
+            }
+        }
+
+        private void ApplyRepairPose(UniAircraft aircraft, LocalAircraftContinuity saved)
+        {
+            var position = _originService.AbsoluteToLocal(saved.X, saved.Y, saved.Z);
+            aircraft.transform.SetPositionAndRotation(position, saved.Rotation);
+            aircraft.Rigidbody.position = position; aircraft.Rigidbody.rotation = saved.Rotation;
+        }
+
+        private static void ApplyRepairFuel(UniAircraft aircraft, LocalAircraftContinuity saved)
+        {
+            // Native HasFuel uses >= 0 and draining permits negative quantities.
+            // Raising an empty tank to zero would grant another tick of fuel.
+            aircraft.Fuel.CurrentFuelWeightKg = saved.Fuel;
+            var remaining = new List<(float Capacity, float Fuel)>(saved.ExternalFuel);
+            foreach (var tank in aircraft.Fuel.ExternalTanks)
+            {
+                int index = remaining.FindIndex(value => value.Capacity == tank.MaxFuelWeightKg);
+                tank.CurrentFuelWeightKg = index < 0 ? -1f : remaining[index].Fuel;
+                if (index >= 0) remaining.RemoveAt(index);
+            }
+        }
+
+        private static bool FiniteRepairFuel(float value) => !float.IsNaN(value) && !float.IsInfinity(value);
+
+        private static bool ApplyRepairControls(UniAircraft aircraft, LocalAircraftContinuity saved,
+            Func<UniAircraft, bool> current)
+        {
+            if (!current(aircraft)) return false;
+            aircraft.LandingGear?.ForceGearLowered(saved.GearDown);
+            if (!current(aircraft)) return false;
+            var fireControl = aircraft.FireControl;
+            if (fireControl == null) return true;
+            int index = 0;
+            foreach (var group in fireControl.GetAllWeaponGroups())
+            {
+                if (saved.LauncherOrder.TryGetValue(group.Name, out var order))
+                {
+                    var launchers = group.Launchers.OrderBy(launcher => {
+                        int slot = order.IndexOf(launcher.StationNumber); return slot < 0 ? int.MaxValue : slot;
+                    }).ToArray();
+                    if (!current(aircraft)) return false;
+                    group.Launchers.Clear();
+                    foreach (var launcher in launchers) group.Launchers.Enqueue(launcher);
+                }
+                if (group.Name == saved.SelectedWeapon) RepairSelectedWeaponGroup?.SetValue(fireControl, index);
+                index++;
+            }
+            if (!current(aircraft)) return false;
+            if (saved.NavMode) fireControl.SwitchToNavMode(); else fireControl.SwitchToCombatMode();
+            return current(aircraft);
+        }
+
+        internal bool CompleteLocalAircraftRepair(LocalAircraftRepair repair, Func<UniAircraft, bool> current)
+        {
+            if (repair == null || !repair.Committed || repair.Completed || !current(repair.Aircraft)
+                || !OwnsLocalAircraftReference(repair.Record, repair.Aircraft) || repair.Aircraft == null) return false;
+            var aircraft = repair.Aircraft;
+            var saved = repair.Continuity;
+            ApplyRepairPose(aircraft, saved);
+            // The candidate never simulated while canonical adapters restored it.
+            // Store rebuilds preserve this already-consumed fuel, not a new refill.
+            ApplyRepairFuel(aircraft, saved);
+            if (!ApplyRepairControls(aircraft, saved, current)) return false;
+            if (!current(aircraft)) return false;
+            aircraft.OnAircraftDestroyed += HandleAircraftDestroyed;
+            _eventBridge.SubscribeToAircraft(aircraft);
+            if (!current(aircraft)) return false;
+            aircraft.FlightControls = saved.FlightInput;
+            aircraft.WeaponControls = new Falcon.Controls.WeaponInput();
+            aircraft.IsPilotBypassed = saved.PilotBypassed;
+            aircraft.ForceFrozen = saved.ForceFrozen;
+            aircraft.Rigidbody.isKinematic = false;
+            aircraft.Rigidbody.velocity = saved.Velocity; aircraft.Rigidbody.angularVelocity = saved.AngularVelocity;
+            aircraft.Rigidbody.constraints = saved.Constraints;
+            aircraft.Rigidbody.isKinematic = saved.Kinematic;
+            aircraft.Rigidbody.detectCollisions = saved.Collisions;
+            aircraft.enabled = saved.Enabled;
+            repair.Completed = true;
+            _repairContinuity = null;
+            return true;
+        }
+
+        internal void DiscardUncommittedLocalAircraftRepair(LocalAircraftRepair repair)
+        {
+            if (repair == null || repair.Committed || ReferenceEquals(repair.Aircraft, null)
+                || ReferenceEquals(repair.Aircraft, _localAircraft) || ReferenceEquals(repair.Aircraft, _deadHusk)) return;
+            if (repair.Aircraft != null) UnityEngine.Object.Destroy(repair.Aircraft.gameObject);
+            repair.Aircraft = null;
+        }
 
         public SpawnManager(
             GameSession session,
@@ -60,10 +396,16 @@ namespace TCAMultiplayer.Game
 
         private void EnsureLocalFaction()
         {
+            var loadedMap = Falcon.Game2.GameLogic.Instance?.LoadedMap;
+            if (!ReferenceEquals(_factionMap, loadedMap))
+            {
+                _localFaction = null;
+                _factionMap = loadedMap;
+            }
             if (_localFaction != null) return;
             try
             {
-                var mapName = Falcon.Game2.GameLogic.Instance?.LoadedMap?.MapName;
+                var mapName = loadedMap?.MapName;
                 if (!string.IsNullOrEmpty(mapName))
                 {
                     var mapData = GameDataMaps.GetByName(mapName);
@@ -114,46 +456,61 @@ namespace TCAMultiplayer.Game
                 Log.Error(Tag, "Cannot spawn — local player not registered in session");
                 return null;
             }
+            if (player.LifeId == 0 || !player.IsAlive || player.IsAwaitingRespawn)
+            {
+                Log.Error(Tag, "Cannot spawn without an active host-issued aircraft life");
+                return null;
+            }
 
-            // Get aircraft from player selection, ModConfig, or first available from game data
-            string aircraftType = player.SelectedAircraft;
+            bool restoring = _session.RestoreAircraftOnJoin;
+            if (!TryResolveAircraftSelection(_session, restoring ? ReturningAircraftRecord?.Invoke() : null,
+                out string aircraftType, out string preferredLoadout, out string returningBelt))
+            {
+                Log.Error(Tag, "Cannot restore local aircraft without matching canonical life state");
+                return null;
+            }
+            string loadoutName = preferredLoadout;
             bool useCampaignMissionDefaults = _session.GameMode == MultiplayerGameMode.CampaignPvE
                 && !_session.CampaignAllowCustomLoadouts;
-            if (useCampaignMissionDefaults && _campaignPvE != null)
+            // Normal new lives resolve the queued choice and mission defaults.
+            // A same-life return must use the host's exact aircraft/loadout.
+            if (!restoring)
             {
-                string campaignAircraft = _campaignPvE.GetRecommendedAircraft(aircraftType);
-                if (!string.IsNullOrWhiteSpace(campaignAircraft))
-                    aircraftType = campaignAircraft;
-            }
-            if (string.IsNullOrEmpty(aircraftType))
-                aircraftType = ModConfig.LastAircraft?.Value;
-            if (string.IsNullOrEmpty(aircraftType))
-            {
-                var allAircraft = LoadoutHelper.GetAircraftNames();
-                aircraftType = allAircraft.Count > 0 ? allAircraft[0] : "F16C";
-                Log.Warning(Tag, $"No aircraft selected — using first available: {aircraftType}");
-            }
-            string resolvedAircraft = LoadoutHelper.ResolveAvailableAircraft(aircraftType, DefaultAircraftType);
-            if (!string.Equals(aircraftType, resolvedAircraft, StringComparison.Ordinal))
-            {
-                Log.Warning(Tag, $"Selected aircraft '{aircraftType}' unavailable, using '{resolvedAircraft}'");
-                aircraftType = resolvedAircraft;
-                player.SelectedAircraft = resolvedAircraft;
-            }
-            string preferredLoadout = player.SelectedLoadout;
-            if (useCampaignMissionDefaults && _campaignPvE != null)
-            {
-                string campaignLoadout = _campaignPvE.GetRecommendedLoadout();
-                if (string.IsNullOrWhiteSpace(campaignLoadout))
-                    campaignLoadout = _campaignPvE.GetFallbackLoadout(aircraftType, preferredLoadout);
-                if (!string.IsNullOrWhiteSpace(campaignLoadout))
-                    preferredLoadout = campaignLoadout;
-            }
-            string loadoutName = LoadoutHelper.ResolveLoadoutForAircraft(aircraftType, preferredLoadout);
-            if (!string.Equals(player.SelectedLoadout, loadoutName, StringComparison.Ordinal))
-            {
-                Log.Warning(Tag, $"Selected loadout '{player.SelectedLoadout}' unavailable for '{aircraftType}', using '{loadoutName}'");
-                player.SelectedLoadout = loadoutName;
+                if (useCampaignMissionDefaults && _campaignPvE != null)
+                {
+                    string campaignAircraft = _campaignPvE.GetRecommendedAircraft(aircraftType);
+                    if (!string.IsNullOrWhiteSpace(campaignAircraft))
+                        aircraftType = campaignAircraft;
+                }
+                if (string.IsNullOrEmpty(aircraftType))
+                    aircraftType = ModConfig.LastAircraft?.Value;
+                if (string.IsNullOrEmpty(aircraftType))
+                {
+                    var allAircraft = LoadoutHelper.GetAircraftNames();
+                    aircraftType = allAircraft.Count > 0 ? allAircraft[0] : "F16C";
+                    Log.Warning(Tag, $"No aircraft selected — using first available: {aircraftType}");
+                }
+                string resolvedAircraft = LoadoutHelper.ResolveAvailableAircraft(aircraftType, DefaultAircraftType);
+                if (!string.Equals(aircraftType, resolvedAircraft, StringComparison.Ordinal))
+                {
+                    Log.Warning(Tag, $"Selected aircraft '{aircraftType}' unavailable, using '{resolvedAircraft}'");
+                    aircraftType = resolvedAircraft;
+                    player.SelectedAircraft = resolvedAircraft;
+                }
+                if (useCampaignMissionDefaults && _campaignPvE != null)
+                {
+                    string campaignLoadout = _campaignPvE.GetRecommendedLoadout();
+                    if (string.IsNullOrWhiteSpace(campaignLoadout))
+                        campaignLoadout = _campaignPvE.GetFallbackLoadout(aircraftType, preferredLoadout);
+                    if (!string.IsNullOrWhiteSpace(campaignLoadout))
+                        preferredLoadout = campaignLoadout;
+                }
+                loadoutName = LoadoutHelper.ResolveLoadoutForAircraft(aircraftType, preferredLoadout);
+                if (!string.Equals(player.SelectedLoadout, loadoutName, StringComparison.Ordinal))
+                {
+                    Log.Warning(Tag, $"Selected loadout '{player.SelectedLoadout}' unavailable for '{aircraftType}', using '{loadoutName}'");
+                    player.SelectedLoadout = loadoutName;
+                }
             }
             string selectedAirfield = player.SelectedAirfield;
             object selectedAirfieldObject = null;
@@ -170,6 +527,10 @@ namespace TCAMultiplayer.Game
                     if (!string.Equals(selectedAirfield, campaignAirfield, StringComparison.Ordinal))
                         Log.Info(Tag, $"Resolved campaign home base '{campaignAirfield}' to airfield '{selectedAirfield}'");
                 }
+            }
+            else if (_session.GameMode != MultiplayerGameMode.CampaignPvE)
+            {
+                selectedAirfield = ResolveAirfieldForSpawn(selectedAirfield, out selectedAirfieldObject, logResolution: true);
             }
             Log.Info(Tag, $"Spawning aircraft: {aircraftType}, airfield: {selectedAirfield}, spawn: {_session.EffectiveSpawnType}");
 
@@ -193,7 +554,7 @@ namespace TCAMultiplayer.Game
             UniAircraft aircraft = TrySpawn(aircraftType, position, rotation, isAirStart);
 
             // Fallback to default type if requested type unavailable
-            if (aircraft == null && aircraftType != DefaultAircraftType)
+            if (!restoring && aircraft == null && aircraftType != DefaultAircraftType)
             {
                 Log.Warning(Tag, $"Aircraft type '{aircraftType}' unavailable, falling back to {DefaultAircraftType}");
                 aircraft = TrySpawn(DefaultAircraftType, position, rotation, isAirStart);
@@ -206,7 +567,7 @@ namespace TCAMultiplayer.Game
             }
 
             // Apply loadout post-spawn
-            ApplyLoadout(aircraft, loadoutName, _session.GameMode == MultiplayerGameMode.CampaignPvE
+            ApplyLoadout(aircraft, loadoutName, restoring ? returningBelt : _session.GameMode == MultiplayerGameMode.CampaignPvE
                 ? _campaignPvE?.GetRecommendedAmmoBelt(aircraftType)
                 : null);
 
@@ -216,13 +577,32 @@ namespace TCAMultiplayer.Game
 
             _localAircraft = aircraft;
             uint lifeId = player.LifeId;
-            if (lifeId == 0 || player.IsAwaitingRespawn)
-                lifeId = _session.BeginPlayerLife(player.PeerId);
+            _localAircraftIdentity = (_session.MatchId, lifeId);
 
             Log.Info(Tag, $"Spawned local player: {aircraftType} at {position} life={lifeId}");
             OnPlayerSpawned?.Invoke(aircraft);
 
             return aircraft;
+        }
+
+        internal static bool TryResolveAircraftSelection(GameSession session, WorldRecord returningRecord,
+            out string aircraft, out string loadout, out string ammoBelt)
+        {
+            aircraft = null; loadout = null; ammoBelt = null;
+            var player = session.GetLocalPlayer();
+            if (player == null || player.LifeId == 0 || !player.IsAlive || player.IsAwaitingRespawn) return false;
+            if (!session.RestoreAircraftOnJoin)
+            {
+                aircraft = player.SelectedAircraft; loadout = player.SelectedLoadout;
+                return true;
+            }
+            if (returningRecord == null || !returningRecord.Scope.Equals(new WorldScope(session.SessionId, session.MatchId))
+                || returningRecord.Kind != WorldObjectKind.Aircraft || returningRecord.Owner != player.PeerId
+                || returningRecord.Life != player.LifeId || string.IsNullOrWhiteSpace(returningRecord.Archetype)) return false;
+            var actor = WorldActorState.Deserialize(returningRecord.Payload);
+            if (actor == null || !actor.Alive || actor.Motion.PlayerId != player.PeerId) return false;
+            aircraft = returningRecord.Archetype; loadout = actor.Loadout; ammoBelt = actor.AmmoBelt;
+            return true;
         }
 
         /// <summary>
@@ -253,6 +633,7 @@ namespace TCAMultiplayer.Game
             }
 
             _localAircraft = null;
+            _localAircraftIdentity = default;
             Log.Info(Tag, "Despawned local player aircraft");
         }
 
@@ -275,19 +656,10 @@ namespace TCAMultiplayer.Game
                 Log.Info(Tag, "Destroyed previous life's aircraft husk");
             }
             _deadHusk = null;
+            _deadHuskIdentity = default;
         }
 
         // ── Spawn position resolution ───────────────────────────────────────
-
-        /// <summary>
-        /// Resolve an airfield name and spawn type to a world position and rotation.
-        /// Uses hardcoded positions for known airfields with fallback defaults.
-        /// </summary>
-        public void GetSpawnPosition(string airfieldName, bool isAirStart,
-            out Vector3 position, out Quaternion rotation)
-        {
-            TryGetSpawnPosition(airfieldName, null, isAirStart, 0, 1, out position, out rotation);
-        }
 
         private bool TryGetSpawnPosition(
             string airfieldName,
@@ -301,10 +673,16 @@ namespace TCAMultiplayer.Game
             // Use AirfieldHelper to resolve real airfield positions from game scene data.
             // This finds the actual Airfield2 component and uses native runway/ramp slots.
             var spawnType = _session.EffectiveSpawnType;
+            string loadedMap = AirfieldHelper.GetCurrentMapName();
+            if (!string.Equals(loadedMap, _session.MapName, StringComparison.Ordinal))
+            {
+                Log.Warning(Tag, $"Cannot resolve spawn for '{_session.MapName}' while native map is '{loadedMap}'");
+                position = Vector3.zero;
+                rotation = Quaternion.identity;
+                return false;
+            }
 
-            if (_session.GameMode == MultiplayerGameMode.CampaignPvE
-                && airfieldObject == null
-                && !string.IsNullOrWhiteSpace(airfieldName))
+            if (airfieldObject == null)
             {
                 string resolvedAirfield = ResolveAirfieldForSpawn(airfieldName, out airfieldObject, logResolution: true);
                 if (airfieldObject != null && !string.Equals(resolvedAirfield, airfieldName, StringComparison.Ordinal))
@@ -444,25 +822,43 @@ namespace TCAMultiplayer.Game
 
         private List<ulong> GetSpawnPeerIdsForAirfield(string airfieldName)
         {
-            var peerIds = new List<ulong>();
-            string normalizedAirfield = NormalizeAirfieldName(ResolveAirfieldForSpawn(airfieldName, out _));
-            foreach (var player in _session.Players.Values)
-            {
-                if (player == null) continue;
-                if (NormalizeAirfieldName(ResolveAirfieldForSpawn(player.SelectedAirfield, out _)) != normalizedAirfield) continue;
-                peerIds.Add(player.PeerId);
-            }
-
+            var peerIds = GetSpawnPeerIdsForAirfield(_session.Players.Values, airfieldName,
+                selected => ResolveAirfieldForSpawn(selected, out _));
             if (peerIds.Count == 0)
                 peerIds.Add(_session.LocalPeerId);
             return peerIds;
+        }
+
+        internal static List<ulong> GetSpawnPeerIdsForAirfield(IEnumerable<PlayerInfo> players,
+            string airfieldName, Func<string, string> resolveAirfield)
+        {
+            var peers = new List<ulong>();
+            string resolved = NormalizeAirfieldName(resolveAirfield(airfieldName));
+            foreach (var player in players)
+                if (player != null && NormalizeAirfieldName(resolveAirfield(player.SelectedAirfield)) == resolved)
+                    peers.Add(player.PeerId);
+            peers.Sort();
+            return peers;
         }
 
         private string ResolveAirfieldForSpawn(string airfieldName, out object airfieldObject, bool logResolution = false)
         {
             airfieldObject = null;
             if (_session.GameMode != MultiplayerGameMode.CampaignPvE)
-                return airfieldName;
+            {
+                string mapChoice = MapHelper.ResolveAirfieldSelection(_session.MapName, airfieldName);
+                airfieldObject = ResolveDogfightAirfield(airfieldName, mapChoice,
+                    MapHelper.GetDefaultAirfieldName(_session.MapName), AirfieldHelper.GetAirfield,
+                    () => AirfieldHelper.TryGetDeterministicLoadedAirfield(out _, out var native) ? native : null);
+                string selectedName = AirfieldHelper.GetAirfieldName(airfieldObject);
+                if (airfieldObject != null && !string.IsNullOrWhiteSpace(selectedName))
+                {
+                    if (logResolution && !string.Equals(airfieldName, selectedName, StringComparison.Ordinal))
+                        Log.Warning(Tag, $"Airfield '{airfieldName}' on '{_session.MapName}' resolved to loaded airfield '{selectedName}' (metadata choice '{mapChoice}')");
+                    return selectedName;
+                }
+                return mapChoice;
+            }
 
             string homeBase = _campaignPvE?.GetHomeBase() ?? "";
             if (string.IsNullOrWhiteSpace(homeBase))
@@ -541,6 +937,14 @@ namespace TCAMultiplayer.Game
             }
 
             return airfieldName;
+        }
+
+        internal static T ResolveDogfightAirfield<T>(string requested, string mapChoice, string mapDefault,
+            Func<string, T> lookup, Func<T> deterministicFallback) where T : class
+        {
+            // Preserve valid individual bases before recovering an unavailable selection.
+            // Lookup must be strict: a missing name cannot alias the first native object.
+            return lookup(requested) ?? lookup(mapChoice) ?? lookup(mapDefault) ?? deterministicFallback();
         }
 
         private static bool TryResolveCampaignStrategicTarget(string name, out StrategicTarget2 target)
@@ -632,35 +1036,7 @@ namespace TCAMultiplayer.Game
 
         private static object GetDeterministicLoadedAirfieldObject()
         {
-            try
-            {
-                var loadedMap = Falcon.Game2.GameLogic.Instance?.LoadedMap;
-                if (loadedMap == null)
-                    return null;
-
-                if (loadedMap.Airfields != null && loadedMap.Airfields.Count > 0)
-                {
-                    var sortedAirfields = new List<Falcon.Game2.Airfield2>(loadedMap.Airfields);
-                    sortedAirfields.Sort((a, b) => string.CompareOrdinal(a?.name, b?.name));
-                    foreach (var airfield in sortedAirfields)
-                    {
-                        if (airfield != null && !string.IsNullOrWhiteSpace(airfield.name))
-                            return airfield;
-                    }
-                }
-
-                if (loadedMap.DefaultAirfield != null
-                    && !string.IsNullOrWhiteSpace(loadedMap.DefaultAirfield.name))
-                {
-                    return loadedMap.DefaultAirfield;
-                }
-            }
-            catch
-            {
-                // Fall through to null.
-            }
-
-            return null;
+            return AirfieldHelper.TryGetDeterministicLoadedAirfield(out _, out var airfield) ? airfield : null;
         }
 
         private static string NormalizeAirfieldName(string value)
@@ -762,48 +1138,60 @@ namespace TCAMultiplayer.Game
             return _localFaction;
         }
 
-        private static void ApplyLoadout(UniAircraft aircraft, string loadoutName, string ammoBeltName = null)
+        private static bool ApplyLoadout(UniAircraft aircraft, string loadoutName, string ammoBeltName = null)
         {
-            if (string.IsNullOrEmpty(loadoutName)) return;
+            if (aircraft?.Stores == null) return true;
 
             try
             {
-                if (aircraft.Stores != null)
-                {
+                if (!string.IsNullOrEmpty(loadoutName))
                     aircraft.Stores.LoadLoadout(loadoutName);
-                    if (!string.IsNullOrWhiteSpace(ammoBeltName))
-                        LoadAmmoBelt(aircraft, ammoBeltName);
-                    else
-                        LoadDefaultAmmoBelt(aircraft);
+                ApplyResolvedAmmoBelt(aircraft, ammoBeltName);
+                if (!string.IsNullOrEmpty(loadoutName))
                     Log.Info(Tag, $"Applied loadout '{loadoutName}'");
-                }
+                return true;
             }
             catch (Exception ex)
             {
                 Log.Warning(Tag, $"Failed to apply loadout '{loadoutName}': {ex.Message}");
             }
+            return false;
         }
 
-        private static void LoadDefaultAmmoBelt(UniAircraft aircraft)
+        private static void ApplyResolvedAmmoBelt(UniAircraft aircraft, string requestedBelt)
         {
             if (aircraft?.Stores == null || aircraft.FireControl?.Gun == null)
                 return;
 
-            string beltName = GameDataLoadouts.GetDefaultAmmoBeltName(aircraft.Data?.Name ?? "");
-            if (string.IsNullOrEmpty(beltName))
+            string aircraftName = aircraft.Data?.Name ?? "";
+            string resolvedBelt = AmmoBeltState.ResolveBeltNameForAircraft(aircraftName, requestedBelt);
+            if (string.IsNullOrEmpty(resolvedBelt))
+            {
+                if (!string.IsNullOrWhiteSpace(requestedBelt))
+                    Log.Info(Tag, $"Ammo belt '{requestedBelt}' unavailable for '{aircraftName}'; using native default gun belt");
                 return;
+            }
 
-            aircraft.Stores.LoadAmmoBelt(beltName);
-            Log.Info(Tag, $"Applied default ammo belt '{beltName}'");
+            aircraft.Stores.LoadAmmoBelt(resolvedBelt);
+            if (!string.IsNullOrWhiteSpace(requestedBelt) && !string.Equals(resolvedBelt, requestedBelt, StringComparison.Ordinal))
+                Log.Info(Tag, $"Ammo belt '{requestedBelt}' unavailable for '{aircraftName}'; applied default '{resolvedBelt}'");
+            else
+                Log.Info(Tag, $"Applied ammo belt '{resolvedBelt}'");
         }
 
-        private static void LoadAmmoBelt(UniAircraft aircraft, string beltName)
+        /// <summary>
+        /// Complete native/UI cleanup for an already ended, host-confirmed local life.
+        /// Returns true for an accepted confirmation, including a repeated confirmation.
+        /// No score report or aircraft life is created here. A missing native aircraft
+        /// still raises the existing OnPlayerDied route to RespawnManager.
+        /// </summary>
+        internal bool ConfirmLocalAircraftLoss(uint lifeId)
         {
-            if (aircraft?.Stores == null || aircraft.FireControl?.Gun == null || string.IsNullOrWhiteSpace(beltName))
-                return;
-
-            aircraft.Stores.LoadAmmoBelt(beltName);
-            Log.Info(Tag, $"Applied ammo belt '{beltName}'");
+            if (_disposed || _session.StateMachine.CurrentState != GameState.InGame || lifeId == 0) return false;
+            var player = _session.GetLocalPlayer();
+            if (player == null || player.LifeId != lifeId || player.IsAlive || !player.IsAwaitingRespawn) return false;
+            CompleteLocalAircraftLoss(GetLocalAircraftForLife(lifeId), lifeId);
+            return true;
         }
 
         /// <summary>
@@ -815,28 +1203,43 @@ namespace TCAMultiplayer.Game
             if (_disposed) return;
 
             // Only handle our own aircraft
-            if (!ReferenceEquals(aircraft, _localAircraft)) return;
+            if (ReferenceEquals(aircraft, null) || !ReferenceEquals(aircraft, _localAircraft)) return;
+            var player = _session.GetLocalPlayer();
+            if (player == null || _localAircraftIdentity != (_session.MatchId, player.LifeId)) return;
 
             Log.Info(Tag, "Local player aircraft destroyed");
+            uint lifeId = _session.EndPlayerLife(player.PeerId);
+            CompleteLocalAircraftLoss(aircraft, lifeId);
+        }
+
+        private void CompleteLocalAircraftLoss(UniAircraft aircraft, uint lifeId)
+        {
+            var identity = (_session.MatchId, lifeId);
+            if (_notifiedLocalLoss == identity) return;
+            _notifiedLocalLoss = identity;
 
             // Unsubscribe our own handler, but keep the GameEventBridge attached:
-            // this first event is usually the CRITICAL (burning) phase, and the
-            // wreck fires OnAircraftDestroyed again when it finally explodes
-            // (HP 0 → DestroyAircraft). ExplosionSyncSystem needs that second
-            // event to broadcast the final native explosion to remote peers —
-            // unsubscribing the bridge here made clones burn forever and then
-            // vanish instead of exploding. The bridge is detached in
+            // this first event can be critical damage or ejection. Native
+            // subscribers must still see the later final destruction event.
+            // The unified damage adapter captures that destruction on the host
+            // and applies its canonical state to every peer; death notification
+            // alone is not proof that the native airframe has exploded.
+            // The bridge is detached in
             // DestroyDeadHusk/DespawnLocalPlayer once the airframe is gone.
-            aircraft.OnAircraftDestroyed -= HandleAircraftDestroyed;
+            // Removing a managed event subscription is safe even if Unity has already
+            // destroyed the native object. Do not dereference its transform/gameObject.
+            if (!ReferenceEquals(aircraft, null))
+                aircraft.OnAircraftDestroyed -= HandleAircraftDestroyed;
 
             // Keep a handle on the dead airframe so the next spawn can remove it
             // (an ejected husk keeps flying; see DestroyDeadHusk)
-            _deadHusk = aircraft;
-            _localAircraft = null;
-
-            // Update player state
-            var player = _session.GetLocalPlayer();
-            uint lifeId = player != null ? _session.EndPlayerLife(player.PeerId) : 0;
+            if (!ReferenceEquals(aircraft, null) && ReferenceEquals(aircraft, _localAircraft))
+            {
+                _deadHusk = aircraft;
+                _deadHuskIdentity = _localAircraftIdentity;
+                _localAircraft = null;
+                _localAircraftIdentity = default;
+            }
 
             Log.Info(Tag, $"Local player aircraft life ended life={lifeId}");
             OnPlayerDied?.Invoke();
@@ -860,6 +1263,7 @@ namespace TCAMultiplayer.Game
 
             OnPlayerSpawned = null;
             OnPlayerDied = null;
+            ReturningAircraftRecord = null;
 
             Log.Info(Tag, "Disposed");
         }

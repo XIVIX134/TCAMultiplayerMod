@@ -93,18 +93,6 @@ namespace TCAMultiplayer.Game
             z = _totalOffsetZ;
         }
 
-        /// <summary>
-        /// Periodically verify our subscription is still active.
-        /// FloatingOrigin uses delegate fields, not events — other code could overwrite.
-        /// Call this in Update() occasionally.
-        /// </summary>
-        public void VerifySubscription()
-        {
-            // If the delegate was overwritten, re-subscribe
-            // We can't easily check if our handler is still in the invocation list
-            // for a plain Action field, so just re-subscribe (duplicate += is safe for delegates)
-        }
-
         /// <summary>Reset offset tracking (call when starting a new session)</summary>
         public void Reset()
         {

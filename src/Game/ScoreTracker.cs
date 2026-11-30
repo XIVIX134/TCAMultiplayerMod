@@ -12,7 +12,7 @@ namespace TCAMultiplayer.Game
     /// Tracks kills, deaths, assists per player and maintains a kill feed.
     /// Hosts accept victim death reports, then broadcast authoritative score events.
     /// </summary>
-    public class ScoreTracker : IDisposable
+    public partial class ScoreTracker : IDisposable
     {
         private const string Tag = "SCORE";
         // Feed HISTORY kept by the tracker (oldest-newest). Deliberately more
@@ -27,9 +27,15 @@ namespace TCAMultiplayer.Game
         private readonly HashSet<DeathKey> _recordedDeathSequences = new HashSet<DeathKey>();
         private readonly Dictionary<ulong, ActiveDeath> _activeDeaths = new Dictionary<ulong, ActiveDeath>();
         private readonly HashSet<uint> _creditedCampaignKills = new HashSet<uint>();
-        // Team kill tallies accumulate at credit time (not derived from the
-        // current roster) so a team keeps its kills after a member leaves.
+        // Team kill & point tallies accumulate at credit time (not derived from the
+        // current roster) so a team keeps its score after a member leaves.
         private readonly Dictionary<MultiplayerTeam, int> _teamKills = new Dictionary<MultiplayerTeam, int>();
+        private readonly Dictionary<MultiplayerTeam, int> _teamPoints = new Dictionary<MultiplayerTeam, int>();
+        private readonly HashSet<string> _awardedObjectives = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<(ulong Attacker, ulong Target), float> _ffHitCooldowns = new Dictionary<(ulong, ulong), float>();
+        private readonly HashSet<uint> _seenPointEventSeqs = new HashSet<uint>();
+        private uint _nextPointEventSeq;
+        private bool _missionVictoryAwarded;
         private readonly Func<float> _timeProvider;
         private bool _disposed;
 
@@ -38,6 +44,7 @@ namespace TCAMultiplayer.Game
         public event Action<KillConfirmPacket> OnKillConfirmed;
         public event Action<AircraftDestroyedPacket> OnDeathConfirmed;
         public event Action<CampaignKillEvent> OnCampaignKillRecorded;
+        public event Action<PointsFeedEvent> OnPointsEvent;
 
         public IReadOnlyList<KillFeedEntry> KillFeed => _killFeed;
 
@@ -48,6 +55,15 @@ namespace TCAMultiplayer.Game
         public int GetTeamKills(MultiplayerTeam team)
         {
             return _teamKills.TryGetValue(team, out int kills) ? kills : 0;
+        }
+
+        /// <summary>
+        /// Total credited points for a team (can be negative from friendly fire / penalties).
+        /// Persists after a team member leaves; cleared by <see cref="ResetScores"/>.
+        /// </summary>
+        public int GetTeamPoints(MultiplayerTeam team)
+        {
+            return _teamPoints.TryGetValue(team, out int pts) ? pts : 0;
         }
 
         /// <summary>
@@ -63,8 +79,21 @@ namespace TCAMultiplayer.Game
 
         private void CreditTeamKill(PlayerInfo killer)
         {
-            if (killer == null || killer.Team == MultiplayerTeam.None) return;
+            if (!CanMutateScoreTotals || killer == null || killer.Team == MultiplayerTeam.None) return;
             _teamKills[killer.Team] = GetTeamKills(killer.Team) + 1;
+        }
+
+        private void CreditTeamPoints(PlayerInfo player, int delta)
+        {
+            if (!CanMutateScoreTotals || player == null || player.Team == MultiplayerTeam.None || delta == 0) return;
+            _teamPoints[player.Team] = GetTeamPoints(player.Team) + delta;
+        }
+
+        private void ApplyPlayerPointsDelta(PlayerInfo player, int delta)
+        {
+            if (!CanMutateScoreTotals || player == null || delta == 0) return;
+            player.Points += delta;
+            CreditTeamPoints(player, delta);
         }
 
         // ── Constructor ─────────────────────────────────────────────
@@ -93,14 +122,6 @@ namespace TCAMultiplayer.Game
             if (_disposed) return;
             _legacyRecordedDeadVictims.Remove(playerId);
             _activeDeaths.Remove(playerId);
-            var player = _session.GetPlayer(playerId);
-            if (player != null)
-            {
-                if (!player.IsAlive || player.IsAwaitingRespawn || player.LifeId == 0)
-                    _session.BeginPlayerLife(playerId);
-                else
-                    player.IsAlive = true;
-            }
         }
 
         /// <summary>
@@ -124,20 +145,44 @@ namespace TCAMultiplayer.Game
             string weaponName,
             uint deathSequence,
             bool countDeath,
-            bool replaceUncreditedDeath)
+            bool replaceUncreditedDeath,
+            string reason = null)
         {
             var killer = _session.GetPlayer(killerId);
+            var victim = _session.GetPlayer(victimId);
+            bool isEjection = DeathReportPacket.IsEjectionReason(reason);
 
             bool friendlyKill = _session.ShouldTreatPlayerKillAsFriendly(killerId, victimId);
+            int killerPts = 0;
+            int victimPts = 0;
             if (killer != null && !friendlyKill)
             {
-                killer.Kills++;
+                if (CanMutateScoreTotals) killer.Kills++;
                 CreditTeamKill(killer);
-                Log.Info(Tag, $"Kill: {killer.PlayerName} (kills={killer.Kills})");
+                killerPts = isEjection ? ScorePoints.ForcedEjection : ScorePoints.FullAirKill;
+                ApplyPlayerPointsDelta(killer, killerPts);
+                Log.Info(Tag, $"Kill: {killer.PlayerName} (kills={killer.Kills}, pts={killer.Points}, {(isEjection ? "forced-eject" : "air-kill")} {ScorePoints.FormatDelta(killerPts)})");
+            }
+            else if (killer != null && friendlyKill)
+            {
+                killerPts = ScorePoints.FriendlyFireKill;
+                ApplyPlayerPointsDelta(killer, killerPts);
+                Log.Info(Tag, $"FriendlyFire: {killer.PlayerName} ({ScorePoints.FormatDelta(killerPts)}, pts={killer.Points})");
             }
 
             if (countDeath)
-                RecordDeathInternal(victimId, logFeed: false, deathSequence: deathSequence);
+                RecordDeathInternal(victimId, logFeed: false, reason: reason, deathSequence: deathSequence);
+
+            if (isEjection && !friendlyKill && victim != null)
+            {
+                victimPts = ScorePoints.PilotSurvivedEjection;
+                ApplyPlayerPointsDelta(victim, victimPts);
+                Log.Info(Tag, $"PilotSurvived: {victim.PlayerName} ({ScorePoints.FormatDelta(victimPts)}, pts={victim.Points})");
+            }
+
+            string displayWeapon = string.IsNullOrEmpty(weaponName) ? "Unknown" : weaponName;
+            if (isEjection && !friendlyKill)
+                displayWeapon = displayWeapon + " · Ejected";
 
             var entry = new KillFeedEntry
             {
@@ -146,8 +191,10 @@ namespace TCAMultiplayer.Game
                 DeathSequence = deathSequence,
                 HasKillCredit = !friendlyKill,
                 KillerName = friendlyKill ? "Friendly fire" : killer?.PlayerName ?? $"Player_{killerId}",
-                VictimName = _session.GetPlayer(victimId)?.PlayerName ?? $"Player_{victimId}",
-                WeaponName = weaponName ?? "Unknown",
+                VictimName = victim?.PlayerName ?? $"Player_{victimId}",
+                WeaponName = displayWeapon,
+                PointsDelta = killerPts,
+                VictimPointsDelta = victimPts,
                 Timestamp = _timeProvider()
             };
 
@@ -155,6 +202,12 @@ namespace TCAMultiplayer.Game
                 ReplaceUncreditedDeathFeedEntry(entry);
             else
                 AddKillFeedEntry(entry);
+
+            if (killer != null && killerPts != 0)
+                RaisePointsEvent(killerId, killer.PlayerName, killerPts,
+                    friendlyKill ? "Friendly Fire" : (isEjection ? "Forced Ejection" : "Air Kill"));
+            if (victim != null && victimPts != 0)
+                RaisePointsEvent(victimId, victim.PlayerName, victimPts, "Pilot Survived");
         }
 
         /// <summary>
@@ -191,10 +244,12 @@ namespace TCAMultiplayer.Game
                 return false;
             }
 
-            killer.Kills++;
+            if (CanMutateScoreTotals) killer.Kills++;
             CreditTeamKill(killer);
+            int aiPts = ScorePoints.ForCampaignTarget(targetTypeCode);
+            ApplyPlayerPointsDelta(killer, aiPts);
             string displayName = string.IsNullOrEmpty(victimName) ? "Ground target" : victimName;
-            Log.Info(Tag, $"Kill: {killer.PlayerName} destroyed {displayName} (kills={killer.Kills})");
+            Log.Info(Tag, $"Kill: {killer.PlayerName} destroyed {displayName} (kills={killer.Kills}, pts={killer.Points}, {ScorePoints.FormatDelta(aiPts)})");
 
             AddKillFeedEntry(new KillFeedEntry
             {
@@ -205,8 +260,11 @@ namespace TCAMultiplayer.Game
                 KillerName = killer.PlayerName ?? $"Player_{killerId}",
                 VictimName = displayName,
                 WeaponName = string.IsNullOrEmpty(weaponName) ? "Unknown" : weaponName,
+                PointsDelta = aiPts,
                 Timestamp = _timeProvider()
             });
+
+            RaisePointsEvent(killerId, killer.PlayerName, aiPts, displayName);
 
             OnCampaignKillRecorded?.Invoke(new CampaignKillEvent
             {
@@ -233,30 +291,49 @@ namespace TCAMultiplayer.Game
             return true;
         }
 
-        public void RecordDeath(ulong victimId, string reason)
-        {
-            if (_disposed) return;
-            if (!RecordDeathInternal(victimId, logFeed: true, reason: reason, deathSequence: 0))
-                return;
-            OnScoresChanged?.Invoke();
-        }
-
         private bool RecordDeathInternal(ulong victimId, bool logFeed, string reason = null, uint deathSequence = 0)
         {
             // Native ejection semantics: the aircraft is lost (the life ends so
             // respawn/re-sortie requests stay valid) but the pilot survives, so
             // no death is counted.
             bool isEjection = DeathReportPacket.IsEjectionReason(reason);
+            bool isHealthyEjection = DeathReportPacket.IsHealthyEjectionReason(reason);
+            bool isSelfCrash = !isEjection
+                && string.Equals(reason, "terrain/self", StringComparison.OrdinalIgnoreCase);
 
             var victim = _session.GetPlayer(victimId);
+            int victimDelta = 0;
+            string victimToast = null;
             if (victim != null)
             {
                 if (!isEjection)
-                    victim.Deaths++;
+                    if (CanMutateScoreTotals) victim.Deaths++;
                 _session.EndPlayerLife(victimId);
+
+                if (logFeed)
+                {
+                    if (isHealthyEjection)
+                    {
+                        victimDelta = ScorePoints.HealthyJetBailout;
+                        victimToast = "Healthy Jet Bailout";
+                    }
+                    else if (isEjection)
+                    {
+                        victimDelta = ScorePoints.PilotSurvivedEjection;
+                        victimToast = "Pilot Survived";
+                    }
+                    else if (isSelfCrash)
+                    {
+                        victimDelta = ScorePoints.SelfCrash;
+                        victimToast = "Crash";
+                    }
+                    if (victimDelta != 0)
+                        ApplyPlayerPointsDelta(victim, victimDelta);
+                }
+
                 Log.Info(Tag, isEjection
-                    ? $"Ejection: {victim.PlayerName} (aircraft lost, no death counted)"
-                    : $"Death: {victim.PlayerName} (deaths={victim.Deaths})");
+                    ? $"Ejection: {victim.PlayerName} (aircraft lost, no death counted, pts={victim.Points})"
+                    : $"Death: {victim.PlayerName} (deaths={victim.Deaths}, pts={victim.Points})");
             }
 
             if (!logFeed)
@@ -270,11 +347,14 @@ namespace TCAMultiplayer.Game
                 HasKillCredit = false,
                 KillerName = isEjection ? "Ejected" : reason ?? "Environment",
                 VictimName = victim?.PlayerName ?? $"Player_{victimId}",
-                WeaponName = isEjection ? "Ejection" : "Destroyed",
+                WeaponName = isHealthyEjection ? "Bailout" : (isEjection ? "Ejection" : "Destroyed"),
+                VictimPointsDelta = victimDelta,
                 Timestamp = _timeProvider()
             };
 
             AddKillFeedEntry(entry);
+            if (victim != null && victimDelta != 0 && !string.IsNullOrEmpty(victimToast))
+                RaisePointsEvent(victimId, victim.PlayerName, victimDelta, victimToast);
             return true;
         }
 
@@ -284,6 +364,131 @@ namespace TCAMultiplayer.Game
             if (_killFeed.Count > KillFeedHistorySize)
                 _killFeed.RemoveAt(0);
             OnKillFeedUpdated?.Invoke(entry);
+        }
+
+        /// <summary>
+        /// Host-authoritative standalone point award or penalty (e.g. Safe Landing,
+        /// Damaged Return, Refuel & Rearm, Objective Completed, Friendly Fire Hit).
+        /// Updates canonical player & team totals on Host and broadcasts a reliable
+        /// point-event notification for HUD feedback without letting clients mutate totals.
+        /// </summary>
+        public bool AwardPoints(ulong peerId, int delta, string label, bool showInFeed = true)
+        {
+            if (_disposed || !_session.IsHost || peerId == 0 || delta == 0) return false;
+            var player = _session.GetPlayer(peerId);
+            if (player == null) return false;
+
+            ApplyPlayerPointsDelta(player, delta);
+            string cleanLabel = string.IsNullOrEmpty(label) ? (delta > 0 ? "Bonus" : "Penalty") : label;
+            uint seq = ++_nextPointEventSeq;
+            _seenPointEventSeqs.Add(seq);
+            Log.Info(Tag, $"Points: {player.PlayerName} {ScorePoints.FormatDelta(delta)} ({cleanLabel}, pts={player.Points})");
+
+            EmitPointNotification(peerId, player.PlayerName, delta, cleanLabel, showInFeed);
+            OnScoresChanged?.Invoke();
+
+            BroadcastScoreEvent(new ScoreEventPacket
+            {
+                VictimId = ScoreEventPacket.PointEventSentinelId,
+                KillerId = peerId,
+                LifeId = seq,
+                WeaponName = showInFeed ? "feed" : "toast",
+                Reason = ScoreEventPacket.EncodePointReason(delta, cleanLabel)
+            });
+            return true;
+        }
+
+        public bool RecordAssist(ulong assistantId, ulong victimId, string victimName, int points = ScorePoints.PlayerKillAssist, string label = "Kill Assist")
+        {
+            if (_disposed || !_session.IsHost || assistantId == 0 || assistantId == victimId) return false;
+            var assistant = _session.GetPlayer(assistantId);
+            if (assistant == null) return false;
+            if (CanMutateScoreTotals) assistant.Assists++;
+            string fullLabel = string.IsNullOrEmpty(victimName) ? label : $"{label} ({victimName})";
+            return AwardPoints(assistantId, points, fullLabel, showInFeed: true);
+        }
+
+        public bool RecordFriendlyFireHit(ulong attackerId, ulong targetKey)
+        {
+            if (_disposed || !_session.IsHost || attackerId == 0) return false;
+            float now = _timeProvider();
+            var key = (attackerId, targetKey);
+            if (_ffHitCooldowns.TryGetValue(key, out float lastAt)
+                && now - lastAt < ScorePoints.FriendlyFireHitCooldownSeconds)
+                return false;
+            _ffHitCooldowns[key] = now;
+            return AwardPoints(attackerId, ScorePoints.FriendlyFireHit, "Friendly Fire Hit", showInFeed: true);
+        }
+
+        public bool RecordFriendlyAiKill(ulong attackerId, uint entityId, string victimName)
+        {
+            if (_disposed || !_session.IsHost || attackerId == 0 || entityId == 0) return false;
+            if (!_creditedCampaignKills.Add(entityId)) return false;
+            string displayName = string.IsNullOrEmpty(victimName) ? "Friendly unit" : victimName;
+            return AwardPoints(attackerId, ScorePoints.FriendlyFireKill, $"Friendly Fire ({displayName})", showInFeed: true);
+        }
+
+        public int RecordObjectiveCompleted(string objectiveName, bool isPrimary, string displayLabel = null)
+        {
+            if (_disposed || !_session.IsHost || string.IsNullOrWhiteSpace(objectiveName)) return 0;
+            if (!_awardedObjectives.Add(objectiveName)) return 0;
+            int pts = isPrimary ? ScorePoints.PrimaryObjective : ScorePoints.SecondaryObjective;
+            string lbl = !string.IsNullOrEmpty(displayLabel)
+                ? (isPrimary ? $"Primary Objective: {displayLabel}" : $"Secondary Objective: {displayLabel}")
+                : (isPrimary ? "Primary Objective" : "Secondary Objective");
+            int awarded = 0;
+            foreach (var p in _session.Players.Values)
+            {
+                if (!p.IsConnected) continue;
+                if (AwardPoints(p.PeerId, pts, lbl, showInFeed: true)) awarded++;
+            }
+            return awarded;
+        }
+
+        public int RecordMissionVictory()
+        {
+            if (_disposed || !_session.IsHost || _missionVictoryAwarded) return 0;
+            _missionVictoryAwarded = true;
+            int awarded = 0;
+            foreach (var p in _session.Players.Values)
+            {
+                if (!p.IsConnected) continue;
+                if (AwardPoints(p.PeerId, ScorePoints.MissionVictory, "Mission Victory", showInFeed: true)) awarded++;
+            }
+            return awarded;
+        }
+
+        private void EmitPointNotification(ulong peerId, string playerName, int delta, string label, bool showInFeed)
+        {
+            string name = string.IsNullOrEmpty(playerName) ? $"Player_{peerId}" : playerName;
+            if (showInFeed)
+            {
+                AddKillFeedEntry(new KillFeedEntry
+                {
+                    KillerId = peerId,
+                    VictimId = ScoreEventPacket.PointEventSentinelId,
+                    HasKillCredit = false,
+                    IsSystemMessage = true,
+                    IsPointEvent = true,
+                    KillerName = name,
+                    PointsDelta = delta,
+                    Message = $"{name}  {ScorePoints.FormatDelta(delta)} pts  ({label})",
+                    Timestamp = _timeProvider()
+                });
+            }
+            RaisePointsEvent(peerId, name, delta, label);
+        }
+
+        private void RaisePointsEvent(ulong peerId, string playerName, int delta, string label)
+        {
+            OnPointsEvent?.Invoke(new PointsFeedEvent
+            {
+                PeerId = peerId,
+                PlayerName = string.IsNullOrEmpty(playerName) ? $"Player_{peerId}" : playerName,
+                PointsDelta = delta,
+                Label = label ?? string.Empty,
+                Timestamp = _timeProvider()
+            });
         }
 
         /// <summary>
@@ -326,14 +531,10 @@ namespace TCAMultiplayer.Game
             AddKillFeedEntry(entry);
         }
 
-        public void HandleKillConfirm(KillConfirmPacket packet)
-        {
-            HandleKillConfirmPacket(packet);
-        }
-
         public void HandleLocalDeathReport(DeathReportPacket packet)
         {
             if (_disposed) return;
+            packet.SessionId = _session.SessionId; packet.MatchId = _session.MatchId;
             if (_session.IsHost)
             {
                 AcceptDeathReport(packet);
@@ -349,22 +550,7 @@ namespace TCAMultiplayer.Game
         }
 
         /// <summary>
-        /// Record an assist for the given player.
-        /// </summary>
-        public void RecordAssist(ulong playerId)
-        {
-            if (_disposed) return;
-
-            var player = _session.GetPlayer(playerId);
-            if (player == null) return;
-
-            player.Assists++;
-            Log.Info(Tag, $"Assist: {player.PlayerName} (assists={player.Assists})");
-            OnScoresChanged?.Invoke();
-        }
-
-        /// <summary>
-        /// Returns players sorted by kills descending, then deaths ascending.
+        /// Returns players sorted by points descending, then kills descending, then deaths ascending.
         /// </summary>
         public List<PlayerInfo> GetSortedScoreboard()
         {
@@ -376,6 +562,8 @@ namespace TCAMultiplayer.Game
 
             players.Sort((a, b) =>
             {
+                int ptsCompare = b.Points.CompareTo(a.Points);
+                if (ptsCompare != 0) return ptsCompare;
                 int killCompare = b.Kills.CompareTo(a.Kills);
                 if (killCompare != 0) return killCompare;
                 return a.Deaths.CompareTo(b.Deaths);
@@ -397,6 +585,7 @@ namespace TCAMultiplayer.Game
                 p.Kills = 0;
                 p.Deaths = 0;
                 p.Assists = 0;
+                p.Points = 0;
             }
 
             _legacyRecordedDeadVictims.Clear();
@@ -404,6 +593,12 @@ namespace TCAMultiplayer.Game
             _activeDeaths.Clear();
             _creditedCampaignKills.Clear();
             _teamKills.Clear();
+            _teamPoints.Clear();
+            _awardedObjectives.Clear();
+            _ffHitCooldowns.Clear();
+            _seenPointEventSeqs.Clear();
+            _nextPointEventSeq = 0;
+            _missionVictoryAwarded = false;
             _killFeed.Clear();
             OnScoresChanged?.Invoke();
             Log.Info(Tag, "Scores reset");
@@ -432,18 +627,22 @@ namespace TCAMultiplayer.Game
             }
 
             var packet = PacketSerializer.DeserializeDeathReport(payload);
+            if (packet.SessionId == 0 || packet.SessionId != _session.SessionId || packet.MatchId == 0 || packet.MatchId != _session.MatchId) return;
             if (packet.VictimId != fromPeerId && fromPeerId != _session.LocalPeerId)
             {
                 Log.Warning(Tag, $"DeathReport victim mismatch from peer {fromPeerId}: victim={packet.VictimId}");
                 return;
             }
 
-            AcceptDeathReport(packet);
+            if (RemoteDeathReported != null) RemoteDeathReported(packet);
+            else AcceptDeathReport(packet);
         }
+
+        internal Action<DeathReportPacket> RemoteDeathReported;
 
         private void HandleScoreEventRaw(ulong fromPeerId, byte[] data)
         {
-            if (_disposed) return;
+            if (_disposed || fromPeerId != 1) return;
             if (_session.IsHost)
                 return;
 
@@ -455,114 +654,17 @@ namespace TCAMultiplayer.Game
             }
 
             var packet = PacketSerializer.DeserializeScoreEvent(payload);
+            if (packet.SessionId == 0 || packet.SessionId != _session.SessionId || packet.MatchId == 0 || packet.MatchId != _session.MatchId) return;
             HandleScoreEventPacket(packet);
-        }
-
-        private void HandleKillConfirmPacket(KillConfirmPacket packet)
-        {
-            if (packet.KillerId == 0 || packet.VictimId == 0)
-            {
-                Log.Warning(Tag, "KillConfirm with invalid IDs, ignoring");
-                return;
-            }
-
-            ClearActiveDeathIfPlayerRespawned(packet.VictimId);
-            ClearStaleActiveDeathForNewerLife(packet.VictimId, packet.DeathSequence);
-
-            if (_activeDeaths.TryGetValue(packet.VictimId, out var activeDeath))
-            {
-                if (activeDeath.HasKillCredit)
-                {
-                    // Don't record a newer sequence we're swallowing: if that
-                    // life becomes visible later, a retransmit must still be
-                    // accepted rather than rejected as a duplicate.
-                    if (!IsNewerLife(packet.DeathSequence, activeDeath.DeathSequence))
-                        RecordDeathSequence(packet.VictimId, packet.DeathSequence);
-                    Log.Debug(Tag, $"Duplicate KillConfirm for already-credited victim {packet.VictimId} seq={packet.DeathSequence}, ignoring");
-                    return;
-                }
-
-                RecordKillInternal(
-                    packet.KillerId,
-                    packet.VictimId,
-                    packet.WeaponName,
-                    packet.DeathSequence,
-                    countDeath: false,
-                    replaceUncreditedDeath: true);
-
-                RecordDeathSequence(packet.VictimId, packet.DeathSequence);
-                _activeDeaths[packet.VictimId] = new ActiveDeath(packet.DeathSequence, hasKillCredit: true);
-                OnKillConfirmed?.Invoke(packet);
-                OnScoresChanged?.Invoke();
-                return;
-            }
-
-            if (IsDuplicateDeath(packet.VictimId, packet.DeathSequence))
-            {
-                Log.Debug(Tag, $"Duplicate KillConfirm for victim {packet.VictimId} seq={packet.DeathSequence}, ignoring");
-                return;
-            }
-
-            RecordKillInternal(
-                packet.KillerId,
-                packet.VictimId,
-                packet.WeaponName,
-                packet.DeathSequence,
-                countDeath: true,
-                replaceUncreditedDeath: false);
-            RecordDeathSequence(packet.VictimId, packet.DeathSequence);
-            if (_session.GetPlayer(packet.VictimId) != null)
-                _activeDeaths[packet.VictimId] = new ActiveDeath(packet.DeathSequence, hasKillCredit: true);
-            else
-                Log.Debug(Tag, $"KillConfirm for unknown victim {packet.VictimId} seq={packet.DeathSequence}; not seeding active death");
-            OnKillConfirmed?.Invoke(packet);
-            OnScoresChanged?.Invoke();
-        }
-
-        public void HandleDeathConfirm(AircraftDestroyedPacket packet)
-        {
-            HandleAircraftDestroyedPacket(packet);
-        }
-
-        private void HandleAircraftDestroyedPacket(AircraftDestroyedPacket packet)
-        {
-            if (packet.VictimId == 0)
-            {
-                Log.Warning(Tag, "AircraftDestroyed with invalid victim, ignoring");
-                return;
-            }
-
-            ClearActiveDeathIfPlayerRespawned(packet.VictimId);
-            ClearStaleActiveDeathForNewerLife(packet.VictimId, packet.DeathSequence);
-
-            if (_activeDeaths.TryGetValue(packet.VictimId, out var activeDeath))
-            {
-                // Don't record a newer sequence we're swallowing: if that life
-                // becomes visible later, a retransmit must still be accepted.
-                if (!IsNewerLife(packet.DeathSequence, activeDeath.DeathSequence))
-                    RecordDeathSequence(packet.VictimId, packet.DeathSequence);
-                Log.Debug(Tag, $"Duplicate AircraftDestroyed for active victim {packet.VictimId} seq={packet.DeathSequence}, ignoring");
-                return;
-            }
-
-            if (IsDuplicateDeath(packet.VictimId, packet.DeathSequence))
-            {
-                Log.Debug(Tag, $"Duplicate AircraftDestroyed for victim {packet.VictimId} seq={packet.DeathSequence}, ignoring");
-                return;
-            }
-
-            RecordDeathInternal(packet.VictimId, logFeed: true, reason: packet.Reason, deathSequence: packet.DeathSequence);
-            RecordDeathSequence(packet.VictimId, packet.DeathSequence);
-            if (_session.GetPlayer(packet.VictimId) != null)
-                _activeDeaths[packet.VictimId] = new ActiveDeath(packet.DeathSequence, hasKillCredit: false);
-            else
-                Log.Debug(Tag, $"AircraftDestroyed for unknown victim {packet.VictimId} seq={packet.DeathSequence}; not seeding active death");
-            OnDeathConfirmed?.Invoke(packet);
-            OnScoresChanged?.Invoke();
         }
 
         private void AcceptDeathReport(DeathReportPacket report)
         {
+            ulong friendlyOffenderId = (report.KillerId != 0
+                && report.KillerId != report.VictimId
+                && _session.ShouldTreatPlayerKillAsFriendly(report.KillerId, report.VictimId))
+                ? report.KillerId : 0;
+
             report = NormalizeFriendlyDeathReport(report);
             if (!ValidateDeathReport(report))
                 return;
@@ -580,14 +682,22 @@ namespace TCAMultiplayer.Game
                 return;
 
             BroadcastScoreEvent(scoreEvent);
+
+            if (friendlyOffenderId != 0)
+            {
+                var victimName = _session.GetPlayer(report.VictimId)?.PlayerName ?? $"Player_{report.VictimId}";
+                AwardPoints(friendlyOffenderId, ScorePoints.FriendlyFireKill, $"Friendly Fire ({victimName})", showInFeed: false);
+            }
         }
 
         private bool HandleScoreEventPacket(ScoreEventPacket packet)
         {
-            // Campaign AI/entity kills ride the existing ScoreEvent packet with a
-            // sentinel victim; they must branch before player-victim validation.
+            // Campaign AI/entity kills and standalone point events ride the existing
+            // ScoreEvent packet with sentinel victim IDs.
             if (packet.VictimId == ScoreEventPacket.CampaignVictimSentinelId)
                 return HandleCampaignScoreEvent(packet);
+            if (packet.VictimId == ScoreEventPacket.PointEventSentinelId)
+                return HandlePointScoreEvent(packet);
 
             packet = NormalizeFriendlyScoreEvent(packet);
             if (!ValidateScoreEvent(packet))
@@ -616,7 +726,8 @@ namespace TCAMultiplayer.Game
                     packet.WeaponName,
                     packet.LifeId,
                     countDeath: false,
-                    replaceUncreditedDeath: true);
+                    replaceUncreditedDeath: true,
+                    reason: packet.Reason);
 
                 _activeDeaths[packet.VictimId] = new ActiveDeath(packet.LifeId, hasKillCredit: true);
                 RecordDeathSequence(packet.VictimId, packet.LifeId);
@@ -639,7 +750,8 @@ namespace TCAMultiplayer.Game
                     packet.WeaponName,
                     packet.LifeId,
                     countDeath: true,
-                    replaceUncreditedDeath: false);
+                    replaceUncreditedDeath: false,
+                    reason: packet.Reason);
                 _activeDeaths[packet.VictimId] = new ActiveDeath(packet.LifeId, hasKillCredit: true);
                 RecordDeathSequence(packet.VictimId, packet.LifeId);
                 OnKillConfirmed?.Invoke(ToKillConfirm(packet));
@@ -664,6 +776,19 @@ namespace TCAMultiplayer.Game
         {
             ScoreEventPacket.TryDecodeCampaignReason(packet.Reason, out byte targetTypeCode, out string victimName);
             return RecordCampaignEntityKill(packet.KillerId, packet.LifeId, victimName, packet.WeaponName, targetTypeCode);
+        }
+
+        private bool HandlePointScoreEvent(ScoreEventPacket packet)
+        {
+            if (packet.KillerId == 0 || packet.LifeId == 0) return false;
+            if (!_seenPointEventSeqs.Add(packet.LifeId)) return false;
+            if (!ScoreEventPacket.TryDecodePointReason(packet.Reason, out int delta, out string label) || delta == 0)
+                return false;
+            var player = _session.GetPlayer(packet.KillerId);
+            if (player == null) return false;
+            bool showInFeed = !string.Equals(packet.WeaponName, "toast", StringComparison.OrdinalIgnoreCase);
+            EmitPointNotification(packet.KillerId, player.PlayerName, delta, label, showInFeed);
+            return true;
         }
 
         private DeathReportPacket NormalizeFriendlyDeathReport(DeathReportPacket report)
@@ -782,6 +907,15 @@ namespace TCAMultiplayer.Game
                 return false;
             }
 
+            // A score notification is also a terminal lifecycle signal. Feed
+            // deduplication is not proof that this host-issued life is current:
+            // a fresh/rejoining receiver may never have seen the older death.
+            if (victim.LifeId != packet.LifeId)
+            {
+                Log.Debug(Tag, $"ScoreEvent stale/future life for victim {packet.VictimId}: current={victim.LifeId} incoming={packet.LifeId}");
+                return false;
+            }
+
             if (packet.KillerId == 0 || packet.KillerId == packet.VictimId)
                 return true;
 
@@ -820,6 +954,7 @@ namespace TCAMultiplayer.Game
             if (_connection == null)
                 return;
 
+            packet.SessionId = _session.SessionId; packet.MatchId = _session.MatchId;
             var payload = PacketSerializer.SerializeScoreEvent(packet);
             var data = PacketSerializer.Serialize(PacketType.ScoreEvent, payload);
             _connection.BroadcastReliable(data);
@@ -927,11 +1062,16 @@ namespace TCAMultiplayer.Game
             OnKillConfirmed = null;
             OnDeathConfirmed = null;
             OnCampaignKillRecorded = null;
+            OnPointsEvent = null;
             _legacyRecordedDeadVictims.Clear();
             _recordedDeathSequences.Clear();
             _activeDeaths.Clear();
             _creditedCampaignKills.Clear();
             _teamKills.Clear();
+            _teamPoints.Clear();
+            _awardedObjectives.Clear();
+            _ffHitCooldowns.Clear();
+            _seenPointEventSeqs.Clear();
             _killFeed.Clear();
 
             Log.Info(Tag, "Disposed");
@@ -994,6 +1134,15 @@ namespace TCAMultiplayer.Game
         }
     }
 
+    public struct PointsFeedEvent
+    {
+        public ulong PeerId;
+        public string PlayerName;
+        public int PointsDelta;
+        public string Label;
+        public float Timestamp;
+    }
+
     /// <summary>
     /// Single entry in the kill feed display.
     /// </summary>
@@ -1006,8 +1155,11 @@ namespace TCAMultiplayer.Game
         public string KillerName;
         public string VictimName;
         public string WeaponName;
+        public int PointsDelta;
+        public int VictimPointsDelta;
         public float Timestamp;
         public bool IsSystemMessage;    // renders Message as a plain feed line
+        public bool IsPointEvent;       // point bonus/penalty feed line
         public string Message;
     }
 }

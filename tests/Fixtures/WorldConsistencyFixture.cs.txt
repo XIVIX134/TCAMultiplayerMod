@@ -1,0 +1,419 @@
+// Explicit managed native doubles. The fixture compiles the actual production
+// adapters; these types do not claim to simulate Unity callbacks or rendering.
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Reflection;
+using System.Reflection.Emit;
+using Falcon.Damage;
+using Falcon.Buildings;
+using Falcon.Targeting;
+using Falcon.World;
+using Falcon.Game2;
+using Falcon.Game2.Arena2;
+using Falcon.UniversalAircraft;
+using Falcon.Vehicles;
+using TCAMultiplayer.Protocol;
+using TCAMultiplayer.Game;
+using TCAMultiplayer.Sync;
+using UnityEngine;
+
+static class Checks {
+    static int passed, failed;
+    internal static void Require(bool value, string message) { if (!value) throw new Exception(message); }
+    internal static void Run(string name, Action check) { try { GameObject.All.Clear(); UnityEngine.SceneManagement.SceneManager.Reset(); TargetManagement.AllTargets=new List<Target>(); TCAMultiplayer.Core.Log.Errors.Clear(); Time.time=Time.unscaledTime=0; check(); passed++; Console.WriteLine("PASS " + name); } catch(Exception e) { failed++; Console.WriteLine("FAIL " + name + ": " + e); } }
+    static int Main() { NativeWorldReplication.RunChecks(); CampaignPvEManager.RunChecks(); CampaignEntityStateManager.RunChecks(); Console.WriteLine("RESULT " + passed + " passed; " + failed + " failed"); return failed == 0 ? 0 : 1; }
+}
+namespace HarmonyLib {
+    public static class AccessTools {
+        public delegate ref F FieldRef<T,F>(T instance);
+        public static FieldRef<T,F> FieldRefAccess<T,F>(string name) {
+            var field=typeof(T).GetField(name,BindingFlags.Public|BindingFlags.NonPublic|BindingFlags.Instance);
+            var assembly=AppDomain.CurrentDomain.DefineDynamicAssembly(new AssemblyName("FieldRef"+Guid.NewGuid().ToString("N")),AssemblyBuilderAccess.Run);
+            var type=assembly.DefineDynamicModule("refs").DefineType("Refs",TypeAttributes.Public);
+            var method=type.DefineMethod("fieldref",MethodAttributes.Public|MethodAttributes.Static,typeof(F).MakeByRefType(),new[]{typeof(T)});
+            var il=method.GetILGenerator(); il.Emit(OpCodes.Ldarg_0); il.Emit(OpCodes.Ldflda,field); il.Emit(OpCodes.Ret);
+            return (FieldRef<T,F>)Delegate.CreateDelegate(typeof(FieldRef<T,F>),type.CreateType().GetMethod("fieldref"));
+        }
+    }
+    public class Traverse {
+        object target; string member; bool field;
+        public static string RefuseWrite;
+        public static Traverse Create(object value) => new Traverse { target=value };
+        public Traverse Field(string name) { member=name; field=true; return this; }
+        public Traverse Property(string name) { member=name; field=false; return this; }
+        const BindingFlags flags=BindingFlags.Instance|BindingFlags.Public|BindingFlags.NonPublic;
+        public T GetValue<T>() => (T)(field ? target.GetType().GetField(member,flags).GetValue(target) : target.GetType().GetProperty(member,flags).GetValue(target));
+        public void SetValue(object value) { if (RefuseWrite==member) return; if (field) target.GetType().GetField(member,flags).SetValue(target,value); else target.GetType().GetProperty(member,flags).SetValue(target,value); }
+    }
+}
+namespace UnityEngine {
+    public enum FindObjectsSortMode { None }
+    public class Object {
+        public bool Gone; public virtual string name { get; set; }
+        static bool Missing(Object value) => ReferenceEquals(value,null) || value.Gone || (value is Component c && c.gameObject.Gone);
+        public static bool operator ==(Object a,Object b) => Missing(a) ? Missing(b) : !Missing(b) && ReferenceEquals(a,b);
+        public static bool operator !=(Object a,Object b) => !(a==b);
+        public override bool Equals(object value) => ReferenceEquals(this,value);
+        public override int GetHashCode() => System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(this);
+        public static void Destroy(Object value) { if(!ReferenceEquals(value,null)) value.Gone=true; }
+        public static T[] FindObjectsByType<T>(FindObjectsSortMode _) where T:Component => GameObject.All.Where(g=>g!=null&&g.activeInHierarchy).SelectMany(g=>g.components).OfType<T>().Where(c=>c!=null).ToArray();
+    }
+    public class GameObject : Object {
+        public Transform transform; public bool activeSelf=true; public bool activeInHierarchy => activeSelf && !Gone;
+        internal static readonly List<GameObject> All=new List<GameObject>();
+        public UnityEngine.SceneManagement.Scene scene=UnityEngine.SceneManagement.SceneManager.GetSceneByName("Map"); internal List<Component> components=new List<Component>();
+        public GameObject(string n="object") { name=n; transform=new Transform { gameObject=this }; components.Add(transform); All.Add(this); }
+        public void SetActive(bool value) { activeSelf=value; }
+        public T AddComponent<T>() where T:Component,new() { var c=new T { gameObject=this }; components.Add(c); return c; }
+        public T GetComponent<T>() where T:class => components.FirstOrDefault(c=>c is T && c!=null) as T;
+        public T[] GetComponentsInChildren<T>(bool include=true) where T:class => transform.GetComponentsInChildren<T>(include);
+    }
+    public class Component : Object {
+        public GameObject gameObject; public Transform transform => gameObject.transform;
+        public override string name { get=>gameObject.name; set=>gameObject.name=value; }
+        public T GetComponent<T>() where T:class => gameObject.GetComponent<T>();
+        public T GetComponentInParent<T>() where T:class { for(var p=transform;p!=null;p=p.parent) { var c=p.gameObject.GetComponent<T>(); if(c!=null) return c; } return null; }
+        public T[] GetComponents<T>() where T:class => gameObject.components.Where(c=>c is T && c!=null).Cast<T>().ToArray();
+        public T[] GetComponentsInChildren<T>(bool include=true) where T:class => GetComponents<T>().Concat(transform.children.SelectMany(c=>c.GetComponentsInChildren<T>(include))).ToArray();
+        public T GetComponentInChildren<T>(bool include=true) where T:class => GetComponentsInChildren<T>(include).FirstOrDefault();
+    }
+    public class Behaviour:Component { public bool enabled=true; public bool isActiveAndEnabled=>enabled; }
+    public class Transform:Component {
+        public Transform parent; public List<Transform> children=new List<Transform>(); public Vector3 position;
+        public Transform root => parent==null ? this : parent.root; public int childCount=>children.Count;
+        public Transform GetChild(int i)=>children[i]; public int GetSiblingIndex()=>parent==null ? 0 : parent.children.IndexOf(this);
+        public void SetParent(Transform value) { if(parent!=null)parent.children.Remove(this);parent=value;if(parent!=null)parent.children.Add(this); }
+    }
+    public class Rigidbody:Component { }
+    public struct Vector3 { public float x,y,z; public Vector3(float a,float b,float c){x=a;y=b;z=c;} public float sqrMagnitude=>x*x+y*y+z*z; public static Vector3 operator -(Vector3 a,Vector3 b)=>new Vector3(a.x-b.x,a.y-b.y,a.z-b.z); }
+    public struct Vector4 { public float x,y,z,w; public Vector4(float a,float b,float c,float d){x=a;y=b;z=c;w=d;} public static implicit operator Vector3(Vector4 p)=>new Vector3(p.x,p.y,p.z); }
+    public struct Matrix4x4 { float[] values; public float this[int i] { get=>values==null?0:values[i]; set { if(values==null) values=new float[16]; values[i]=value; } } public Vector4 GetColumn(int i)=>new Vector4(this[i*4],this[i*4+1],this[i*4+2],this[i*4+3]); public void SetColumn(int i,Vector4 v){this[i*4]=v.x;this[i*4+1]=v.y;this[i*4+2]=v.z;this[i*4+3]=v.w;} }
+    public static class Time { public static float time,unscaledTime; public static int frameCount; }
+}
+namespace UnityEngine.SceneManagement {
+    public struct Scene {
+        public string name; public bool isLoaded,valid;
+        public bool IsValid()=>valid;
+        public GameObject[] GetRootGameObjects(){var sceneName=name;return GameObject.All.Where(g=>g!=null&&g.scene.name==sceneName&&g.transform.parent==null).ToArray();}
+    }
+    public static class SceneManager {
+        static readonly Dictionary<string,Scene> Scenes=new Dictionary<string,Scene>();
+        static SceneManager(){Reset();}
+        public static void Reset(){Scenes.Clear();Scenes["Map"]=new Scene{name="Map",valid=true,isLoaded=true};}
+        public static Scene GetSceneByName(string name)=>Scenes.TryGetValue(name,out var scene)?scene:default(Scene);
+        public static void SetScene(string name,bool valid=true,bool loaded=true){Scenes[name]=new Scene{name=name,valid=valid,isLoaded=loaded};}
+    }
+}
+namespace Falcon.Damage {
+    public class DestroyedEvent { public Damageable Destroyed; }
+    public class Damageable:Behaviour {
+        public static event Action<DestroyedEvent> OnAnythingDestroyed;
+        public static void RaiseDestroyed(Damageable damage)=>OnAnythingDestroyed?.Invoke(new DestroyedEvent{Destroyed=damage});
+        public int HitPoints=100,MaxHitpoints=100,Revives,Deaths; public bool IsDestroyed,IsInvincible,RefuseDamage; public float DifficultyMultiplier=1;
+        public Action Killed;
+        public void Revive(){ Revives++; HitPoints=MaxHitpoints; IsDestroyed=false; }
+        public void ApplyDebugDamage(int n){ if(RefuseDamage)return; HitPoints-=n; IsDestroyed=true; Deaths++; Killed?.Invoke(); }
+        public void InstantlyDestroy(){ApplyDebugDamage(HitPoints+1);}
+    }
+    public class WingDamage:Component { }
+}
+namespace Falcon.Buildings {
+    public class Building:Component {
+        public Damageable damage; public Target target; public GameObject visualModel,destroyedModel; public bool IsDestroyed; public int Repairs,Destructions; public bool RefuseRepair;
+        public bool HasDestroyedModel=>visualModel!=null&&destroyedModel!=null;
+        public void RepairBuilding(){ Repairs++; if(RefuseRepair)return; IsDestroyed=false; damage.Revive(); if(target!=null)target.IsDestroyed=false; if(HasDestroyedModel){visualModel.SetActive(true);destroyedModel.SetActive(false);} }
+        public void DestroyBuilding(){ Destructions++; IsDestroyed=true; if(target!=null)target.IsDestroyed=true; }
+    }
+}
+namespace Falcon.Stores { public class Store:Component {} }
+namespace Falcon.Targeting {
+    public enum TargetType { Structure,Vehicle,Aircraft }
+    public class Target:Behaviour { public TargetType TargetType; public bool IsDestroyed; public string Faction,DataName; public Falcon.Factions.Coalition Coalition; }
+    public static class TargetManagement { public static event Action<Target> OnTargetAdded; public static List<Target> AllTargets=new List<Target>(); public static void RaiseAdded(Target target)=>OnTargetAdded?.Invoke(target); }
+}
+namespace Falcon.UniversalAircraft { public class UniAircraft:Behaviour { public Target Target; public NativeData Data; } }
+namespace Falcon.Vehicles { public class JVehicle2:Behaviour { public Target Target; public Damageable Damage; public NativeData Data; public void DestroyVehicle(){if(Damage!=null)Damage.InstantlyDestroy();if(Target!=null)Target.IsDestroyed=true;} } }
+public class NativeData { public string Name; }
+namespace Falcon.Factions { public enum Coalition:byte { Neutral,Blue,Red }; public class JFaction { public string Name; public Coalition Coalition; } }
+namespace Falcon.World {
+    public class PrefabDistanceLoader:Behaviour { public bool isLoaded; }
+    public class WorldCraters2:Component { public static WorldCraters2 Instance; public InstancedMeshPool Craters=new InstancedMeshPool(); }
+    public class InstancedMeshPool { public Matrix4x4[] Matrices=new Matrix4x4[64]; public int NumActiveMeshes,NextMeshIndex; }
+}
+namespace Falcon.Game2 {
+    public enum ArenaMissionCompleteReason:byte { InProgress,PrimaryObjectivesComplete }
+    public class ArenaMissionRuntime { public ArenaMissionParams MissionData; public int TicketsBlue,TicketsRed,PilotsAvailable; public bool IsMissionComplete { get; set; } public ArenaMissionCompleteReason CompletedReason; public HashSet<string> CompletedObjectives=new HashSet<string>(),FailedObjectives=new HashSet<string>(); }
+}
+namespace Falcon.Game2.Arena2 {
+    public class ArenaObjective { public string Name; }
+    public class ArenaMission { public List<ArenaObjective> Objectives=new List<ArenaObjective>(); }
+    public class ArenaMissionParams { public ArenaMission Arena=new ArenaMission(); }
+    public class ArenaGame:Component { public static ArenaGame Instance; public ArenaMissionRuntime Runtime {get;set;} public bool IsArenaMissionComplete {get;set;} public Display AttritionDisplay=new Display(); }
+    public class Display { public int Syncs; public void SyncWithCurrentState(){Syncs++;} }
+    public class StrategicTarget2:Component {
+        public static Dictionary<string,StrategicTarget2> AllLoadedTargetsByMapName=new Dictionary<string,StrategicTarget2>();
+        public static bool IsArenaRunning; public static int Stops;
+        public static void StopArenaLogic(){Stops++;IsArenaRunning=false;}
+        public Falcon.Factions.JFaction Faction; public Falcon.Factions.Coalition Coalition=>Faction.Coalition;
+        public float Strength,StrengthMax; public int Supply; public bool IsBeingCaptured,IsTargetArenaActive;
+        public bool IsTargetDestroyed {get;set;}
+        public void SetFaction(string faction){Faction=new Falcon.Factions.JFaction{Name=faction,Coalition=faction=="red"?Falcon.Factions.Coalition.Red:Falcon.Factions.Coalition.Blue};}
+    }
+}
+namespace TCAMultiplayer.Patches {
+    public static class DamagePatch { public static int NetworkDamageDepth; }
+    public static class WorldCombatPatch { public static Func<WorldCraters2,int> BeforeCrater; public static Action<WorldCraters2,int> AfterCrater; public static Action<WorldCraters2> CratersCleared; }
+}
+namespace TCAMultiplayer.Protocol {
+    public struct CampaignObjectiveState { public string ObjectiveName; public bool Completed,Failed; }
+    public struct CampaignStrategicTargetState { public string TargetName,FactionName; public byte Coalition; public float Strength,StrengthMax; public int Supply; public bool IsDisabled,IsBeingCaptured; }
+    public struct CampaignRuntimeSnapshotPacket { public uint Sequence; public int TicketsBlue,TicketsRed,PilotsAvailable; public bool IsMissionComplete; public byte CompletionReason; public float CurrentTimeSeconds; public CampaignObjectiveState[] Objectives; public CampaignStrategicTargetState[] StrategicTargets; }
+    internal class WorldMapState {
+        internal byte Kind; internal string Key; internal int Hp,MaxHp,Slot; internal bool Destroyed; internal double X,Y,Z; internal float[] Matrix;
+        static int sequence; static Dictionary<int,WorldMapState> encoded=new Dictionary<int,WorldMapState>();
+        internal byte[] Serialize(){encoded[++sequence]=this;return BitConverter.GetBytes(sequence);}
+        internal static WorldMapState Deserialize(byte[] payload)=>encoded[BitConverter.ToInt32(payload,0)];
+    }
+}
+namespace TCAMultiplayer.Game {
+    public class FloatingOriginService { public Vector3 Offset; public void LocalToAbsolute(Vector3 p,out double x,out double y,out double z){x=p.x+Offset.x;y=p.y+Offset.y;z=p.z+Offset.z;} public Vector3 AbsoluteToLocal(double x,double y,double z)=>new Vector3((float)x-Offset.x,(float)y-Offset.y,(float)z-Offset.z); }
+    public class Session { public bool IsHost,IsCampaignPvE=true; public ulong LocalPeerId=1; public TCAMultiplayer.Core.MultiplayerGameMode GameMode=TCAMultiplayer.Core.MultiplayerGameMode.CampaignPvE; public TCAMultiplayer.Core.GameStateMachine StateMachine=new TCAMultiplayer.Core.GameStateMachine(); }
+    static class Log { public static void Debug(string a,string b){} public static void Info(string a,string b){} public static void Warning(string a,string b){} }
+    public sealed partial class CampaignPvEManager {
+        const string Tag="fixture"; bool _disposed,_hasAppliedSnapshot; uint _lastAppliedSnapshotSequence;
+        Session _session=new Session(); ArenaMissionParams _missionParams; ArenaMissionRuntime _runtime;
+        int ClockApplications; float LastClock;
+        static bool IsNewerSequence(uint x,uint y)=>unchecked(x-y)>0&&unchecked(x-y)<0x80000000u;
+        static void SetArenaGameProperty(string name,object value)=>HarmonyLib.Traverse.Create(ArenaGame.Instance).Property(name).SetValue(value);
+        void ApplySnapshotClock(CampaignRuntimeSnapshotPacket p){ClockApplications++;LastClock=p.CurrentTimeSeconds;}
+        static CampaignPvEManager Create(){ var p=new CampaignPvEManager();p._missionParams=new ArenaMissionParams();p._missionParams.Arena.Objectives.Add(new ArenaObjective{Name="A"});p._runtime=new ArenaMissionRuntime{MissionData=p._missionParams}; ArenaGame.Instance=new GameObject().AddComponent<ArenaGame>();ArenaGame.Instance.Runtime=p._runtime;StrategicTarget2.AllLoadedTargetsByMapName.Clear();StrategicTarget2.IsArenaRunning=false;StrategicTarget2.Stops=0;HarmonyLib.Traverse.RefuseWrite=null;return p; }
+        static CampaignRuntimeSnapshotPacket Packet()=>new CampaignRuntimeSnapshotPacket{Sequence=4,TicketsBlue=90,TicketsRed=80,PilotsAvailable=3,CurrentTimeSeconds=200,Objectives=new[]{new CampaignObjectiveState{ObjectiveName="A",Completed=true}},StrategicTargets=new[]{new CampaignStrategicTargetState{TargetName="base",FactionName="blue",Coalition=1,Strength=40,StrengthMax=50,Supply=7}}};
+        static StrategicTarget2 Target(){var t=new GameObject("base").AddComponent<StrategicTarget2>();t.SetFaction("blue");StrategicTarget2.AllLoadedTargetsByMapName["base"]=t;return t;}
+        internal static void RunChecks(){
+            Checks.Run("Campaign missing target remains pending then same sequence succeeds",()=>{var m=Create();var p=Packet();Checks.Require(!m.EnsureWorldSnapshot(p),"missing target verified");Target();Checks.Require(m.EnsureWorldSnapshot(p)&&m.WorldSnapshotMatches(p),"same sequence was not reconciled");Checks.Require(m.ClockApplications==1,"clock replayed");});
+            Checks.Run("Campaign same snapshot repairs tickets pilots objectives binding and false completion",()=>{var m=Create();var p=Packet();Target();Checks.Require(m.EnsureWorldSnapshot(p),"initial");m._runtime.TicketsBlue=1;m._runtime.PilotsAvailable=0;m._runtime.CompletedObjectives=null;m._runtime.FailedObjectives.Add("unknown");m._runtime.IsMissionComplete=true;ArenaGame.Instance.IsArenaMissionComplete=true;ArenaGame.Instance.Runtime=new ArenaMissionRuntime();Checks.Require(!m.WorldSnapshotMatches(p),"drift hidden");Checks.Require(m.EnsureWorldSnapshot(p)&&m.WorldSnapshotMatches(p),"drift persists");Checks.Require(m.ClockApplications==1,"clock replay");});
+            Checks.Run("Campaign native write refusal fails readback then retries same sequence",()=>{var m=Create();var p=Packet();p.StrategicTargets[0].IsDisabled=true;Target();HarmonyLib.Traverse.RefuseWrite="IsTargetDestroyed";Checks.Require(!m.EnsureWorldSnapshot(p),"refused write passed");HarmonyLib.Traverse.RefuseWrite=null;Checks.Require(m.EnsureWorldSnapshot(p),"retry rejected");});
+            Checks.Run("Campaign completion audits do not repeat global stop or moving clock",()=>{var m=Create();var p=Packet();p.IsMissionComplete=true;p.CompletionReason=1;Target();StrategicTarget2.IsArenaRunning=true;Checks.Require(m.EnsureWorldSnapshot(p),"initial");for(int i=0;i<10;i++)Checks.Require(m.EnsureWorldSnapshot(p),"stable");Checks.Require(StrategicTarget2.Stops==1&&m.ClockApplications==1,"side effect repeated");var old=p;old.Sequence=3;old.TicketsBlue=0;Checks.Require(!m.EnsureWorldSnapshot(old)&&m._runtime.TicketsBlue==90,"old accepted");});
+            Checks.Run("Campaign target coalition mismatch never verifies",()=>{var m=Create();var p=Packet();p.StrategicTargets[0].Coalition=2;Target();Checks.Require(!m.EnsureWorldSnapshot(p),"incorrect coalition accepted");});
+            Checks.Run("Campaign target registry cannot alias another named native target",()=>{var m=Create();var p=Packet();var t=Target();t.name="different-base";t.Strength=9;Checks.Require(!m.EnsureWorldSnapshot(p)&&t.Strength==9,"foreign strategic target mutated/accepted");});
+            Checks.Run("Campaign missing native runtime binding stays pending",()=>{var m=Create();var p=Packet();Target();var game=ArenaGame.Instance;ArenaGame.Instance=null;Checks.Require(!m.EnsureWorldSnapshot(p),"absent game passed");ArenaGame.Instance=game;Checks.Require(m.EnsureWorldSnapshot(p),"same sequence did not recover");m._runtime.MissionData=new ArenaMissionParams();Checks.Require(!m.EnsureWorldSnapshot(p),"wrong mission runtime passed");});
+        }
+    }
+}
+namespace TCAMultiplayer.Sync {
+    internal enum WorldObjectKind { MapChange }
+    internal class Record { internal ulong Id; internal uint Version=1; internal WorldObjectKind Kind; internal string Archetype; internal byte[] Payload; }
+    internal class WorldStore {
+        internal Dictionary<ulong,Record> Objects=new Dictionary<ulong,Record>(); ulong next;
+        internal Record Create(WorldObjectKind kind,ulong owner,uint life,string type,byte[] bytes){var r=new Record{Id=++next,Kind=kind,Archetype=type,Payload=bytes};Objects.Add(r.Id,r);return r;}
+        internal Record Update(ulong id,byte[] bytes){var r=Objects[id];r.Version++;r.Payload=bytes;return r;}
+        internal void Remove(object scope,ulong id){Objects.Remove(id);}
+    }
+    internal sealed partial class NativeWorldReplication {
+#if BEFORE_MAP
+        // The frozen adapter has no aggregate audit. This no-op lets the same
+        // case demonstrate that missing behavior without changing its methods.
+        private void AuditExtraCraterSlots() { }
+#endif
+        private class View { internal Record Record; internal UnityEngine.Object Native; internal uint AppliedVersion; internal bool NativeMismatch,ApplicationDeferred; }
+        private readonly Session _session=new Session();
+        private readonly FloatingOriginService _origin=new FloatingOriginService();
+        private readonly Dictionary<ulong,View> _views=new Dictionary<ulong,View>();
+        internal readonly WorldStore World=new WorldStore(); object Scope=new object(); bool Active=true;
+        internal Action<string> Fault;
+        static void MarkNativeMismatch(View view){view.NativeMismatch=true;}
+        static bool DeferNativeApplication(View view){view.ApplicationDeferred=true;return false;}
+        static GameObject NewBuilding(out Building b,out Damageable d,out Target t){var go=new GameObject("Tower");d=go.AddComponent<Damageable>();t=go.AddComponent<Target>();t.TargetType=TargetType.Structure;b=go.AddComponent<Building>();b.damage=d;b.target=t;b.visualModel=new GameObject("visual");b.destroyedModel=new GameObject("ruin");b.destroyedModel.SetActive(false);var building=b;d.Killed=()=>building.DestroyBuilding();return go;}
+        View MapView(Damageable damage,int hp=75,bool destroyed=false){CaptureMapIdentityAnchors(damage.gameObject.scene.name);var body=RegisterMapObject(damage);_mapIndexed=true;var s=new WorldMapState{Kind=1,Key=body.State.Key,Hp=hp,MaxHp=100,Destroyed=destroyed};return new View{Record=new Record{Id=42,Kind=WorldObjectKind.MapChange,Payload=s.Serialize()}};}
+        View CraterView(int slot=5,ulong id=5){var m=new float[16];m[0]=m[5]=m[10]=m[15]=1;var s=new WorldMapState{Kind=2,Slot=slot,Matrix=m,X=100,Y=3,Z=200};return new View{Record=new Record{Id=id,Kind=WorldObjectKind.MapChange,Archetype="crater-slot",Payload=s.Serialize()}};}
+        static void NewCraters(){WorldCraters2.Instance=new GameObject().AddComponent<WorldCraters2>();}
+        static void ExpectInvalid(Action action,string message){bool refused=false;try{action();}catch(InvalidOperationException){refused=true;}Checks.Require(refused,message);}
+        static void CheckUnknownRootBoundary(string entry,bool throwingSubscriber){
+            var n=new NativeWorldReplication();n._session.IsHost=true;
+            n.CaptureMapIdentityAnchors("Map");n._mapIndexed=entry!="index";
+            int faults=0;string failure=null;n.Fault=message=>{faults++;failure=message;if(throwingSubscriber)throw new InvalidOperationException("fixture fault subscriber failed");};
+            var root=NewBuilding(out var b,out var d,out var t);
+            n.InitializeMap();
+            try {
+                Action trigger=entry=="target"?(Action)(()=>TargetManagement.RaiseAdded(t)):
+                    entry=="destroyed"?(Action)(()=>Damageable.RaiseDestroyed(d)):()=>n.UpdateMap();
+                trigger();trigger();
+                Checks.Require(n._mapIndexFailed&&faults==1,"failure was not latched once");
+                Checks.Require(failure!=null&&failure.Contains("pre-flight placement identity"),"wrong failure reason");
+                Checks.Require(TCAMultiplayer.Core.Log.Errors.Count==(throwingSubscriber?1:0),"fault subscriber exception was not logged exactly once");
+                Checks.Require(n._mapBodies.Count==0&&n._mapIdentities.Count==0&&n.World.Objects.Count==0,"unknown root gained invented identity/state");
+            } finally {n.DisposeMap();}
+        }
+        static void RunMapDependencyChecks(){
+            Checks.Run("Map capture requires active loading and a valid fully loaded scene",()=>{
+                var n=new NativeWorldReplication();NewBuilding(out var b,out var d,out var t);
+                n.Active=false;ExpectInvalid(()=>n.CaptureMapIdentityAnchors("Map"),"inactive capture accepted");n.Active=true;
+                n._session.StateMachine.CurrentState=TCAMultiplayer.Core.GameState.InFlight;
+                ExpectInvalid(()=>n.CaptureMapIdentityAnchors("Map"),"flight capture accepted");
+                n._session.StateMachine.CurrentState=TCAMultiplayer.Core.GameState.Loading;
+                ExpectInvalid(()=>n.CaptureMapIdentityAnchors("absent"),"absent scene accepted");
+                UnityEngine.SceneManagement.SceneManager.SetScene("Map",loaded:false);
+                ExpectInvalid(()=>n.CaptureMapIdentityAnchors("Map"),"loading scene accepted");
+                Checks.Require(n._mapRootAnchors.Count==0&&n._mapIdentities.Count==0,"failed capture published identities");
+                UnityEngine.SceneManagement.SceneManager.SetScene("Map");n.CaptureMapIdentityAnchors("Map");
+                Checks.Require(n._mapIdentities.ContainsKey(d),"valid serialized load not captured");
+            });
+            Checks.Run("Map 201 frozen roots keep exact identity through lossy floating-origin shifts",()=>{
+                var host=new NativeWorldReplication();var client=new NativeWorldReplication();
+                var parts=new List<Damageable>();var roots=new List<GameObject>();
+                for(int i=0;i<201;i++){var root=NewBuilding(out var b,out var d,out var t);root.transform.position=new Vector3(-10798+i*3,10.2f,-11022);parts.Add(d);roots.Add(root);}
+                host.CaptureMapIdentityAnchors("Map");client.CaptureMapIdentityAnchors("Map");
+                var keys=parts.Select(d=>host.RegisterMapObject(d).State.Key).ToArray();
+                client._origin.Offset=new Vector3(100,312,200);
+                for(int i=0;i<roots.Count;i++){
+                    var original=roots[i].transform.position;roots[i].transform.position=original-client._origin.Offset;
+                    client._origin.LocalToAbsolute(roots[i].transform.position,out var x,out var y,out var z);
+                    Checks.Require((float)y!=original.y,"test did not reproduce lost anchor precision");
+                    Checks.Require(MapIdentity("Map","Tower",new Vector3((float)x,(float)y,(float)z),"",0)!=keys[i],"shifted reconstruction accidentally matched");
+                    Checks.Require(client.RegisterMapObject(parts[i]).State.Key==keys[i],"frozen placement mismatched at "+i);
+                }
+                Checks.Require(client._mapBodies.Count==201&&keys.Distinct().Count()==201,"identities collapsed");
+            });
+            Checks.Run("Map known component retains frozen hierarchy scene and root name identity",()=>{
+                var n=new NativeWorldReplication();var root=new GameObject("Island4Buildings");root.transform.position=new Vector3(-10798,10.2f,-11022);
+                root.scene=new UnityEngine.SceneManagement.Scene{name="ActionIslandWIP",valid=true,isLoaded=true};
+                UnityEngine.SceneManagement.SceneManager.SetScene("ActionIslandWIP");
+                for(int i=0;i<21;i++)new GameObject("sibling").transform.SetParent(root.transform);
+                var child=NewBuilding(out var b,out var d,out var t);child.name="JapaneseHouse3_Target (4)";child.scene=root.scene;child.transform.SetParent(root.transform);child.SetActive(false);
+                n.CaptureMapIdentityAnchors("ActionIslandWIP");
+                string exact="7E2D804F50B13E40FA9FBCA2436F4BD927C84757E9261BDB93C0736E8016E1D0";
+                Checks.Require(n._mapIdentities[d]==exact,"raw anchor/hierarchy identity differs from known receipt");
+                root.name="renamed";child.name="renamed-child";root.transform.children.Reverse();child.scene=UnityEngine.SceneManagement.SceneManager.GetSceneByName("Map");
+                Checks.Require(n.RegisterMapObject(d).State.Key==exact,"known identity recomputed from later native hierarchy");
+            });
+            Checks.Run("Map nearby placements and distinct components are never quantized together",()=>{
+                var n=new NativeWorldReplication();var first=NewBuilding(out var b,out var d,out var t);first.transform.position=new Vector3(10,0,20);
+                var second=NewBuilding(out var b2,out var d2,out var t2);second.transform.position=new Vector3(10.001f,0,20);
+                var extra=first.AddComponent<Damageable>();n.CaptureMapIdentityAnchors("Map");
+                var keys=new[]{n.RegisterMapObject(d).State.Key,n.RegisterMapObject(d2).State.Key,n.RegisterMapObject(extra).State.Key};
+                Checks.Require(keys.Distinct().Count()==3,"nearby placements or component ordinals collapsed");
+            });
+            Checks.Run("Map replacement of the entire root has no inferred identity or whole-building factory",()=>{
+                var n=new NativeWorldReplication();var original=NewBuilding(out var b,out var d,out var t);var v=n.MapView(d);Checks.Require(n.ApplyMapState(v),"initial");
+                string key=n._mapByNative[d].State.Key;original.Gone=true;NewBuilding(out var nextBuilding,out var nextDamage,out var nextTarget);
+                int faults=0;n.Fault=reason=>faults++;n.OnMapTargetAdded(nextTarget);
+                Checks.Require(n._mapIndexFailed&&faults==1&&!n._mapByNative.ContainsKey(nextDamage),"unknown replacement root was assigned an inferred identity");
+                Checks.Require(!n.ApplyMapState(v)&&!v.ApplicationDeferred&&n._mapBodies[key].Native==null,"missing required root verified or silently rebuilt");
+            });
+            Checks.Run("Map reset drops prior anchors known identities and failure latch",()=>{
+                var n=new NativeWorldReplication();var root=NewBuilding(out var b,out var d,out var t);n.CaptureMapIdentityAnchors("Map");var prior=n.RegisterMapObject(d).State.Key;
+                n._mapIndexFailed=true;n.ResetMap();
+                Checks.Require(!n._mapIndexed&&!n._mapIndexFailed&&n._mapRootAnchors.Count==0&&n._mapIdentities.Count==0&&n._mapBodies.Count==0&&n._mapByNative.Count==0,"match reset retained identities");
+                ExpectInvalid(()=>n.RegisterMapObject(d),"prior match anchor reused without capture");
+                root.transform.position=new Vector3(200,10.2f,300);n.CaptureMapIdentityAnchors("Map");
+                Checks.Require(n.RegisterMapObject(d).State.Key!=prior,"new match reused stale placement");
+            });
+            foreach(string entry in new[]{"target","destroyed","index"}){
+                var captured=entry;
+                Checks.Run("Map unknown root "+entry+" boundary latches one failure without escaping",()=>CheckUnknownRootBoundary(captured,false));
+                Checks.Run("Map unknown root "+entry+" boundary contains a throwing fault subscriber",()=>CheckUnknownRootBoundary(captured,true));
+            }
+            foreach(bool destroyed in new[]{false,true})foreach(bool visual in new[]{true,false}){
+                bool dead=destroyed,lostVisual=visual;
+                Checks.Run("Map missing known "+(visual?"visual":"ruin")+" model remains pending for "+(destroyed?"terminal":"living")+" state then replacement verifies",()=>{
+                    var n=new NativeWorldReplication();NewBuilding(out var b,out var d,out var t);var v=n.MapView(d,dead?0:75,dead);Checks.Require(n.ApplyMapState(v),"initial");
+                    if(lostVisual)b.visualModel.Gone=true;else b.destroyedModel=null;
+                    Checks.Require(!n.ApplyMapState(v)&&v.NativeMismatch&&!v.ApplicationDeferred,"required model loss verified or marked intentional absence");
+                    Checks.Require(!n.ApplyMapState(v),"missing model retry falsely passed");
+                    int deaths=d.Deaths,destructions=b.Destructions;
+                    if(lostVisual)b.visualModel=new GameObject("replacement-visual");else {b.destroyedModel=new GameObject("replacement-ruin");b.destroyedModel.SetActive(false);}
+                    Checks.Require(n.ApplyMapState(v),"same record did not verify restored model");
+                    Checks.Require(d.Deaths==deaths&&b.Destructions==destructions,"replacement replayed destruction");
+                });
+            }
+            Checks.Run("Map content genuinely lacking both models remains valid alive and terminal",()=>{
+                var n=new NativeWorldReplication();NewBuilding(out var b,out var d,out var t);b.visualModel=b.destroyedModel=null;var v=n.MapView(d);
+                Checks.Require(n.ApplyMapState(v),"genuine no-model living content refused");
+                var state=WorldMapState.Deserialize(v.Record.Payload);state.Hp=0;state.Destroyed=true;
+                Checks.Require(n.ApplyMapState(v)&&d.Deaths==1,"genuine no-model terminal content refused");
+            });
+            Checks.Run("Map damage replacement preserves original required model history",()=>{
+                var n=new NativeWorldReplication();var root=NewBuilding(out var b,out var d,out var t);var v=n.MapView(d);Checks.Require(n.ApplyMapState(v),"initial");
+                var known=n._mapByNative[d];d.Gone=true;b.visualModel=null;var next=root.AddComponent<Damageable>();b.damage=next;
+                Checks.Require(ReferenceEquals(n.RegisterMapObject(next),known)&&known.HadVisualModel,"replacement forgot required model");
+                Checks.Require(!n.ApplyMapState(v),"replacement accepted lost model");b.visualModel=new GameObject("restored");
+                Checks.Require(n.ApplyMapState(v)&&ReferenceEquals(v.Native,next)&&next.HitPoints==75,"restored dependency not verified");
+            });
+            Checks.Run("Map unloaded loader retries exact-root replacement using the same canonical state",()=>{
+                var n=new NativeWorldReplication();var root=NewBuilding(out var b,out var d,out var t);var loader=root.AddComponent<PrefabDistanceLoader>();loader.isLoaded=true;var v=n.MapView(d);
+                Checks.Require(n.ApplyMapState(v),"initial");loader.isLoaded=false;d.Gone=true;
+                Checks.Require(!n.ApplyMapState(v)&&v.ApplicationDeferred,"expected unloaded dependency not pending");
+                loader.isLoaded=true;var next=root.AddComponent<Damageable>();b.damage=next;
+                Checks.Require(n.ApplyMapState(v)&&ReferenceEquals(v.Native,next)&&next.HitPoints==75,"same-version loader replacement did not recover");
+            });
+            Checks.Run("Map record for content never loaded here defers damage and accepts pristine state",()=>{
+                var n=new NativeWorldReplication();n._mapIndexed=true;
+                Func<int,bool,View> unknown=(hp,dead)=>new View{Record=new Record{Id=43,Kind=WorldObjectKind.MapChange,
+                    Payload=new WorldMapState{Kind=1,Key="host-only-distance-loaded",Hp=hp,MaxHp=100,Destroyed=dead}.Serialize()}};
+                var pristine=unknown(100,false);Checks.Require(n.ApplyMapState(pristine)&&!pristine.ApplicationDeferred&&!pristine.NativeMismatch,"pristine unloaded content treated as failure");
+                var damaged=unknown(40,false);Checks.Require(!n.ApplyMapState(damaged)&&damaged.ApplicationDeferred&&!damaged.NativeMismatch,"damaged unloaded content faulted instead of waiting");
+                var dead=unknown(0,true);Checks.Require(!n.ApplyMapState(dead)&&dead.ApplicationDeferred,"destroyed unloaded content faulted instead of waiting");
+                Checks.Require(n._mapBodies.Count==0,"unknown record invented native identity");
+            });
+        }
+        internal static void RunChecks(){
+            RunMapDependencyChecks();
+            Checks.Run("Map pristine indexed object publishes a canonical baseline",()=>{var n=new NativeWorldReplication();NewBuilding(out var b,out var d,out var t);n.CaptureMapIdentityAnchors("Map");var body=n.RegisterMapObject(d);n.PublishMapDamage(body);Checks.Require(n.World.Objects.Count==1&&body.Id!=0,"pristine record absent");n.PublishMapDamage(body);Checks.Require(n.World.Objects[body.Id].Version==1,"redundant publish");d.Gone=true;n.PublishMapDamage(body);Checks.Require(!body.State.Destroyed&&body.State.Hp==100,"missing body invented death");});
+            Checks.Run("Map building and target flags repair at partial canonical HP",()=>{var n=new NativeWorldReplication();NewBuilding(out var b,out var d,out var t);var v=n.MapView(d);Checks.Require(n.ApplyMapState(v),"initial");b.IsDestroyed=true;t.IsDestroyed=true;Checks.Require(n.ApplyMapState(v),"repair");Checks.Require(!b.IsDestroyed&&!t.IsDestroyed&&!d.IsDestroyed&&d.HitPoints==75&&b.Repairs==1,"native repair or HP missing");n.ApplyMapState(v);Checks.Require(b.Repairs==1&&d.Revives==1,"stable audit repeated repair");});
+            Checks.Run("Map damage-only destroyed flag invokes native building repair",()=>{var n=new NativeWorldReplication();NewBuilding(out var b,out var d,out var t);var v=n.MapView(d);n.ApplyMapState(v);d.IsDestroyed=true;Checks.Require(n.ApplyMapState(v)&&b.Repairs==1&&!d.IsDestroyed&&d.HitPoints==75,"damage flag not repaired");});
+            Checks.Run("Map visual state repaired without repeated destruction events",()=>{var n=new NativeWorldReplication();NewBuilding(out var b,out var d,out var t);var v=n.MapView(d);n.ApplyMapState(v);b.visualModel.SetActive(false);b.destroyedModel.SetActive(true);Checks.Require(n.ApplyMapState(v)&&b.visualModel.activeSelf&&!b.destroyedModel.activeSelf,"visual not restored");Checks.Require(b.Destructions==0,"repair fired destruction");});
+            Checks.Run("Map refused native repair stays pending",()=>{var n=new NativeWorldReplication();NewBuilding(out var b,out var d,out var t);var v=n.MapView(d);n.ApplyMapState(v);b.IsDestroyed=true;b.RefuseRepair=true;Checks.Require(!n.ApplyMapState(v),"refused repair verified");b.RefuseRepair=false;Checks.Require(n.ApplyMapState(v),"retry failed");});
+            Checks.Run("Map inconsistent native building references cannot mutate another target",()=>{var n=new NativeWorldReplication();NewBuilding(out var b,out var d,out var t);var v=n.MapView(d);n.ApplyMapState(v);var foreign=new GameObject().AddComponent<Target>();foreign.IsDestroyed=true;b.target=foreign;b.IsDestroyed=true;Checks.Require(!n.ApplyMapState(v)&&foreign.IsDestroyed&&b.Repairs==0,"foreign target changed");});
+            Checks.Run("Map terminal application repeats no damage or building events",()=>{var n=new NativeWorldReplication();NewBuilding(out var b,out var d,out var t);var v=n.MapView(d,0,true);Checks.Require(n.ApplyMapState(v),"terminal");for(int i=0;i<5;i++)Checks.Require(n.ApplyMapState(v),"repeat");Checks.Require(d.Deaths==1&&b.Destructions==1,"duplicate destruction");});
+            Checks.Run("Map missing required living body stays failed while terminal absence succeeds",()=>{var n=new NativeWorldReplication();NewBuilding(out var b,out var d,out var t);var v=n.MapView(d);n.ApplyMapState(v);d.Gone=true;Checks.Require(!n.ApplyMapState(v)&&!v.ApplicationDeferred,"missing required body verified/deferred");WorldMapState.Deserialize(v.Record.Payload).Destroyed=true;Checks.Require(n.ApplyMapState(v),"terminal absence failed");});
+            Checks.Run("Map terminal missing damage still reconciles surviving building target",()=>{var n=new NativeWorldReplication();NewBuilding(out var b,out var d,out var t);var v=n.MapView(d,0,true);d.Gone=true;Checks.Require(n.ApplyMapState(v)&&b.IsDestroyed&&t.IsDestroyed,"surviving terminal facets ignored");n.ApplyMapState(v);Checks.Require(b.Destructions==1,"terminal event repeated");});
+            Checks.Run("Map intentional loader absence defers without manufacturing destruction",()=>{var n=new NativeWorldReplication();var go=NewBuilding(out var b,out var d,out var t);var loader=go.AddComponent<PrefabDistanceLoader>();loader.isLoaded=false;var v=n.MapView(d);d.Gone=true;Checks.Require(!n.ApplyMapState(v)&&v.ApplicationDeferred,"loader absence treated as applied or corrupt");});
+            Checks.Run("Map exact same-key native replacement rebinds and repairs",()=>{var n=new NativeWorldReplication();var root=NewBuilding(out var b,out var d,out var t);var v=n.MapView(d);n.ApplyMapState(v);d.Gone=true;var newDamage=root.AddComponent<Damageable>();b.damage=newDamage;newDamage.Killed=()=>b.DestroyBuilding();n.RegisterMapObject(newDamage);Checks.Require(n.ApplyMapState(v)&&ReferenceEquals(v.Native,newDamage)&&newDamage.HitPoints==75,"replacement not verified");});
+            Checks.Run("Crater unchanged version repairs matrix and active range",()=>{NewCraters();var n=new NativeWorldReplication();var v=n.CraterView();Checks.Require(n.ApplyMapState(v),"initial");var pool=WorldCraters2.Instance.Craters;pool.Matrices[5]=new Matrix4x4();pool.NumActiveMeshes=1;Checks.Require(n.ApplyMapState(v)&&pool.Matrices[5][12]==100&&pool.NumActiveMeshes>=6,"matrix/range drift hidden");});
+            Checks.Run("Crater pool replacement inside same singleton is verified",()=>{NewCraters();var n=new NativeWorldReplication();var v=n.CraterView();n.ApplyMapState(v);WorldCraters2.Instance.Craters=new InstancedMeshPool();Checks.Require(n.ApplyMapState(v)&&WorldCraters2.Instance.Craters.Matrices[5][14]==200,"new pool skipped");});
+            Checks.Run("Crater origin shift preserves local transform and high-water holes",()=>{NewCraters();var n=new NativeWorldReplication();var v=n.CraterView();n.ApplyMapState(v);n._origin.Offset=new Vector3(100,0,200);var pool=WorldCraters2.Instance.Craters;pool.Matrices[5].SetColumn(3,new Vector4(0,3,0,1));pool.NumActiveMeshes=50;v.NativeMismatch=false;Checks.Require(n.ApplyMapState(v)&&!v.NativeMismatch&&pool.NumActiveMeshes==50,"origin or valid holes flagged");});
+            Checks.Run("Crater bounded extras cleanup and old removal preserve reused slot",()=>{NewCraters();var n=new NativeWorldReplication();var a=n.CraterView(5,1);var b=n.CraterView(5,2);n.ApplyMapState(a);n.ApplyMapState(b);var pool=WorldCraters2.Instance.Craters;for(int i=0;i<64;i++)if(i!=5)pool.Matrices[i]=pool.Matrices[5];n.AuditExtraCraterSlots();Checks.Require(pool.Matrices[20][0]==1&&pool.Matrices[0][0]==0,"sweep not bounded");for(int i=0;i<3;i++)n.AuditExtraCraterSlots();Checks.Require(pool.Matrices[63][0]==0&&pool.Matrices[5][0]==1,"extras not cleaned or canonical erased");n.RemoveMapView(a);Checks.Require(pool.Matrices[5][0]==1,"old removal erased reused slot");n.RemoveMapView(b);Checks.Require(pool.Matrices[5][0]==0,"current removal failed");});
+        }
+    }
+    public class InterpolationBuffer { public void AddSample(object p){} public void Clear(){} }
+    public class CampaignVehiclePuppetController:Behaviour { public InterpolationBuffer _buffer; public JVehicle2 _vehicle; public void Initialize(InterpolationBuffer b,FloatingOriginService o){_buffer=b;_vehicle=GetComponent<JVehicle2>();enabled=true;} public void StopForDestruction(){enabled=false;} }
+    public class RemoteAircraftController:Behaviour { public InterpolationBuffer _buffer; public UniAircraft _aircraft; public void Initialize(InterpolationBuffer b,FloatingOriginService o){_buffer=b;_aircraft=GetComponent<UniAircraft>();} }
+}
+namespace TCAMultiplayer.Core {
+    public enum GameState { Loading,InFlight }
+    public enum MultiplayerGameMode { CampaignPvE }
+    public class GameStateMachine { public GameState CurrentState=GameState.Loading; }
+    public static class Log { public static readonly List<string> Errors=new List<string>(); public static void Error(string tag,string message){Errors.Add(tag+": "+message);} }
+}
+namespace TCAMultiplayer.Game {
+    public class AircraftSpawner { public Dictionary<uint,UniAircraft> Aircraft=new Dictionary<uint,UniAircraft>(); public UniAircraft GetCampaignAircraft(uint id)=>Aircraft.TryGetValue(id,out var a)?a:null; public GameObject GetCampaignAircraftRoot(uint id)=>Aircraft.TryGetValue(id,out var a)&&!ReferenceEquals(a,null)?a.gameObject:null; public void DestroyCampaignAircraft(uint id){if(Aircraft.TryGetValue(id,out var a))UnityEngine.Object.Destroy(a.gameObject);Aircraft.Remove(id);} }
+    public sealed partial class CampaignEntityStateManager {
+        const string Tag="fixture"; bool _disposed; Session _session=new Session(); AircraftSpawner _spawner=new AircraftSpawner();FloatingOriginService _originService=new FloatingOriginService();
+        const float DespawnTimeoutSeconds=5,DestroyedVehicleRetentionSeconds=60; object PublishWorldState;
+        List<uint> _staleClientScratch=new List<uint>();
+        Dictionary<uint,ClientEntityState> _clientAircraft=new Dictionary<uint,ClientEntityState>();Dictionary<uint,ClientVehicleState> _clientVehicles=new Dictionary<uint,ClientVehicleState>();
+        HashSet<uint> _endedEntityTombstones=new HashSet<uint>();Dictionary<JVehicle2,uint> _boundClientVehicles=new Dictionary<JVehicle2,uint>();Dictionary<UniAircraft,uint> _clientAircraftByInstance=new Dictionary<UniAircraft,uint>();Dictionary<Target,JVehicle2> _bindScanCache=new Dictionary<Target,JVehicle2>();
+        class ClientEntityState:CampaignReplicaLifetime { public uint EntityId;public string DataName,FactionName;public byte Coalition;public UniAircraft Aircraft;public Target BoundTarget;public RemoteAircraftController Controller;public InterpolationBuffer Buffer=new InterpolationBuffer();public bool IsSpawned,SpawnQueued;public float NextSpawnAttemptTime;public CampaignEntityStatePacket LastPacket; }
+        class ClientVehicleState:CampaignReplicaLifetime { public uint EntityId;public string DataName,FactionName;public byte Coalition;public JVehicle2 Vehicle,BoundVehicle;public GameObject BoundRoot;public Target BoundTarget;public CampaignVehiclePuppetController Controller;public InterpolationBuffer Buffer=new InterpolationBuffer();public bool IsDestroyed,IsSpawnedPuppet;public float DestroyedTime;public CampaignEntityStatePacket LastPacket; }
+        void RefreshBindScanCache(){} static bool ShouldTrackClientVehicle(JVehicle2 v)=>v!=null&&v.Target!=null&&!v.Target.IsDestroyed;
+        void ApplyVehicleState(ClientVehicleState s,CampaignEntityStatePacket p){} static object ToInterpolationSample(CampaignEntityStatePacket p)=>p;
+        void QueueClientEntitySpawn(ClientEntityState s,CampaignEntityStatePacket p){s.SpawnQueued=true;}
+        void MakeVehiclePuppet(ClientVehicleState s,JVehicle2 v){v.enabled=false;s.Controller=v.GetComponent<CampaignVehiclePuppetController>()??v.gameObject.AddComponent<CampaignVehiclePuppetController>();s.Controller.Initialize(s.Buffer,_originService);s.IsSpawnedPuppet=true;}
+        static JVehicle2 Vehicle(string faction="blue",float x=0){var go=new GameObject("M113");go.transform.position=new Vector3(x,0,0);var v=go.AddComponent<JVehicle2>();v.Data=new NativeData{Name="M113"};v.Target=go.AddComponent<Target>();v.Target.Faction=faction;v.Target.Coalition=faction=="red"?Falcon.Factions.Coalition.Red:Falcon.Factions.Coalition.Blue;return v;}
+        ClientVehicleState State(uint id=1){var s=new ClientVehicleState{EntityId=id,DataName="M113",FactionName="blue",Coalition=1,LastPacket=new CampaignEntityStatePacket{IsAlive=true}};s.TryReceive(7,true);_clientVehicles[id]=s;return s;}
+        void Bind(ClientVehicleState s,JVehicle2 v){MakeVehiclePuppet(s,v);BindClientVehicle(s,v);}
+        internal static void RunChecks(){
+            Checks.Run("Campaign vehicle selection ignores nearer wrong faction and distant match",()=>{var m=new CampaignEntityStateManager();var s=m.State();var red=Vehicle("red",0);var blue=Vehicle("blue",1);var far=Vehicle("blue",100);m._bindScanCache[red.Target]=red;m._bindScanCache[blue.Target]=blue;m._bindScanCache[far.Target]=far;Checks.Require(ReferenceEquals(m.FindMatchingClientVehicle(s,new Vector3()),blue),"wrong faction selected");m._bindScanCache.Remove(blue.Target);Checks.Require(m.FindMatchingClientVehicle(s,new Vector3())==null,"distant native stolen");});
+            Checks.Run("Campaign vehicle binding rejects foreign owner and faction",()=>{var m=new CampaignEntityStateManager();var first=m.State(1);var second=m.State(2);var v=Vehicle();m.Bind(first,v);m.BindClientVehicle(second,v);Checks.Require(second.Vehicle==null&&m._boundClientVehicles[v]==1,"stole bound native");m.BindClientVehicle(second,Vehicle("red"));Checks.Require(second.Vehicle==null,"bound wrong faction");});
+            Checks.Run("Campaign ambiguous same-faction placements require own factory",()=>{var m=new CampaignEntityStateManager();var s=m.State();var a=Vehicle("blue",0);var b=Vehicle("blue",1);m._bindScanCache[a.Target]=a;m._bindScanCache[b.Target]=b;Checks.Require(m.FindMatchingClientVehicle(s,new Vector3())==null,"ambiguous native claimed");});
+            Checks.Run("Campaign vehicle readback sees controller and target corruption",()=>{var m=new CampaignEntityStateManager();var s=m.State();var v=Vehicle();m.Bind(s,v);Checks.Require(m.ClientReplicaMatches(1),"initial binding");s.Controller._buffer=new InterpolationBuffer();Checks.Require(!m.ClientReplicaMatches(1),"wrong controller buffer passed");Checks.Require(m.EnsureClientReplica(1),"controller not repaired");v.Target=Vehicle().Target;Checks.Require(!m.ClientReplicaMatches(1)&&!m.EnsureClientReplica(1),"swapped target accepted");});
+            Checks.Run("Campaign temporary rebuild preserves sequence and no terminal tombstone",()=>{var m=new CampaignEntityStateManager();var s=m.State();var v=Vehicle();m.Bind(s,v);Checks.Require(m.InvalidateClientReplicaForRepair(1,v.Target),"invalidation failed");Checks.Require(s.Vehicle==null&&!s.IsEnded&&s.LastSequenceNumber==7&&!m._endedEntityTombstones.Contains(1),"lifetime lost");Checks.Require(!s.TryReceive(6,true)&&s.TryReceive(8,true),"ordering reset");m._endedEntityTombstones.Add(1);Checks.Require(!m.InvalidateClientReplicaForRepair(1,null),"terminal actor revived");});
+            Checks.Run("Campaign swapped binding cleanup never destroys another entity",()=>{var m=new CampaignEntityStateManager();var a=m.State(1);var b=m.State(2);var av=Vehicle();var bv=Vehicle();m.Bind(a,av);m.Bind(b,bv);a.Vehicle=bv;Checks.Require(!m.EnsureClientReplica(1),"swap passed");Checks.Require(bv!=null&&m.ClientReplicaMatches(2),"foreign vehicle destroyed");});
+            Checks.Run("Campaign terminal cleanup destroys owned vehicle despite swapped visible reference",()=>{var m=new CampaignEntityStateManager();var a=m.State(1);var b=m.State(2);var av=Vehicle();var bv=Vehicle();m.Bind(a,av);m.Bind(b,bv);a.Vehicle=bv;m.DespawnClientVehicle(a);Checks.Require(av==null&&bv!=null&&m.ClientReplicaMatches(2),"terminal cleanup hit another entity");});
+            Checks.Run("Campaign moving native remains valid independent of raw host position",()=>{var m=new CampaignEntityStateManager();var s=m.State();var v=Vehicle();m.Bind(s,v);v.transform.position=new Vector3(400,0,500);Checks.Require(m.ClientReplicaMatches(1),"motion treated as identity drift");v.Target.Coalition=Falcon.Factions.Coalition.Red;Checks.Require(!m.ClientReplicaMatches(1),"coalition drift accepted");});
+            Checks.Run("Campaign unchanged live record survives silence while terminal wreck retention remains bounded",()=>{var m=new CampaignEntityStateManager();m.PublishWorldState=new object();var live=m.State(1);var ended=m.State(2);m.Bind(live,Vehicle());m.Bind(ended,Vehicle());ended.IsDestroyed=true;ended.DestroyedTime=0;m._endedEntityTombstones.Add(2);Time.time=100;m.CleanupTimedOutClientEntities();Checks.Require(live.Vehicle!=null,"unchanged canonical body expired");Checks.Require(!m._clientVehicles.ContainsKey(2)&&m._endedEntityTombstones.Contains(2),"wreck retention or tombstone changed");Time.time=0;});
+            Checks.Run("Campaign aircraft temporary rebuild keeps ordering and only destroys owned native",()=>{var m=new CampaignEntityStateManager();var go=new GameObject("AI");var a=go.AddComponent<UniAircraft>();a.Data=new NativeData{Name="AI"};a.Target=go.AddComponent<Target>();a.Target.Faction="blue";a.Target.Coalition=Falcon.Factions.Coalition.Blue;var s=new ClientEntityState{EntityId=8,DataName="AI",FactionName="blue",Coalition=1,Aircraft=a,BoundTarget=a.Target,IsSpawned=true,LastPacket=new CampaignEntityStatePacket{IsAlive=true}};s.TryReceive(12,true);s.Controller=go.AddComponent<RemoteAircraftController>();s.Controller.Initialize(s.Buffer,m._originService);m._clientAircraft[8]=s;m._clientAircraftByInstance[a]=8;m._spawner.Aircraft[8]=a;Checks.Require(m.ClientReplicaMatches(8),"initial aircraft");s.Controller.enabled=false;Checks.Require(m.EnsureClientReplica(8),"controller restore");Checks.Require(m.InvalidateClientReplicaForRepair(8,a.Target)&&!s.IsSpawned&&s.LastSequenceNumber==12&&!s.IsEnded&&!m._endedEntityTombstones.Contains(8),"rebuild changed lifetime");Checks.Require(!m.EnsureClientReplica(8)&&s.SpawnQueued,"replacement not queued");});
+        }
+    }
+}

@@ -143,13 +143,6 @@ namespace TCAMultiplayer.Core
             _frameBulletSimMs += ms;
         }
 
-        public static void CountVfxSpawn()
-        {
-            if (!Enabled) return;
-            RollIfNewFrame();
-            _winVfxSpawned++;
-            _frameVfx++;
-        }
 
         public static void CountAcquireAttempt()
         {

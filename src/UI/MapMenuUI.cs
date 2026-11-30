@@ -172,6 +172,16 @@ namespace TCAMultiplayer.UI
             }
         }
 
+        internal static void HideForTeardown(ArenaMenuUI menu)
+        {
+            if (menu == null) return;
+            // Arena shutdown can destroy the native canvas before its owning
+            // menu component. Show(false) dereferences Canvas.gameObject.
+            if (MenuCanvasField == null) throw new MissingFieldException(typeof(ArenaMenuUI).FullName, "Canvas");
+            var canvas = MenuCanvasField.GetValue(menu) as Canvas;
+            if (canvas != null) menu.Show(false);
+        }
+
         // Native-styled Yes/No modal built with the mod's UIFactory on the arena
         // menu canvas. (The pause menu's own ModalConfirmDialog lives under the
         // inactive pause root and can't be shown while the pause menu is closed.)
@@ -198,39 +208,45 @@ namespace TCAMultiplayer.UI
                 rect.offsetMin = Vector2.zero;
                 rect.offsetMax = Vector2.zero;
                 var dim = _confirmOverlay.AddComponent<Image>();
-                dim.color = new Color(0f, 0f, 0f, 0.6f);
+                dim.color = UIFactory.BackdropColor;
                 dim.raycastTarget = true;
                 _confirmOverlay.transform.SetAsLastSibling();
 
-                // Centered native-styled panel
-                var panel = UIFactory.CreateNativePanel(_confirmOverlay.transform, 24, 18);
-                var prect = panel.GetComponent<RectTransform>();
-                prect.anchorMin = prect.anchorMax = new Vector2(0.5f, 0.5f);
-                prect.pivot = new Vector2(0.5f, 0.5f);
-                prect.anchoredPosition = Vector2.zero;
-                prect.sizeDelta = new Vector2(460f, 170f);
+                // Native TCA 3-band confirmation frame
+                var frame = UIFactory.CreateWindowFrame(
+                    _confirmOverlay.transform,
+                    width: 560f,
+                    height: 250f,
+                    title: (title ?? "CONFIRM").ToUpperInvariant() + "?",
+                    includeFooter: true,
+                    headerHeight: 50f,
+                    footerHeight: 62f,
+                    bodyPadH: 22,
+                    bodyPadV: 16,
+                    bodySpacing: 8f);
+                frame.TitleText.color = UIFactory.DangerColor;
+                UIFactory.AddNativeBorder(frame.Root, 1f, UIFactory.DangerColor);
 
-                UIFactory.CreateNativeText($"{title}?", panel.transform, 26);
+                UIFactory.CreateWrappedText(
+                    "Are you sure you want to leave the active mission?",
+                    frame.Body, 17f, TextAlignmentOptions.MidlineLeft, UIFactory.LightBodyColor, useBodyFont: true);
 
-                var row = UIFactory.CreateHorizontalRow(panel.transform, 56, 18);
-                var yes = UIFactory.CreateNativeButton("Yes", row.transform, 56);
-                var no = UIFactory.CreateNativeButton("No", row.transform, 56);
-                // The row packs children at their preferred (text) width by
-                // default; stretch both buttons to split the row evenly.
-                if (yes != null)
+                var cancel = UIFactory.CreateStyledButton("CANCEL", frame.Footer, ButtonStyle.Secondary, 44f);
+                UIFactory.SetLayoutWidth(cancel.gameObject, 170f, 190f);
+                cancel.onClick.AddListener(CloseConfirmDialog);
+
+                UIFactory.CreateHorizontalSpacer(frame.Footer, 12f, 1f);
+
+                var confirm = UIFactory.CreateStyledButton((title ?? "CONFIRM").ToUpperInvariant(), frame.Footer, ButtonStyle.Danger, 44f);
+                UIFactory.SetLayoutWidth(confirm.gameObject, 220f, 240f);
+                confirm.onClick.AddListener(() =>
                 {
-                    UIFactory.SetFlexible(yes.gameObject, 1f);
-                    yes.onClick.AddListener(() =>
-                    {
-                        CloseConfirmDialog();
-                        onConfirmed?.Invoke();
-                    });
-                }
-                if (no != null)
-                {
-                    UIFactory.SetFlexible(no.gameObject, 1f);
-                    no.onClick.AddListener(CloseConfirmDialog);
-                }
+                    CloseConfirmDialog();
+                    onConfirmed?.Invoke();
+                });
+
+                var esc = _confirmOverlay.AddComponent<ExitConfirmKeyHandler>();
+                esc.OnCancel = CloseConfirmDialog;
             }
             catch (Exception ex)
             {
@@ -238,6 +254,16 @@ namespace TCAMultiplayer.UI
                 Log.Warning(Tag, $"Exit confirmation failed ({ex.Message}); proceeding");
                 CloseConfirmDialog();
                 onConfirmed?.Invoke();
+            }
+        }
+
+        private sealed class ExitConfirmKeyHandler : MonoBehaviour
+        {
+            public Action OnCancel;
+            private void Update()
+            {
+                if (Input.GetKeyDown(KeyCode.Escape))
+                    OnCancel?.Invoke();
             }
         }
 

@@ -43,12 +43,14 @@ namespace TCAMultiplayer.Core
         public static ConfigEntry<bool> HostAircraftCollisions { get; private set; }
         public static ConfigEntry<bool> HostCampaignCustomLoadouts { get; private set; }
         public static ConfigEntry<bool> HostCampaignRespawn { get; private set; }
+        public static ConfigEntry<bool> HostAllowMidSessionJoin { get; private set; }
         public static ConfigEntry<bool> DeepProfiler { get; private set; }
         public static ConfigEntry<int> HostMaxPlayersTotal { get; private set; }
         public static ConfigEntry<int> HostGameMode { get; private set; }
         public static ConfigEntry<int> HostTeamCount { get; private set; }
         public static ConfigEntry<string> HostSteamLobbyType { get; private set; }
         public static ConfigEntry<bool> HostCheckMods { get; private set; }
+        public static ConfigEntry<int> ModCacheLimitMiB { get; private set; }
 
         // ── Logging verbosity ───────────────────────────────────────────
         public static ConfigEntry<bool> VerboseAll { get; private set; }
@@ -70,6 +72,9 @@ namespace TCAMultiplayer.Core
         // ── Aircraft synchronization ───────────────────────────────────
         public static ConfigEntry<float> StateSendRateHz { get; private set; }
         public static ConfigEntry<float> RemoteInterpolationDelaySeconds { get; private set; }
+        public static ConfigEntry<bool> RemoteAdaptiveDelayEnabled { get; private set; }
+        public static ConfigEntry<bool> RemoteLatencyCompensationEnabled { get; private set; }
+        public static ConfigEntry<float> RemoteMaxLatencyCompensationSeconds { get; private set; }
         public static ConfigEntry<bool> DisableRemoteSmartScaling { get; private set; }
         public static ConfigEntry<bool> RemoteVelocityAwareSmoothingEnabled { get; private set; }
         public static ConfigEntry<float> RemoteVelocityAwareSmoothingTimeSeconds { get; private set; }
@@ -84,7 +89,8 @@ namespace TCAMultiplayer.Core
 
         // ── Updater ────────────────────────────────────────────────────
         public static ConfigEntry<bool> CheckForUpdatesOnLaunch { get; private set; }
-        public static ConfigEntry<string> UpdateApiUrl { get; private set; }
+        public static ConfigEntry<string> UpdateCatalogUrl { get; private set; }
+        public static ConfigEntry<bool> AllowExperimentalUpdates { get; private set; }
 
         /// <summary>
         /// Bind all config entries to the given <paramref name="config"/> file.
@@ -104,7 +110,7 @@ namespace TCAMultiplayer.Core
             VpnMode = config.Bind("Network", "VpnMode", true,
                 "Deprecated: routing is automatic. Leave enabled unless debugging an adapter issue.");
             LocalBindAddress = config.Bind("Network", "LocalBindAddress", "",
-                "Advanced: optional local IPv4 address to bind multiplayer UDP to. Leave blank for automatic route selection.");
+                "Advanced: optional local IPv4 address for direct UDP connections. Leave blank to follow Windows route changes automatically; Steam manages its own connections.");
             LowBandwidthMode = config.Bind("Network", "LowBandwidthMode", false,
                 "Advanced: force reduced aircraft update traffic and longer waits. Normally automatic quality detection handles this.");
             LastAircraft    = config.Bind("Player", "LastAircraft", "AV8B", "Last selected aircraft ID.");
@@ -119,11 +125,14 @@ namespace TCAMultiplayer.Core
             HostAircraftCollisions  = config.Bind("Host", "AircraftCollisions", true, "Enable aircraft collisions.");
             HostCampaignCustomLoadouts = config.Bind("Host", "CampaignCustomLoadouts", false, "Allow players to choose aircraft/loadouts/airfields in Campaign PvE instead of using mission defaults.");
             HostCampaignRespawn     = config.Bind("Host", "CampaignRespawn", true, "Allow re-sortie (respawn) in Campaign PvE while the mission's shared pilot pool lasts, matching native single-player. When false, death is single-life/spectate-only.");
+            HostAllowMidSessionJoin = config.Bind("Host", "AllowMidSessionJoin", true, "Allow new players to enter a running mission. Returning players may reconnect during their reserved recovery period.");
             HostMaxPlayersTotal     = config.Bind("Host", "MaxPlayersTotal", 8, "Maximum players including host. Recommended: 8 (host + 7 peers).");
             HostGameMode            = config.Bind("Host", "GameMode", 0, "0=Free-for-all dogfight, 1=Team dogfight");
             HostTeamCount           = config.Bind("Host", "TeamCount", 2, "Number of teams for Team Dogfight. Valid range: 2-4.");
             HostSteamLobbyType      = config.Bind("Host", "SteamLobbyType", "Public", "Steam lobby visibility: Public or FriendsOnly");
-            HostCheckMods            = config.Bind("Host", "CheckMods", true, "Verify clients have matching mods before they can ready up.");
+            HostCheckMods            = config.Bind("Host", "CheckMods", true, "Legacy setting. Protected Mod Sync always verifies required game content before Ready.");
+            ModCacheLimitMiB = config.Bind("ModSync", "CacheLimitMiB", 8192,
+                "Maximum storage for TCAMP-owned game mod downloads and lobby setups. Personal and Workshop files are never removed.");
             DeepProfiler             = config.Bind("Diagnostics", "DeepProfiler", false, "Deep [PERF] profiler: per-packet-type handler timing, FixedUpdate/puppet/bullet-sim load, sim-vs-render frame segments, and HITCH attribution lines for frames over 150 ms.");
 
             // Logging verbosity
@@ -147,7 +156,13 @@ namespace TCAMultiplayer.Core
             StateSendRateHz = config.Bind("Synchronization", "StateSendRateHz", 60f,
                 "Aircraft state packets sent per second. Higher values reduce remote motion jitter at the cost of bandwidth.");
             RemoteInterpolationDelaySeconds = config.Bind("Synchronization", "RemoteInterpolationDelaySeconds", 0.18f,
-                "Seconds remote aircraft render behind incoming packets. Increase if remote planes stutter on uneven networks.");
+                "Maximum/fallback seconds remote aircraft render behind incoming packets. When adaptive delay is enabled, actual buffer delay scales dynamically down to ~38ms on clean links.");
+            RemoteAdaptiveDelayEnabled = config.Bind("Synchronization", "RemoteAdaptiveDelayEnabled", true,
+                "Dynamically size the remote jitter buffer from measured packet jitter and loss (tight on clean links, wider under WAN jitter).");
+            RemoteLatencyCompensationEnabled = config.Bind("Synchronization", "RemoteLatencyCompensationEnabled", true,
+                "Apply curvature-aware, maneuver-gated kinematic latency compensation using the shared host clock so formation/wingmen align nose-to-nose without dogfight overshoot.");
+            RemoteMaxLatencyCompensationSeconds = config.Bind("Synchronization", "RemoteMaxLatencyCompensationSeconds", 0.28f,
+                "Upper bound (seconds) on forward latency compensation applied to remote aircraft.");
             DisableRemoteSmartScaling = config.Bind("Synchronization", "DisableRemoteSmartScaling", true,
                 "Disable native SmartScaling on remote aircraft. Remote clones are network puppets; native scaling can make visuals appear to surge forward/back.");
             RemoteVelocityAwareSmoothingEnabled = config.Bind("Synchronization", "RemoteVelocityAwareSmoothingEnabled", true,
@@ -171,10 +186,11 @@ namespace TCAMultiplayer.Core
 
             // Updater
             CheckForUpdatesOnLaunch = config.Bind("Updater", "CheckForUpdatesOnLaunch", true,
-                "Check GitHub for a newer TCAMP release when the game launches.");
-            UpdateApiUrl = config.Bind("Updater", "UpdateApiUrl",
-                "https://api.github.com/repos/XIVIX134/TCAMultiplayerMod/releases/latest",
-                "GitHub latest-release API endpoint used by the in-game updater.");
+                "Check for the newest approved TCAMP package compatible with the actual game build.");
+            UpdateCatalogUrl = config.Bind("Updater", "UpdateCatalogUrl", Updating.UpdateSettings.DefaultCatalogUrl,
+                "HTTPS compatibility catalog. The old UpdateApiUrl/latest-release setting is no longer used.");
+            AllowExperimentalUpdates = config.Bind("Updater", "AllowExperimentalUpdates", false,
+                "Include approved experimental mod packages. This never overrides game branch or build compatibility.");
         }
 
         /// <summary>Parse the TransportMode config string into a <see cref="TransportType"/> enum.</summary>

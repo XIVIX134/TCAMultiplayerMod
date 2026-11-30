@@ -37,15 +37,6 @@ namespace TCAMultiplayer.Protocol
         }
 
         /// <summary>
-        /// Unregister all handlers for a specific packet type.
-        /// </summary>
-        public void Unregister(PacketType type)
-        {
-            _handlers.Remove(type);
-            _snapshots.Remove(type);
-        }
-
-        /// <summary>
         /// Unregister a specific handler for a packet type.
         /// </summary>
         public void Unregister(PacketType type, Action<ulong, byte[]> handler)
@@ -102,25 +93,13 @@ namespace TCAMultiplayer.Protocol
         }
 
         /// <summary>
-        /// Check if a handler is registered for a packet type.
-        /// </summary>
-        public bool HasHandler(PacketType type)
-        {
-            return _handlers.TryGetValue(type, out var handlers) && handlers.Count > 0;
-        }
-
-        /// <summary>
         /// Clear all registered handlers.
         /// </summary>
         public void Clear()
         {
             _handlers.Clear();
+            _snapshots.Clear();
         }
-
-        /// <summary>
-        /// Get the number of packet types with at least one registered handler.
-        /// </summary>
-        public int HandlerCount => _handlers.Count;
 
         /// <summary>
         /// Get the number of handlers registered for a specific packet type.

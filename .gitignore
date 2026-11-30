@@ -5,11 +5,14 @@ obj/
 *.suo
 TestResults/
 release/
+artifacts/
 
 # Runtime/test output
 BepInEx/
 *.log
 *.tmp
+__pycache__/
+*.pyc
 
 # Local game copies and decompiler output
 TinyCombatArena\[Host\]/
@@ -28,3 +31,9 @@ TinyCombatArena.7z
 
 # Recurring code-review workflow artifact
 review.diff
+
+# Local-only companion mod, agent instructions and review scratchpads
+mouse-flight-mod/
+reviews/
+AGENTS.md
+CLAUDE.md

@@ -144,6 +144,106 @@ namespace TCAMultiplayer.Protocol
             return result;
         }
 
+        public byte[] ReadBytesExact(int count)
+        {
+            if (count < 0)
+                throw new ArgumentOutOfRangeException(nameof(count));
+            Require(count);
+            if (count == 0)
+                return Array.Empty<byte>();
+            var result = new byte[count];
+            Buffer.BlockCopy(_data, _position, result, 0, count);
+            _position += count;
+            return result;
+        }
+
+        public uint ReadVarUInt32()
+        {
+            uint result = 0;
+            int shift = 0;
+            for (int i = 0; i < 5; i++)
+            {
+                byte b = ReadByte();
+                if (i == 4 && (b & 0xF0) != 0)
+                    throw new FormatException("VarUInt32 overflow.");
+                result |= (uint)(b & 0x7F) << shift;
+                if ((b & 0x80) == 0)
+                    return result;
+                shift += 7;
+            }
+            throw new FormatException("Too many bytes in VarUInt32.");
+        }
+
+        public ulong ReadVarUInt64()
+        {
+            ulong result = 0;
+            int shift = 0;
+            for (int i = 0; i < 10; i++)
+            {
+                byte b = ReadByte();
+                if (i == 9 && b > 1)
+                    throw new FormatException("VarUInt64 overflow.");
+                result |= (ulong)(b & 0x7F) << shift;
+                if ((b & 0x80) == 0)
+                    return result;
+                shift += 7;
+            }
+            throw new FormatException("Too many bytes in VarUInt64.");
+        }
+
+        public long ReadZigZagVarInt64()
+        {
+            ulong zz = ReadVarUInt64();
+            return (long)(zz >> 1) ^ -(long)(zz & 1ul);
+        }
+
+        public double ReadMillimeters() => ReadInt32() * 0.001;
+
+        public double ReadCompactTime() => ReadUInt32() * 0.0001;
+
+        public void ReadCompactQuaternion(out float x, out float y, out float z, out float w)
+        {
+            Require(5);
+            ulong packed = (ulong)_data[_position]
+                | ((ulong)_data[_position + 1] << 8)
+                | ((ulong)_data[_position + 2] << 16)
+                | ((ulong)_data[_position + 3] << 24)
+                | ((ulong)_data[_position + 4] << 32);
+            _position += 5;
+
+            if (packed >= 4ul * PacketWriter.CompactQuatRadix3)
+                throw new InvalidDataException("Invalid compact quaternion value.");
+
+            int largest = (int)(packed / PacketWriter.CompactQuatRadix3);
+            ulong rem = packed - (ulong)largest * PacketWriter.CompactQuatRadix3;
+            ulong qa = rem / PacketWriter.CompactQuatRadix2;
+            rem -= qa * PacketWriter.CompactQuatRadix2;
+            ulong qb = rem / PacketWriter.CompactQuatRadix;
+            ulong qc = rem - qb * PacketWriter.CompactQuatRadix;
+
+            const double scale = PacketWriter.CompactQuatRange / PacketWriter.CompactQuatMax;
+            double a = ((long)qa - PacketWriter.CompactQuatMax) * scale;
+            double b = ((long)qb - PacketWriter.CompactQuatMax) * scale;
+            double c = ((long)qc - PacketWriter.CompactQuatMax) * scale;
+            double dSq = 1.0 - (a * a + b * b + c * c);
+            double d = dSq > 0.0 ? Math.Sqrt(dSq) : 0.0;
+
+            double dx, dy, dz, dw;
+            switch (largest)
+            {
+                case 0: dx = d; dy = a; dz = b; dw = c; break;
+                case 1: dx = a; dy = d; dz = b; dw = c; break;
+                case 2: dx = a; dy = b; dz = d; dw = c; break;
+                default: dx = a; dy = b; dz = c; dw = d; break;
+            }
+
+            double inv = 1.0 / Math.Sqrt(dx * dx + dy * dy + dz * dz + dw * dw);
+            x = (float)(dx * inv);
+            y = (float)(dy * inv);
+            z = (float)(dz * inv);
+            w = (float)(dw * inv);
+        }
+
         public string ReadString()
         {
             int byteCount = Read7BitEncodedInt();

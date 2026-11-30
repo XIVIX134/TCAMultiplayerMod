@@ -21,9 +21,5 @@ namespace TCAMultiplayer.Protocol
             return entityId != 0;
         }
 
-        public static bool IsPeerId(ulong targetId)
-        {
-            return targetId != 0 && (targetId & CampaignEntityMask) == 0;
-        }
     }
 }

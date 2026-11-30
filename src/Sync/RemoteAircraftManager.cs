@@ -24,6 +24,13 @@ namespace TCAMultiplayer.Sync
         public bool IsWaitingForRespawn;
         public uint LastSequenceNumber;
         public bool HasReceivedSequence;
+        public bool ResetMotionPending;
+        public uint MotionStream;
+        public bool HasMotionStream;
+        public float LastMotionTimestamp;
+        public bool HasMotionTimestamp;
+        public float NextSpawnAttemptTime;
+        public uint LifeId;
     }
 
     /// <summary>
@@ -42,7 +49,15 @@ namespace TCAMultiplayer.Sync
 
         private readonly FieldInfo _destroyedByField;
         private readonly FieldInfo _criticalDamageField;
+        private Func<double> _hostClock;
         private bool _disposed;
+
+        internal void SetHostClock(Func<double> hostClock)
+        {
+            _hostClock = hostClock;
+            foreach (var peer in _peers.Values)
+                peer.Controller?.SetHostClock(hostClock);
+        }
 
         public RemoteAircraftManager(GameSession session, AircraftSpawner spawner, FloatingOriginService originService)
         {
@@ -62,29 +77,59 @@ namespace TCAMultiplayer.Sync
         /// Creates the remote aircraft on the first packet if not yet spawned.
         /// </summary>
         public void HandleStatePacket(ulong peerId, AircraftStatePacket packet)
+            => HandleStatePacket(peerId, packet, null, null, 0.0);
+
+        // Canonical versions order replicas; the payload's host-issued marker
+        // identifies a verified stream transition. Keep the owner's simulation
+        // timestamp in the same units as its native rigidbody velocity.
+        internal void HandleWorldStatePacket(WorldRecord record, AircraftStatePacket packet, float? receiveTime = null)
+        {
+            if (record == null || record.Kind != WorldObjectKind.Aircraft
+                || !record.Scope.Equals(new WorldScope(_session.SessionId, _session.MatchId))
+                || record.Owner != packet.PlayerId || record.Life != _session.GetPlayer(record.Owner)?.LifeId) return;
+            uint stream = packet.SequenceNumber;
+            packet.SequenceNumber = record.Version;
+            HandleStatePacket(record.Owner, packet, receiveTime, stream, record.CapturedAt);
+        }
+
+        // Called only by the verified mission-entry grant. Keep the native aircraft,
+        // its canonical ordering barrier and combat state; replace the old interpolation
+        // history atomically when the first newer canonical pose is ready.
+        internal void ResetReturningMotion(ulong peerId, uint life)
+        {
+            if (_disposed || !_session.IsHost || !_peers.TryGetValue(peerId, out var peer)
+                || peer.LifeId != life || peer.IsWaitingForRespawn) return;
+            peer.ResetMotionPending = true;
+        }
+
+        private void HandleStatePacket(ulong peerId, AircraftStatePacket packet, float? receiveTime, uint? stream, double sourceHostTime = 0.0)
         {
             if (_disposed) return;
+            var state = _session.StateMachine.CurrentState;
+            if (state != GameState.Spawning && state != GameState.InGame && state != GameState.Respawning && state != GameState.CatchingUp)
+                return;
+            var player = _session.GetPlayer(peerId);
+            if (player == null || player.LifeId == 0 || !player.IsAlive || player.IsAwaitingRespawn) return;
+            if (_peers.TryGetValue(peerId, out var existing) && existing.LifeId != player.LifeId)
+                RemovePeer(peerId);
 
+            ApplyStatePacket(peerId, packet, receiveTime, stream, sourceHostTime);
+        }
+
+        private void ApplyStatePacket(ulong peerId, AircraftStatePacket packet, float? receiveTime, uint? stream, double sourceHostTime)
+        {
             if (!_peers.TryGetValue(peerId, out var peer))
             {
                 // First packet from this peer — create tracking state
                 peer = new RemotePeerState
                 {
                     PeerId = peerId,
+                    LifeId = _session.GetPlayer(peerId)?.LifeId ?? 0,
                     Buffer = CreateInterpolationBuffer(),
-                    AircraftType = ResolveInitialAircraftType(peerId, packet.AircraftType)
+                    AircraftType = ResolveAircraftType(packet.AircraftType, _session.GetPlayer(peerId)?.SelectedAircraft)
                 };
                 _peers[peerId] = peer;
                 Log.Info(Tag, $"New remote peer {peerId} with aircraft {peer.AircraftType}");
-            }
-            else if (!peer.IsSpawned && !string.IsNullOrEmpty(packet.AircraftType)
-                && peer.AircraftType != packet.AircraftType)
-            {
-                // The compact wire format omits the type on most packets; if the
-                // peer was created from a type-less packet with a fallback type,
-                // latch the authoritative type from a later packet before spawn.
-                Log.Info(Tag, $"Peer {peerId} aircraft type corrected {peer.AircraftType} -> {packet.AircraftType} before spawn");
-                peer.AircraftType = packet.AircraftType;
             }
 
             if (peer.IsWaitingForRespawn)
@@ -102,8 +147,38 @@ namespace TCAMultiplayer.Sync
                 return;
             }
 
+            if (!peer.IsSpawned)
+            {
+                string identity = ResolveAircraftType(packet.AircraftType,
+                    string.IsNullOrWhiteSpace(peer.AircraftType) ? _session.GetPlayer(peerId)?.SelectedAircraft : null);
+                if (!string.IsNullOrWhiteSpace(identity) && identity != peer.AircraftType)
+                {
+                    peer.AircraftType = identity;
+                    peer.NextSpawnAttemptTime = 0;
+                }
+            }
+
             peer.LastSequenceNumber = packet.SequenceNumber;
             peer.HasReceivedSequence = true;
+            bool streamChanged = stream.HasValue && peer.HasMotionStream && peer.MotionStream != stream.Value;
+            // Ammo/loadout/radar can advance the actor record without a new pose.
+            // Keep the canonical ordering barrier, but do not feed duplicate ticks
+            // to interpolation or consume a pending admitted-stream reset.
+            if (stream.HasValue && !streamChanged && peer.HasMotionTimestamp && packet.Timestamp <= peer.LastMotionTimestamp) return;
+            if (stream.HasValue)
+            {
+                if (streamChanged) peer.ResetMotionPending = true;
+                peer.MotionStream = stream.Value;
+                peer.HasMotionStream = true;
+            }
+            peer.LastMotionTimestamp = packet.Timestamp;
+            peer.HasMotionTimestamp = true;
+            if (peer.ResetMotionPending)
+            {
+                peer.Buffer.Clear();
+                peer.ResetMotionPending = false;
+            }
+            float receivedAt = receiveTime ?? ReadNativeTime();
 
             // Convert packet fields into an InterpolationSample
             var sample = new InterpolationSample
@@ -130,49 +205,32 @@ namespace TCAMultiplayer.Sync
                 BrakeState = packet.BrakeState,
                 Flags = packet.Flags,
                 RemoteTimestamp = packet.Timestamp,
-                LocalReceiveTime = Time.time
+                LocalReceiveTime = receivedAt,
+                SourceHostTime = sourceHostTime
             };
             peer.Buffer.AddSample(sample);
 
             // Spawn aircraft on first valid packet if not yet spawned
-            if (!peer.IsSpawned)
+            if (!peer.IsSpawned && !string.IsNullOrWhiteSpace(peer.AircraftType)
+                && receivedAt >= peer.NextSpawnAttemptTime)
             {
+                peer.NextSpawnAttemptTime = receivedAt + 2f;
                 Log.Info(Tag, $"First state packet from peer {peer.PeerId} — spawning remote aircraft ({peer.AircraftType})");
                 SpawnRemote(peer, packet);
             }
         }
 
-        /// <summary>
-        /// Re-arm an already-spawned remote clone in place (runway rearm sync).
-        /// Initial spawns read PlayerInfo.SelectedLoadout themselves; this is
-        /// for rearms that arrive while the clone is already flying, including
-        /// same-loadout restocks (the name may be unchanged but stores refill).
-        /// </summary>
-        public void ApplyLoadoutToSpawnedPeer(ulong peerId, string loadoutName)
-        {
-            if (_disposed || string.IsNullOrEmpty(loadoutName)) return;
-            if (!_peers.TryGetValue(peerId, out var peer)) return;
-            if (!peer.IsSpawned || peer.Aircraft == null) return;
+        // Keep Unity's native clock boundary out of the managed ordering path.
+        // Tests supply receiveTime; the live adapter still uses the same game clock.
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        private static float ReadNativeTime() => Time.time;
 
-            _spawner.ApplyLoadout(peerId, loadoutName);
-            Log.Info(Tag, $"Re-armed remote clone of peer {peerId} with loadout '{loadoutName}'");
-        }
 
-        /// <summary>
-        /// Picks the aircraft type for a newly seen peer. State packets only
-        /// carry the type periodically (compact wire format), so fall back to
-        /// the lobby-synced selection before the hardcoded default.
-        /// </summary>
-        private string ResolveInitialAircraftType(ulong peerId, string packetAircraftType)
+        internal static string ResolveAircraftType(string packetAircraftType, string selectedAircraft)
         {
-            if (!string.IsNullOrEmpty(packetAircraftType))
+            if (!string.IsNullOrWhiteSpace(packetAircraftType))
                 return packetAircraftType;
-
-            var player = _session.GetPlayer(peerId);
-            if (player != null && !string.IsNullOrEmpty(player.SelectedAircraft))
-                return player.SelectedAircraft;
-
-            return "F-16C";
+            return string.IsNullOrWhiteSpace(selectedAircraft) ? null : selectedAircraft;
         }
 
         /// <summary>
@@ -194,7 +252,7 @@ namespace TCAMultiplayer.Sync
                 {
                     // Attach controller and wire up interpolation
                     peer.Controller = peer.Aircraft.gameObject.AddComponent<RemoteAircraftController>();
-                    peer.Controller.Initialize(peer.Buffer, _originService);
+                    peer.Controller.Initialize(peer.Buffer, _originService, _hostClock);
                     var player = _session.GetPlayer(peer.PeerId);
                     if (!string.IsNullOrEmpty(player?.SelectedLoadout))
                         _spawner.ApplyLoadout(peer.PeerId, player.SelectedLoadout);
@@ -222,7 +280,7 @@ namespace TCAMultiplayer.Sync
             if (_peers.TryGetValue(peerId, out var peer))
             {
                 Log.Info(Tag, $"Removing remote peer {peerId}");
-                if (peer.Controller != null)
+                if (peer.Controller != null && ReferenceEquals(peer.Controller.GetComponentInParent<UniAircraft>(), _spawner.GetAircraft(peerId)))
                 {
                     UnityEngine.Object.Destroy(peer.Controller);
                 }
@@ -231,6 +289,15 @@ namespace TCAMultiplayer.Sync
                 _peers.Remove(peerId);
             }
         }
+
+        internal void RemovePeerForLife(ulong peerId, uint lifeId)
+        {
+            if (_peers.TryGetValue(peerId, out var peer) && peer.LifeId == lifeId) RemovePeer(peerId);
+        }
+
+        internal bool IsAircraftBindingCurrent(ulong peerId, uint lifeId, UniAircraft aircraft)
+            => !_disposed && aircraft != null && _peers.TryGetValue(peerId, out var peer) && peer.LifeId == lifeId
+                && ReferenceEquals(peer.Aircraft, aircraft) && ReferenceEquals(_spawner.GetAircraft(peerId), aircraft);
 
         /// <summary>
         /// Destroy every remote clone (return to lobby). Peers re-register
@@ -262,19 +329,6 @@ namespace TCAMultiplayer.Sync
             }
         }
 
-        /// <summary>
-        /// Remove a dead peer's current clone while keeping tracking state so a
-        /// later respawn or fresh state packet can spawn it again.
-        /// </summary>
-        public void MarkPeerDead(ulong peerId)
-        {
-            if (_peers.TryGetValue(peerId, out var peer))
-            {
-                DespawnPeer(peerId, peer);
-                peer.IsWaitingForRespawn = true;
-                Log.Info(Tag, $"Peer {peerId} marked dead");
-            }
-        }
 
         /// <summary>
         /// Play a peer's death on their remote clone. For destruction deaths this
@@ -292,8 +346,9 @@ namespace TCAMultiplayer.Sync
                 peer = new RemotePeerState
                 {
                     PeerId = peerId,
+                    LifeId = _session.GetPlayer(peerId)?.LifeId ?? 0,
                     Buffer = CreateInterpolationBuffer(),
-                    AircraftType = _session.GetPlayer(peerId)?.SelectedAircraft ?? "F-16C",
+                    AircraftType = _session.GetPlayer(peerId)?.SelectedAircraft,
                     IsWaitingForRespawn = true
                 };
                 _peers[peerId] = peer;
@@ -308,6 +363,7 @@ namespace TCAMultiplayer.Sync
             if (aircraft == null)
             {
                 peer.IsSpawned = false;
+                peer.NextSpawnAttemptTime = 0;
                 Log.Debug(Tag, $"Peer {peerId} death received without a spawned clone");
                 return;
             }
@@ -363,30 +419,6 @@ namespace TCAMultiplayer.Sync
             }
         }
 
-        /// <summary>
-        /// Allow the native critical-damage burn/impact path to finish a dead
-        /// remote clone locally. Normal live-clone damage is still blocked and
-        /// forwarded to the owner.
-        /// </summary>
-        public bool ShouldAllowRemoteDeathSequenceDamage(Damageable damageable, DamageSource source)
-        {
-            if (damageable == null || source.IsCausedByWeapon)
-                return false;
-
-            var ownerAircraft = damageable.GetComponentInParent<UniAircraft>();
-            foreach (var peer in _peers.Values)
-            {
-                if (peer.IsSpawned
-                    && peer.IsWaitingForRespawn
-                    && peer.Aircraft != null
-                    && ownerAircraft == peer.Aircraft)
-                {
-                    return true;
-                }
-            }
-
-            return false;
-        }
 
         /// <summary>Get a remote peer's aircraft (null if not spawned)</summary>
         public UniAircraft GetAircraft(ulong peerId)
@@ -399,18 +431,6 @@ namespace TCAMultiplayer.Sync
             // that compares equal to null via Unity's operator but still passes
             // C# `?.` checks downstream. Return a real null instead.
             return peer.Aircraft != null ? peer.Aircraft : null;
-        }
-
-        /// <summary>Get a remote peer's interpolation buffer</summary>
-        public InterpolationBuffer GetBuffer(ulong peerId)
-        {
-            return _peers.TryGetValue(peerId, out var peer) ? peer.Buffer : null;
-        }
-
-        /// <summary>Check if a peer has a spawned aircraft</summary>
-        public bool HasPeer(ulong peerId)
-        {
-            return _peers.TryGetValue(peerId, out var peer) && peer.IsSpawned;
         }
 
         /// <summary>Get all remote peer IDs</summary>
@@ -429,6 +449,7 @@ namespace TCAMultiplayer.Sync
             _spawner.DestroyAircraft(peerId);
             peer.Aircraft = null;
             peer.IsSpawned = false;
+            peer.NextSpawnAttemptTime = 0;
             peer.Buffer?.Clear();
         }
 
@@ -436,6 +457,8 @@ namespace TCAMultiplayer.Sync
         {
             peer.LastSequenceNumber = 0u;
             peer.HasReceivedSequence = false;
+            peer.HasMotionTimestamp = false;
+            peer.HasMotionStream = false;
         }
 
         private static bool ShouldAcceptSequence(bool hasReceivedSequence, uint lastSequenceNumber, uint incomingSequenceNumber)
@@ -454,7 +477,17 @@ namespace TCAMultiplayer.Sync
             float delay = ModConfig.RemoteInterpolationDelaySeconds?.Value ?? 0.18f;
             if (delay < 0.03f) delay = 0.03f;
             if (delay > 0.35f) delay = 0.35f;
-            return new InterpolationBuffer(capacity: 120, interpolationDelay: delay);
+            var buffer = new InterpolationBuffer(capacity: 120, interpolationDelay: delay);
+            bool adaptive = ModConfig.RemoteAdaptiveDelayEnabled?.Value ?? true;
+            if (adaptive)
+                buffer.ConfigureAdaptiveDelay(minDelay: 0.038f, maxDelay: Math.Max(delay, 0.22f), enabled: true);
+            bool compEnabled = ModConfig.RemoteLatencyCompensationEnabled?.Value ?? true;
+            float maxLead = ModConfig.RemoteMaxLatencyCompensationSeconds?.Value ?? 0.28f;
+            if (maxLead < 0f) maxLead = 0f;
+            if (maxLead > 0.35f) maxLead = 0.35f;
+            if (compEnabled && maxLead > 0.001f)
+                buffer.ConfigureLatencyCompensation(enabled: true, maxLeadSeconds: maxLead);
+            return buffer;
         }
 
         private void EnsurePeerLifeStarted(ulong peerId)
@@ -463,11 +496,7 @@ namespace TCAMultiplayer.Sync
             if (player == null)
                 return;
 
-            if (player.LifeId == 0 || player.IsAwaitingRespawn || !player.IsAlive)
-            {
-                uint lifeId = _session.BeginPlayerLife(peerId);
-                Log.Info(Tag, $"Peer {peerId} active life={lifeId}");
-            }
+            Log.Info(Tag, $"Peer {peerId} active host-issued life={player.LifeId}");
         }
 
         private void SetDestroyedBy(UniAircraft aircraft, byte destructionReason)

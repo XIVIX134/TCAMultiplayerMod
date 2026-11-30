@@ -1,4 +1,5 @@
 using System;
+using Falcon;
 using UnityEngine;
 using Falcon.Targeting;
 using Falcon.Utilities;
@@ -40,9 +41,14 @@ namespace TCAMultiplayer.Sync
         private float[] _shadowAzimuth;
         private float[] _shadowElevation;
         private float[] _errorSeeds;
+        private Func<ulong, Target> _resolveTarget;
+        private string _airDefenseFormation;
+        private readonly CampaignTurretCadence _turretCadence = new CampaignTurretCadence();
+        private bool _forceTurretAim = true;
 
-        public void Initialize(InterpolationBuffer buffer, FloatingOriginService originService)
+        public void Initialize(InterpolationBuffer buffer, FloatingOriginService originService, Func<ulong, Target> resolveTarget = null)
         {
+            _resolveTarget = resolveTarget;
             _buffer = buffer ?? throw new ArgumentNullException(nameof(buffer));
             // Re-initializing (e.g. re-binding an entity to the same vehicle)
             // must not double-subscribe the origin-shift handler.
@@ -57,6 +63,7 @@ namespace TCAMultiplayer.Sync
             // Target and search again on the next update.
             _cachedTarget = null;
             _nextTargetSearchTime = 0f;
+            _forceTurretAim = true;
             _rb = GetComponent<Rigidbody>() ?? GetComponentInChildren<Rigidbody>(true);
             if (_vehicle != null)
                 _vehicle.enabled = false;
@@ -72,11 +79,32 @@ namespace TCAMultiplayer.Sync
         /// <summary>Latest per-turret aim from the host's vehicle state packet.</summary>
         public void SetTurretStates(TurretAimState[] states)
         {
+            if ((_turretStates?.Length ?? 0) != (states?.Length ?? 0))
+                _forceTurretAim = true;
+            else if (states != null)
+                for (int i = 0; i < states.Length; i++)
+                    if (_turretStates[i].Flags != states[i].Flags)
+                        _forceTurretAim = true;
             _turretStates = states;
+        }
+
+        public void SetAirDefenseFormation(string formationName)
+        {
+            if (_vehicle == null || string.IsNullOrEmpty(formationName) || _airDefenseFormation == formationName) return;
+            if (!GameData.Core.AirDefenseFormations.Data.TryGetValue(formationName, out var data)) return;
+            if (!string.IsNullOrEmpty(data.DecorationPath))
+            {
+                var prefab = GameData.GetResource<GameObject>(data.DecorationPath);
+                if (prefab == null) return;
+                if (_vehicle.transform.Find(prefab.name + "(Clone)") == null)
+                    Instantiate(prefab, _vehicle.transform, worldPositionStays: false);
+            }
+            _airDefenseFormation = formationName;
         }
 
         public void StopForDestruction()
         {
+            VehicleWeaponPresentation.DeactivateAllRadars(_vehicle);
             enabled = false;
             if (_originService != null)
             {
@@ -187,6 +215,19 @@ namespace TCAMultiplayer.Sync
             }
 
             float dt = Time.fixedDeltaTime > 0f ? Time.fixedDeltaTime : Time.deltaTime;
+            bool firing = false, engaged = false;
+            if (_turretStates != null)
+                foreach (var state in _turretStates)
+                {
+                    firing |= state.IsFiring;
+                    engaged |= state.IsEngaged;
+                }
+            var camera = Falcon.Game2.FlightGame.Instance?.Cameras?.ActiveCamera;
+            float distanceSquared = camera != null
+                ? (camera.transform.position - transform.position).sqrMagnitude : 0f;
+            bool updateAim = _turretCadence.Step(dt, _forceTurretAim, firing, engaged,
+                distanceSquared, out float aimDelta);
+            _forceTurretAim = false;
             for (int i = 0; i < turrets.Count; i++)
             {
                 var turret = turrets[i];
@@ -199,7 +240,7 @@ namespace TCAMultiplayer.Sync
                     : default(TurretAimState);
                 try
                 {
-                    DriveTurret(turret, aim, i, dt);
+                    DriveTurret(turret, aim, i, aimDelta, dt, updateAim);
                 }
                 catch (Exception ex)
                 {
@@ -215,9 +256,21 @@ namespace TCAMultiplayer.Sync
         // Mirrors the aiming/firing half of native Turret2.Update, minus target
         // acquisition and the random on-target delays — engagement and firing
         // decisions come from the host.
-        private void DriveTurret(Turret2 turret, TurretAimState aim, int index, float dt)
+        private void DriveTurret(Turret2 turret, TurretAimState aim, int index,
+            float dt, float gunDelta, bool updateAim)
         {
+            // Radar/launcher state and gun timing remain full rate; only cosmetic aim is throttled.
+            VehicleWeaponPresentation.Apply(turret, aim, _resolveTarget);
             var gun = turret.Gun;
+            if (!updateAim)
+            {
+                if (gun != null)
+                {
+                    gun.IsFiring = aim.IsEngaged && aim.IsFiring;
+                    gun.Update(Time.timeAsDouble, gunDelta);
+                }
+                return;
+            }
             var motion = turret.Data.Motion;
 
             if (!aim.IsEngaged)
@@ -230,7 +283,7 @@ namespace TCAMultiplayer.Sync
                 if (gun != null)
                 {
                     gun.IsFiring = false;
-                    gun.Update(Time.timeAsDouble, dt);
+                    gun.Update(Time.timeAsDouble, gunDelta);
                 }
                 return;
             }
@@ -273,7 +326,7 @@ namespace TCAMultiplayer.Sync
                 _shadowAzimuth[index] = Mathf.MoveTowards(_shadowAzimuth[index], azimuth, motion.TraverseSpeed * dt);
                 turret.RotatorAzimuth.localRotation = Quaternion.AngleAxis(_shadowAzimuth[index], Vector3.up);
             }
-            else
+            else if (flat.sqrMagnitude > 1e-6f && turret.RotatorAzimuth.forward.sqrMagnitude > 1e-6f)
             {
                 turret.RotatorAzimuth.rotation = Quaternion.RotateTowards(
                     Quaternion.LookRotation(turret.RotatorAzimuth.forward, up),
@@ -307,7 +360,7 @@ namespace TCAMultiplayer.Sync
             }
             gun.SetAimPosition(aimPoint, burstPosition);
             gun.IsFiring = aim.IsFiring;
-            gun.Update(Time.timeAsDouble, dt);
+            gun.Update(Time.timeAsDouble, gunDelta);
         }
 
         // Native Turret2.CalculateBallisticAimPoint (private) replicated with
@@ -332,16 +385,37 @@ namespace TCAMultiplayer.Sync
 
         private void HandleOriginShift(Vector3 shiftAmount)
         {
-            if (_vehicle != null)
-                _vehicle.transform.position += shiftAmount;
-            if (_rb != null)
-                _rb.position += shiftAmount;
+            // FloatingOrigin.MoveRootTransforms already shifts every root GameObject
+            // before OnOriginShiftFinished fires, and FixedUpdate re-derives local pose
+            // from _originService.AbsoluteToLocal(...). Adding shiftAmount to
+            // transform/rigidbody here double-shifted ground puppets off the map.
+            _forceTurretAim = true;
         }
 
         private void OnDestroy()
         {
             if (_originService != null)
                 _originService.OriginShifted -= HandleOriginShift;
+        }
+    }
+
+    internal sealed class CampaignTurretCadence
+    {
+        private float _elapsed;
+
+        internal bool Step(float delta, bool force, bool firing, bool engaged,
+            float distanceSquared, out float aimDelta)
+        {
+            _elapsed += delta;
+            float interval = !engaged ? 0.2f : distanceSquared > 3000f * 3000f ? 0.1f : 0f;
+            if (force || firing || _elapsed + 0.00001f >= interval)
+            {
+                aimDelta = _elapsed;
+                _elapsed = 0;
+                return true;
+            }
+            aimDelta = 0;
+            return false;
         }
     }
 }

@@ -54,29 +54,20 @@ namespace TCAMultiplayer.UI
 
         // ── Arena scene (hosts the native menu prefab) ───────────────
 
-        /// <summary>Start loading the native Arena scene in the background so
-        /// the menu is ready by the first death. Safe to call repeatedly.</summary>
-        public void PreloadArenaScene()
+        /// <summary>The runner owns this load and waits for it before releasing scene ownership.</summary>
+        public async UniTask<bool> PreloadArenaScene(Func<bool> isCurrent)
         {
-            if (_arenaSceneRequested)
-                return;
             _arenaSceneRequested = true;
-            LoadArenaSceneAsync().Forget();
-        }
-
-        private async UniTaskVoid LoadArenaSceneAsync()
-        {
             try
             {
-                if (ArenaGame.Instance != null)
-                    return; // already present (scene left over or campaign loaded it)
-
                 if (!SceneManager.GetSceneByName(GameScenes.G2Arena).isLoaded)
                     await SceneManager.LoadSceneAsync(GameScenes.G2Arena, LoadSceneMode.Additive).ToUniTask();
+                if (!isCurrent()) return false;
 
                 float timeout = Time.realtimeSinceStartup + 10f;
-                while (ArenaGame.Instance == null && Time.realtimeSinceStartup < timeout)
+                while (ArenaGame.Instance == null && Time.realtimeSinceStartup < timeout && isCurrent())
                     await UniTask.Yield();
+                if (!isCurrent()) return false;
 
                 // The scene's UI defaults to visible (native arena mode shows it
                 // immediately); hide everything until a death actually needs it.
@@ -85,10 +76,12 @@ namespace TCAMultiplayer.UI
                 Log.Info(Tag, ArenaGame.Instance != null
                     ? "Arena menu scene ready for the map respawn menu"
                     : "Arena menu scene timed out; deaths fall back to the legacy respawn screen");
+                return ArenaGame.Instance != null;
             }
             catch (Exception ex)
             {
                 Log.Warning(Tag, $"Arena menu scene load failed: {ex.Message}");
+                return false;
             }
         }
 
@@ -159,7 +152,6 @@ namespace TCAMultiplayer.UI
             var menu = ArenaGame.Instance?.MenuUI;
             if (menu == null)
             {
-                PreloadArenaScene(); // kick it for the next death
                 return false;
             }
 
@@ -239,8 +231,7 @@ namespace TCAMultiplayer.UI
             catch { }
         }
 
-        /// <summary>Hide the menu and unload the Arena scene we loaded for it
-        /// (return to lobby / session teardown).</summary>
+        /// <summary>Hide the menu; the runner awaits Arena and FlightGame teardown together.</summary>
         public void CleanupForLobbyReturn()
         {
             Hide();
@@ -248,16 +239,6 @@ namespace TCAMultiplayer.UI
             if (!_arenaSceneRequested)
                 return;
             _arenaSceneRequested = false;
-            try
-            {
-                var scene = SceneManager.GetSceneByName(GameScenes.G2Arena);
-                if (scene.isLoaded)
-                    SceneManager.UnloadSceneAsync(scene);
-            }
-            catch (Exception ex)
-            {
-                Log.Warning(Tag, $"Arena menu scene unload failed: {ex.Message}");
-            }
         }
 
         public void Dispose() => CleanupForLobbyReturn();
@@ -286,7 +267,10 @@ namespace TCAMultiplayer.UI
                 if (!found)
                     return;
 
-                MapMenuUI.SetMapCameraFocus(position, 20000f);
+                // Small horizontal offset avoids placing the map cursor directly at
+                // (dx=0, dz=0) over the airfield target, which causes native
+                // ArenaMapCursorArrow to pass Vector3.zero into Quaternion.LookRotation.
+                MapMenuUI.SetMapCameraFocus(position + new Vector3(10f, 0f, 10f), 20000f);
                 Log.Info(Tag, $"Map camera seeded to spawn airfield '{airfieldName}'");
             }
             catch (Exception ex)
@@ -350,7 +334,8 @@ namespace TCAMultiplayer.UI
 
                     var pl = _session.GetLocalPlayer();
                     Log.Info(Tag, $"Next-life selection: {pl?.SelectedAircraft} / {pl?.SelectedLoadout}");
-                });
+                },
+                () => _selectorOpen = false);
         }
 
         // ── Summary panel ────────────────────────────────────────────
@@ -360,21 +345,24 @@ namespace TCAMultiplayer.UI
         private void RefreshSummary(ArenaMenuUI menu)
         {
             var local = _session.GetLocalPlayer();
+            int points = local?.Points ?? 0;
+            string pointsHex = points < 0 ? UIFactory.DangerHex : UIFactory.GoldHex;
             var sb = new StringBuilder();
-            sb.AppendLine("Sortie Summary");
+            sb.AppendLine("SORTIE SUMMARY");
             sb.AppendLine();
-            sb.AppendLine("Pilot >");
-            sb.AppendFormat("<color=white>{0}</color>\n", local?.PlayerName ?? "Unknown");
-            sb.AppendLine("Aircraft >");
-            sb.AppendFormat("<color=white>{0}</color>\n",
+            sb.AppendLine("Pilot:");
+            sb.AppendFormat("<color=#D5EBDD>{0}</color>\n", local?.PlayerName ?? "Unknown");
+            sb.AppendLine("Aircraft:");
+            sb.AppendFormat("<color=#D5EBDD>{0}</color>\n",
                 string.IsNullOrEmpty(local?.SelectedAircraft) ? "F-16C" : local.SelectedAircraft);
-            sb.AppendLine("Loadout >");
-            sb.AppendFormat("<color=white>{0}</color>\n",
+            sb.AppendLine("Loadout:");
+            sb.AppendFormat("<color=#D5EBDD>{0}</color>\n",
                 string.IsNullOrEmpty(local?.SelectedLoadout) ? "Clean" : local.SelectedLoadout);
-            sb.AppendLine("Kills >");
-            sb.AppendFormat("<color=white>{0:D2}</color>\n", local?.Kills ?? 0);
-            sb.AppendLine("Deaths >");
-            sb.AppendFormat("<color=white>{0:D2}</color>\n", local?.Deaths ?? 0);
+            sb.AppendLine("Points:");
+            sb.AppendFormat("<color={0}><b>{1}</b></color>\n", pointsHex, points);
+            sb.AppendLine("K / A / D:");
+            sb.AppendFormat("<color=#00FF64>{0:D2}</color> / <color=#54C8FF>{1:D2}</color> / <color=#FF5850>{2:D2}</color>\n",
+                local?.Kills ?? 0, local?.Assists ?? 0, local?.Deaths ?? 0);
             MapMenuUI.SetSummaryText(menu, sb.ToString());
         }
     }

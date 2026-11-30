@@ -10,18 +10,16 @@ using TCAMultiplayer.Game;
 namespace TCAMultiplayer.UI
 {
     /// <summary>
-    /// In-game HUD overlay: compact K/D counter, kill feed with fade, full TAB scoreboard.
-    /// Uses UIFactory native panels/text colors so it sits beside the game's HUD
-    /// instead of looking like a separate debug overlay.
+    /// Native Tiny Combat Arena in-game HUD overlay:
+    /// avionics K/D/Points chips, floating point toasts, sleek kill/points feed,
+    /// and a native bordered TAB scoreboard using TCA's actual fonts and borders.
     /// </summary>
     public class ScoreboardHUD : MonoBehaviour
     {
-        private const string Tag = "SCOREBOARD";
-        // VISIBLE feed slots on the HUD; ScoreTracker.KillFeedHistorySize
-        // stores more history than is displayed.
         private const int KillFeedVisibleSlots = 6;
         private const float KillFeedFadeDuration = 8f;
-        private const string Green = "#00FF40";
+        private const int PointsToastVisibleSlots = 3;
+        private const float PointsToastFadeDuration = 4.5f;
 
         private GameSession _session;
         private ScoreTracker _scoreTracker;
@@ -29,11 +27,15 @@ namespace TCAMultiplayer.UI
         private GameObject _compactPanel;
         private TextMeshProUGUI _killsText;
         private TextMeshProUGUI _deathsText;
+        private TextMeshProUGUI _pointsText;
+        private Image _pointsChipBg;
+        private Image _pointsChipAccent;
+        private Image _pointsChipOutline;
+        private GameObject _pointsToastPanel;
+        private readonly List<PointsToastUIEntry> _pointsToastSlots = new List<PointsToastUIEntry>();
+        private readonly List<PointsFeedEvent> _recentLocalPointEvents = new List<PointsFeedEvent>();
         private Transform _compactHudParent;
         private GameHUD _compactHud;
-        // Reflected once: GameHUD.Canvas lookup runs every frame via
-        // EnsureCompactNativeHud, so cache the FieldInfo and the resolved
-        // canvas root per GameHUD instance.
         private static readonly FieldInfo NativeHudCanvasField =
             typeof(GameHUD).GetField("Canvas", BindingFlags.NonPublic | BindingFlags.Instance);
         private GameHUD _canvasRootHud;
@@ -42,38 +44,62 @@ namespace TCAMultiplayer.UI
         private readonly List<KillFeedUIEntry> _killFeedEntries = new List<KillFeedUIEntry>();
         private GameObject _scoreboardPanel;
         private GameObject _scoreboardPlayerContainer;
-        private TextMeshProUGUI _scoreboardSubtitle;
+        private TextMeshProUGUI _scoreboardModeBadge;
         private GameObject _teamSummaryGo;
         private TextMeshProUGUI _teamSummaryText;
         private readonly List<ScoreboardRowUI> _scoreboardRows = new List<ScoreboardRowUI>();
         private bool _showFullScoreboard;
         private bool _uiBuilt;
-        // Event/dirty-driven rebuild state (perf plan 0.6): kill-feed text is
-        // baked at entry creation and only changes when ScoreTracker fires
-        // OnKillFeedUpdated; scoreboard rows rebuild on OnScoresChanged plus a
-        // low-rate refresh to catch name updates / joins that fire no event.
         private const float ScoreboardRefreshInterval = 0.5f;
         private bool _killFeedDirty = true;
         private bool _scoresDirty = true;
         private float _nextScoreboardRefresh;
 
-        /// <summary>Set by the plugin: hide the whole HUD (K/D chips, kill feed,
-        /// scoreboard) while another screen owns the view — e.g. the map respawn
-        /// menu, which replaces the old respawn overlay.</summary>
         public static System.Func<bool> SuppressHud;
+        public static System.Func<bool> ForceShowScoreboard;
+        public static System.Func<bool> ForceOverlayCompact;
 
         public void Init(GameSession session, ScoreTracker scoreTracker)
         {
             UnsubscribeTracker();
             _session = session;
             _scoreTracker = scoreTracker;
+            _recentLocalPointEvents.Clear();
             if (_scoreTracker != null)
             {
                 _scoreTracker.OnKillFeedUpdated += HandleKillFeedUpdated;
                 _scoreTracker.OnScoresChanged += HandleScoresChanged;
+                _scoreTracker.OnPointsEvent += HandlePointsEvent;
             }
             _killFeedDirty = true;
             _scoresDirty = true;
+        }
+
+        private void HandlePointsEvent(PointsFeedEvent evt)
+        {
+            if (_session == null || evt.PeerId != _session.LocalPeerId || evt.PointsDelta == 0) return;
+            _recentLocalPointEvents.Add(evt);
+            if (_recentLocalPointEvents.Count > 8)
+                _recentLocalPointEvents.RemoveAt(0);
+            ShowNativePointToast(evt);
+        }
+
+        private void ShowNativePointToast(PointsFeedEvent evt)
+        {
+            if (_session == null
+                || _session.StateMachine.CurrentState != GameState.InGame
+                || SuppressHud?.Invoke() == true)
+                return;
+            try
+            {
+                string msg = $"{ScorePoints.FormatDelta(evt.PointsDelta)} PTS  {evt.Label}";
+                Falcon.Game2.UI.FlightMessages2.AddMessage(
+                    msg,
+                    Falcon.Game2.UI.FlightMessageType.Flight,
+                    Falcon.Game2.UI.FlightMessageSound.None,
+                    4.5f);
+            }
+            catch { }
         }
 
         private void HandleKillFeedUpdated(KillFeedEntry entry)
@@ -82,9 +108,6 @@ namespace TCAMultiplayer.UI
             ShowNativeKillMessage(entry);
         }
 
-        // Mirror kill lines into the game's own flight-message stack so kills
-        // read like native events while flying. The custom top-right feed stays
-        // as the persistent history / fallback when no native HUD is active.
         private void ShowNativeKillMessage(KillFeedEntry entry)
         {
             if (entry.IsSystemMessage) return;
@@ -101,10 +124,7 @@ namespace TCAMultiplayer.UI
                     Falcon.Game2.UI.FlightMessageSound.None,
                     6f);
             }
-            catch
-            {
-                // Native HUD not present (menus, tests); custom feed still renders.
-            }
+            catch { }
         }
 
         private void HandleScoresChanged() => _scoresDirty = true;
@@ -114,11 +134,12 @@ namespace TCAMultiplayer.UI
             if (_scoreTracker == null) return;
             _scoreTracker.OnKillFeedUpdated -= HandleKillFeedUpdated;
             _scoreTracker.OnScoresChanged -= HandleScoresChanged;
+            _scoreTracker.OnPointsEvent -= HandlePointsEvent;
         }
 
         private void Update()
         {
-            _showFullScoreboard = Input.GetKey(KeyCode.Tab);
+            _showFullScoreboard = Input.GetKey(KeyCode.Tab) || (ForceShowScoreboard?.Invoke() == true);
             if (_session == null || _scoreTracker == null) return;
             var state = _session.StateMachine.CurrentState;
             if (!ShouldShowHud(state) || SuppressHud?.Invoke() == true)
@@ -132,63 +153,69 @@ namespace TCAMultiplayer.UI
             if (!_uiBuilt) BuildUI();
             SetOverlaySorting(state == GameState.Respawning);
             ShowAll();
-            if (state == GameState.Respawning)
+            if (state == GameState.Respawning || ForceOverlayCompact?.Invoke() == true)
                 AttachCompactToOverlayCanvas();
             else
                 EnsureCompactNativeHud();
             UpdateCompactScore();
+            UpdatePointsToasts();
             UpdateKillFeed();
             UpdateFullScoreboard();
         }
 
         private static bool ShouldShowHud(GameState state)
-        {
-            return state == GameState.InGame || state == GameState.Respawning;
-        }
+            => state == GameState.InGame || state == GameState.Respawning;
 
         private bool HasCompleteUI()
         {
             return _uiBuilt
                 && _canvasGo != null
                 && _compactPanel != null
+                && _pointsToastPanel != null
                 && _killFeedPanel != null
                 && _scoreboardPanel != null
                 && _scoreboardPlayerContainer != null
                 && _killsText != null
-                && _deathsText != null;
+                && _deathsText != null
+                && _pointsText != null;
         }
 
         private void ResetBuiltUI()
         {
             if (!_uiBuilt) return;
 
-            if (_compactPanel != null)
-                Object.Destroy(_compactPanel);
-            if (_canvasGo != null)
-                Object.Destroy(_canvasGo);
+            if (_compactPanel != null) Object.Destroy(_compactPanel);
+            if (_canvasGo != null) Object.Destroy(_canvasGo);
 
             _canvasGo = null;
             _compactPanel = null;
             _killsText = null;
             _deathsText = null;
+            _pointsText = null;
+            _pointsChipBg = null;
+            _pointsChipAccent = null;
+            _pointsChipOutline = null;
+            _pointsToastPanel = null;
+            _pointsToastSlots.Clear();
             _compactHudParent = null;
             _compactHud = null;
             _killFeedPanel = null;
             _scoreboardPanel = null;
             _scoreboardPlayerContainer = null;
-            _scoreboardSubtitle = null;
+            _scoreboardModeBadge = null;
             _teamSummaryGo = null;
             _teamSummaryText = null;
             _killFeedEntries.Clear();
             _scoreboardRows.Clear();
             _lastCompactKills = -1;
             _lastCompactDeaths = -1;
+            _lastCompactPoints = int.MinValue;
             _killFeedDirty = true;
             _scoresDirty = true;
             _uiBuilt = false;
         }
 
-        // ── UI Construction ─────────────────────────────────────────
+        // ── UI Construction ─────────────────────────────────────────────
 
         private void BuildUI()
         {
@@ -204,8 +231,9 @@ namespace TCAMultiplayer.UI
             scaler.referenceResolution = new Vector2(1920, 1080);
             scaler.screenMatchMode = CanvasScaler.ScreenMatchMode.MatchWidthOrHeight;
             scaler.matchWidthOrHeight = 0.5f;
-            // No GraphicRaycaster — HUD is display-only
+
             BuildCompactPanel();
+            BuildPointsToastPanel();
             BuildKillFeedPanel();
             BuildScoreboardPanel();
             _uiBuilt = true;
@@ -215,28 +243,107 @@ namespace TCAMultiplayer.UI
         {
             _compactPanel = new GameObject("TCAMP_HUDScore", typeof(RectTransform));
             _compactPanel.SetActive(false);
-            var rect = _compactPanel.GetComponent<RectTransform>();
-            rect.anchorMin = new Vector2(0.5f, 1f);
-            rect.anchorMax = new Vector2(0.5f, 1f);
-            rect.pivot = new Vector2(0.5f, 1f);
-            rect.anchoredPosition = new Vector2(0f, -18f);
-            rect.sizeDelta = new Vector2(420f, 34f);
+            ConfigureCompactRect();
 
             var layout = _compactPanel.AddComponent<HorizontalLayoutGroup>();
-            layout.spacing = 8f;
+            layout.spacing = 10f;
             layout.childAlignment = TextAnchor.MiddleCenter;
             layout.childControlWidth = true;
             layout.childControlHeight = true;
             layout.childForceExpandWidth = false;
             layout.childForceExpandHeight = true;
 
-            _killsText = CreateHudScoreChip(_compactPanel.transform, new Color(0f, 0.22f, 0.08f, 0.68f));
-            _deathsText = CreateHudScoreChip(_compactPanel.transform, new Color(0.22f, 0.03f, 0.03f, 0.68f));
+            _killsText = CreateHudScoreChip(_compactPanel.transform,
+                new Color(0.015f, 0.085f, 0.045f, 0.82f), UIFactory.NativeGreen, 185f, out _, out _, out _);
+            _deathsText = CreateHudScoreChip(_compactPanel.transform,
+                new Color(0.110f, 0.025f, 0.025f, 0.82f), UIFactory.DangerColor, 185f, out _, out _, out _);
+            _pointsText = CreateHudScoreChip(_compactPanel.transform,
+                new Color(0.100f, 0.075f, 0.015f, 0.86f), UIFactory.GoldColor, 235f,
+                out _pointsChipBg, out _pointsChipAccent, out _pointsChipOutline);
 
             ConfigureCompactText(_killsText, GetKillTextColor());
             ConfigureCompactText(_deathsText, GetDeathTextColor());
-            SetCompactScoreText(0, 0);
+            ConfigureCompactText(_pointsText, GetPointsTextColor(0));
+            SetCompactScoreText(0, 0, 0);
             AttachCompactToNativeHud();
+        }
+
+        private void BuildPointsToastPanel()
+        {
+            _pointsToastPanel = new GameObject("PointsToasts", typeof(RectTransform));
+            _pointsToastPanel.transform.SetParent(_canvasGo.transform, false);
+            var rect = _pointsToastPanel.GetComponent<RectTransform>();
+            rect.anchorMin = new Vector2(0.5f, 1f);
+            rect.anchorMax = new Vector2(0.5f, 1f);
+            rect.pivot = new Vector2(0.5f, 1f);
+            rect.anchoredPosition = new Vector2(0f, -64f);
+            rect.sizeDelta = new Vector2(460f, PointsToastVisibleSlots * 34f);
+
+            var layout = _pointsToastPanel.AddComponent<VerticalLayoutGroup>();
+            layout.spacing = 5f;
+            layout.childAlignment = TextAnchor.UpperCenter;
+            layout.childControlWidth = true;
+            layout.childControlHeight = false;
+            layout.childForceExpandWidth = true;
+            layout.childForceExpandHeight = false;
+
+            for (int i = 0; i < PointsToastVisibleSlots; i++)
+            {
+                var root = new GameObject("PointsToast", typeof(RectTransform));
+                root.transform.SetParent(_pointsToastPanel.transform, false);
+                root.GetComponent<RectTransform>().sizeDelta = new Vector2(0f, 28f);
+                var bg = root.AddComponent<Image>();
+                bg.color = new Color(0.016f, 0.055f, 0.036f, 0.88f);
+                bg.raycastTarget = false;
+                UIFactory.AddNativeBorder(root, 0.55f, UIFactory.GoldColor);
+                var outlineImg = root.transform.Find("Outline")?.GetComponent<Image>();
+
+                var accentBar = new GameObject("AccentBar", typeof(RectTransform), typeof(Image));
+                accentBar.transform.SetParent(root.transform, false);
+                var abImg = accentBar.GetComponent<Image>();
+                abImg.color = UIFactory.GoldColor;
+                abImg.raycastTarget = false;
+                var abRt = accentBar.GetComponent<RectTransform>();
+                abRt.anchorMin = new Vector2(0f, 0f);
+                abRt.anchorMax = new Vector2(0f, 1f);
+                abRt.pivot = new Vector2(0f, 0.5f);
+                abRt.sizeDelta = new Vector2(4f, 0f);
+                abRt.anchoredPosition = Vector2.zero;
+
+                var cg = root.AddComponent<CanvasGroup>();
+                var le = root.AddComponent<LayoutElement>();
+                le.minHeight = 28f;
+                le.preferredHeight = 28f;
+
+                var textGo = new GameObject("Text", typeof(RectTransform));
+                textGo.transform.SetParent(root.transform, false);
+                var tr = textGo.GetComponent<RectTransform>();
+                tr.anchorMin = Vector2.zero;
+                tr.anchorMax = Vector2.one;
+                tr.offsetMin = new Vector2(12f, 0f);
+                tr.offsetMax = new Vector2(-10f, 0f);
+                var tmp = textGo.AddComponent<TextMeshProUGUI>();
+                UIFactory.ApplyNativeFont(tmp, bodyFont: true, bold: true);
+                tmp.richText = true;
+                tmp.fontSize = 15.5f;
+                tmp.fontStyle = FontStyles.Bold;
+                tmp.alignment = TextAlignmentOptions.Center;
+                tmp.color = UIFactory.LightBodyColor;
+                tmp.textWrappingMode = TextWrappingModes.NoWrap;
+                tmp.overflowMode = TextOverflowModes.Truncate;
+                tmp.raycastTarget = false;
+
+                root.SetActive(false);
+                _pointsToastSlots.Add(new PointsToastUIEntry
+                {
+                    Root = root,
+                    Text = tmp,
+                    CanvasGroup = cg,
+                    Background = bg,
+                    AccentBar = abImg,
+                    Outline = outlineImg
+                });
+            }
         }
 
         private void BuildKillFeedPanel()
@@ -247,15 +354,17 @@ namespace TCAMultiplayer.UI
             rect.anchorMin = new Vector2(1f, 1f);
             rect.anchorMax = new Vector2(1f, 1f);
             rect.pivot = new Vector2(1f, 1f);
-            rect.anchoredPosition = new Vector2(-10f, -55f);
-            rect.sizeDelta = new Vector2(380f, KillFeedVisibleSlots * 26f);
+            rect.anchoredPosition = new Vector2(-14f, -58f);
+            rect.sizeDelta = new Vector2(420f, KillFeedVisibleSlots * 30f);
+
             var layout = _killFeedPanel.AddComponent<VerticalLayoutGroup>();
-            layout.spacing = 3f;
+            layout.spacing = 4f;
             layout.childControlHeight = false;
             layout.childControlWidth = true;
             layout.childForceExpandHeight = false;
             layout.childForceExpandWidth = true;
             layout.childAlignment = TextAnchor.UpperRight;
+
             for (int i = 0; i < KillFeedVisibleSlots; i++)
             {
                 var entry = CreateKillFeedEntry(_killFeedPanel.transform);
@@ -268,27 +377,55 @@ namespace TCAMultiplayer.UI
         {
             var root = new GameObject("KillFeedEntry", typeof(RectTransform));
             root.transform.SetParent(parent, false);
-            root.GetComponent<RectTransform>().sizeDelta = new Vector2(0f, 24f);
+            root.GetComponent<RectTransform>().sizeDelta = new Vector2(0f, 26f);
+
             var bg = root.AddComponent<Image>();
-            bg.color = new Color(0f, 0f, 0f, 0.52f);
+            bg.color = new Color(0.012f, 0.036f, 0.024f, 0.72f);
+            bg.raycastTarget = false;
+
+            var accent = new GameObject("RightAccent", typeof(RectTransform), typeof(Image));
+            accent.transform.SetParent(root.transform, false);
+            var accImg = accent.GetComponent<Image>();
+            accImg.color = UIFactory.NativeGreen;
+            accImg.raycastTarget = false;
+            var accRt = accent.GetComponent<RectTransform>();
+            accRt.anchorMin = new Vector2(1f, 0f);
+            accRt.anchorMax = new Vector2(1f, 1f);
+            accRt.pivot = new Vector2(1f, 0.5f);
+            accRt.sizeDelta = new Vector2(3f, 0f);
+            accRt.anchoredPosition = Vector2.zero;
+
             var cg = root.AddComponent<CanvasGroup>();
             var textGo = new GameObject("Text", typeof(RectTransform));
             textGo.transform.SetParent(root.transform, false);
             var textRect = textGo.GetComponent<RectTransform>();
             textRect.anchorMin = Vector2.zero;
             textRect.anchorMax = Vector2.one;
-            textRect.offsetMin = new Vector2(5f, 0f);
-            textRect.offsetMax = new Vector2(-5f, 0f);
+            textRect.offsetMin = new Vector2(8f, 0f);
+            textRect.offsetMax = new Vector2(-10f, 0f);
+
             var le = root.AddComponent<LayoutElement>();
-            le.minHeight = 24f;
-            le.preferredHeight = 24f;
+            le.minHeight = 26f;
+            le.preferredHeight = 26f;
+
             var tmp = textGo.AddComponent<TextMeshProUGUI>();
+            UIFactory.ApplyNativeFont(tmp, bodyFont: true, bold: false);
             tmp.richText = true;
-            tmp.fontSize = 14f;
+            tmp.fontSize = 14.5f;
             tmp.alignment = TextAlignmentOptions.MidlineRight;
+            tmp.color = UIFactory.LightBodyColor;
             tmp.textWrappingMode = TextWrappingModes.NoWrap;
             tmp.overflowMode = TextOverflowModes.Truncate;
-            return new KillFeedUIEntry { Root = root, Text = tmp, CanvasGroup = cg, Background = bg };
+            tmp.raycastTarget = false;
+
+            return new KillFeedUIEntry
+            {
+                Root = root,
+                Text = tmp,
+                CanvasGroup = cg,
+                Background = bg,
+                AccentBar = accImg
+            };
         }
 
         private void BuildScoreboardPanel()
@@ -300,164 +437,269 @@ namespace TCAMultiplayer.UI
             rect.anchorMax = new Vector2(0.5f, 0.5f);
             rect.pivot = new Vector2(0.5f, 0.5f);
             rect.anchoredPosition = Vector2.zero;
-            rect.sizeDelta = new Vector2(400f, 300f);
-            _scoreboardPanel.AddComponent<Image>().color = UIFactory.GetPanelFillColor();
-            UIFactory.AddNativeBorder(_scoreboardPanel);
+            rect.sizeDelta = new Vector2(640f, 320f);
+
+            _scoreboardPanel.AddComponent<Image>().color = UIFactory.PanelFillColor;
+            UIFactory.AddNativeBorder(_scoreboardPanel, 1f, UIFactory.NativeGreen);
+
             var layout = _scoreboardPanel.AddComponent<VerticalLayoutGroup>();
-            layout.spacing = 2f;
-            layout.childControlHeight = false;
+            layout.spacing = 0f;
+            layout.childControlHeight = true;
             layout.childControlWidth = true;
             layout.childForceExpandHeight = false;
             layout.childForceExpandWidth = true;
-            layout.padding = new RectOffset(10, 10, 10, 10);
+            layout.padding = new RectOffset(0, 0, 0, 0);
+
             var fitter = _scoreboardPanel.AddComponent<ContentSizeFitter>();
             fitter.verticalFit = ContentSizeFitter.FitMode.PreferredSize;
             fitter.horizontalFit = ContentSizeFitter.FitMode.Unconstrained;
 
-            // Title
-            var titleGo = new GameObject("Title", typeof(RectTransform));
-            titleGo.transform.SetParent(_scoreboardPanel.transform, false);
-            var titleLe = titleGo.AddComponent<LayoutElement>();
-            titleLe.minHeight = 32f;
-            titleLe.preferredHeight = 32f;
-            var titleTmp = titleGo.AddComponent<TextMeshProUGUI>();
-            titleTmp.richText = true;
+            // Band 1: Authentic TCA Header Bar
+            var header = new GameObject("HeaderBar", typeof(RectTransform), typeof(Image), typeof(HorizontalLayoutGroup), typeof(LayoutElement));
+            header.transform.SetParent(_scoreboardPanel.transform, false);
+            header.GetComponent<Image>().color = UIFactory.HeaderFillColor;
+            var hLe = header.GetComponent<LayoutElement>();
+            hLe.minHeight = 48f;
+            hLe.preferredHeight = 48f;
+            var hHlg = header.GetComponent<HorizontalLayoutGroup>();
+            hHlg.padding = new RectOffset(18, 14, 6, 6);
+            hHlg.spacing = 10f;
+            hHlg.childAlignment = TextAnchor.MiddleLeft;
+            hHlg.childControlWidth = true;
+            hHlg.childControlHeight = true;
+            hHlg.childForceExpandWidth = false;
+            hHlg.childForceExpandHeight = true;
+
+            var titleGo = new GameObject("Title", typeof(RectTransform), typeof(TextMeshProUGUI), typeof(LayoutElement));
+            titleGo.transform.SetParent(header.transform, false);
+            var titleTmp = titleGo.GetComponent<TextMeshProUGUI>();
+            UIFactory.ApplyNativeFont(titleTmp, bodyFont: false, bold: true);
             titleTmp.text = "SCOREBOARD";
-            titleTmp.fontSize = 20f;
+            titleTmp.fontSize = 22f;
             titleTmp.fontStyle = FontStyles.Bold;
-            titleTmp.alignment = TextAlignmentOptions.Center;
-            titleTmp.color = UIFactory.AccentColor;
+            titleTmp.alignment = TextAlignmentOptions.MidlineLeft;
+            titleTmp.color = UIFactory.NativeGreen;
+            titleGo.GetComponent<LayoutElement>().flexibleWidth = 1f;
 
-            // Subtitle: game-mode label in the native muted style.
-            var subtitleGo = new GameObject("Subtitle", typeof(RectTransform));
-            subtitleGo.transform.SetParent(_scoreboardPanel.transform, false);
-            var subtitleLe = subtitleGo.AddComponent<LayoutElement>();
-            subtitleLe.minHeight = 18f;
-            subtitleLe.preferredHeight = 18f;
-            _scoreboardSubtitle = subtitleGo.AddComponent<TextMeshProUGUI>();
-            _scoreboardSubtitle.richText = true;
-            _scoreboardSubtitle.fontSize = 13f;
-            _scoreboardSubtitle.alignment = TextAlignmentOptions.Center;
-            _scoreboardSubtitle.color = UIFactory.MutedTextColor;
+            var badgeGo = UIFactory.CreateBadge(header.transform, "FREE FOR ALL",
+                new Color(0.04f, 0.16f, 0.10f, 0.95f), UIFactory.NativeGreen, UIFactory.NativeGreen,
+                minWidth: 150f, height: 28f, fontSize: 12.5f);
+            _scoreboardModeBadge = badgeGo.GetComponentInChildren<TextMeshProUGUI>(true);
 
-            // Combined team-kills line (TeamDogfight / CampaignPvE only).
-            _teamSummaryGo = new GameObject("TeamSummary", typeof(RectTransform));
-            _teamSummaryGo.transform.SetParent(_scoreboardPanel.transform, false);
-            var summaryLe = _teamSummaryGo.AddComponent<LayoutElement>();
-            summaryLe.minHeight = 26f;
-            summaryLe.preferredHeight = 26f;
-            _teamSummaryText = _teamSummaryGo.AddComponent<TextMeshProUGUI>();
+            var headerRule = UIFactory.CreateDivider(_scoreboardPanel.transform, 0.85f);
+            headerRule.GetComponent<LayoutElement>().minHeight = 2f;
+            headerRule.GetComponent<LayoutElement>().preferredHeight = 2f;
+
+            // Band 2: Padded Body
+            var body = new GameObject("Body", typeof(RectTransform), typeof(VerticalLayoutGroup));
+            body.transform.SetParent(_scoreboardPanel.transform, false);
+            var bodyVlg = body.GetComponent<VerticalLayoutGroup>();
+            bodyVlg.padding = new RectOffset(14, 14, 10, 12);
+            bodyVlg.spacing = 5f;
+            bodyVlg.childControlWidth = true;
+            bodyVlg.childControlHeight = true;
+            bodyVlg.childForceExpandWidth = true;
+            bodyVlg.childForceExpandHeight = false;
+
+            // Team Summary Banner (TeamDogfight / CampaignPvE only)
+            _teamSummaryGo = new GameObject("TeamSummary", typeof(RectTransform), typeof(Image), typeof(HorizontalLayoutGroup), typeof(LayoutElement));
+            _teamSummaryGo.transform.SetParent(body.transform, false);
+            _teamSummaryGo.GetComponent<Image>().color = UIFactory.CardFillColor;
+            UIFactory.AddNativeBorder(_teamSummaryGo, 0.45f, UIFactory.RuleColor);
+            var summaryLe = _teamSummaryGo.GetComponent<LayoutElement>();
+            summaryLe.minHeight = 32f;
+            summaryLe.preferredHeight = 32f;
+            var sumHlg = _teamSummaryGo.GetComponent<HorizontalLayoutGroup>();
+            sumHlg.padding = new RectOffset(12, 12, 3, 3);
+            sumHlg.childAlignment = TextAnchor.MiddleCenter;
+            sumHlg.childControlWidth = true;
+            sumHlg.childControlHeight = true;
+            sumHlg.childForceExpandWidth = true;
+
+            var sumTextGo = new GameObject("Text", typeof(RectTransform), typeof(TextMeshProUGUI));
+            sumTextGo.transform.SetParent(_teamSummaryGo.transform, false);
+            _teamSummaryText = sumTextGo.GetComponent<TextMeshProUGUI>();
+            UIFactory.ApplyNativeFont(_teamSummaryText, bodyFont: false, bold: false);
             _teamSummaryText.richText = true;
-            _teamSummaryText.fontSize = 16f;
+            _teamSummaryText.fontSize = 15.5f;
             _teamSummaryText.alignment = TextAlignmentOptions.Center;
-            _teamSummaryText.color = UIFactory.AccentColor;
+            _teamSummaryText.color = UIFactory.NativeGreen;
             _teamSummaryGo.SetActive(false);
 
-            // Header row
-            CreateScoreboardRow(_scoreboardPanel.transform, "PILOT", "KILLS", "DEATHS", isHeader: true);
+            // Column Header Row + Crisp Rule
+            CreateScoreboardRow(body.transform, "PILOT", "POINTS", "K", "A", "D", isHeader: true);
+            var colRule = UIFactory.CreateDivider(body.transform, 0.45f);
+            colRule.GetComponent<Image>().color = UIFactory.RuleColor;
 
-            // Player container
+            // Player rows container
             _scoreboardPlayerContainer = new GameObject("Players", typeof(RectTransform));
-            _scoreboardPlayerContainer.transform.SetParent(_scoreboardPanel.transform, false);
+            _scoreboardPlayerContainer.transform.SetParent(body.transform, false);
             var cl = _scoreboardPlayerContainer.AddComponent<VerticalLayoutGroup>();
-            cl.spacing = 1f;
-            cl.childControlHeight = false;
+            cl.spacing = 3f;
+            cl.childControlHeight = true;
             cl.childControlWidth = true;
             cl.childForceExpandHeight = false;
             cl.childForceExpandWidth = true;
             _scoreboardPlayerContainer.AddComponent<ContentSizeFitter>().verticalFit = ContentSizeFitter.FitMode.PreferredSize;
             _scoreboardPlayerContainer.AddComponent<LayoutElement>().flexibleHeight = 1f;
+
             _scoreboardPanel.SetActive(false);
         }
 
         private GameObject CreateScoreboardRow(Transform parent, string nameText,
-            string killsText, string deathsText, bool isHeader = false, bool isLocal = false)
+            string pointsText, string killsText, string assistsText, string deathsText,
+            bool isHeader = false, bool isLocal = false, int pointsValue = 0, int rowIndex = 0)
         {
             var row = new GameObject("Row", typeof(RectTransform));
             row.transform.SetParent(parent, false);
             var rowLe = row.AddComponent<LayoutElement>();
-            rowLe.minHeight = 28f;
-            rowLe.preferredHeight = 28f;
-            if (isLocal)
-                row.AddComponent<Image>().color = new Color(0f, 0.15f, 0.06f, 0.5f);
+            float rowH = isHeader ? 26f : 34f;
+            rowLe.minHeight = rowH;
+            rowLe.preferredHeight = rowH;
+
+            if (!isHeader)
+            {
+                var bg = row.AddComponent<Image>();
+                bg.color = isLocal
+                    ? new Color(0.086f, 0.329f, 0.227f, 0.72f) // native #16543A emerald highlight!
+                    : (rowIndex % 2 == 0 ? new Color(0f, 0f, 0f, 0.36f) : new Color(0.02f, 0.06f, 0.04f, 0.32f));
+                bg.raycastTarget = false;
+                if (isLocal)
+                    UIFactory.AddNativeBorder(row, 0.65f, UIFactory.NativeGreen);
+            }
+
             var hlg = row.AddComponent<HorizontalLayoutGroup>();
-            hlg.spacing = 5f;
+            hlg.spacing = 6f;
             hlg.childControlHeight = true;
             hlg.childControlWidth = true;
             hlg.childForceExpandHeight = true;
             hlg.childForceExpandWidth = false;
-            hlg.padding = new RectOffset(5, 5, 0, 0);
-            float fontSize = isHeader ? 14f : 15f;
-            Color textColor = isHeader ? UIFactory.MutedTextColor : UIFactory.AccentColor;
+            hlg.padding = new RectOffset(12, 10, 0, 0);
+
+            float fontSize = isHeader ? 13.5f : 16f;
+            Color baseColor = isHeader ? UIFactory.SectionLabelColor : UIFactory.LightBodyColor;
 
             // Name column (flexible)
             var nameGo = new GameObject("Name", typeof(RectTransform));
             nameGo.transform.SetParent(row.transform, false);
             var nameTmp = nameGo.AddComponent<TextMeshProUGUI>();
+            UIFactory.ApplyNativeFont(nameTmp, bodyFont: !isHeader, bold: isHeader || isLocal);
             nameTmp.richText = true;
             nameTmp.text = nameText;
             nameTmp.fontSize = fontSize;
+            nameTmp.fontStyle = (isHeader || isLocal) ? FontStyles.Bold : FontStyles.Normal;
             nameTmp.alignment = TextAlignmentOptions.MidlineLeft;
-            nameTmp.color = textColor;
+            nameTmp.color = baseColor;
             nameTmp.textWrappingMode = TextWrappingModes.NoWrap;
             nameTmp.overflowMode = TextOverflowModes.Ellipsis;
             var nameLe = nameGo.AddComponent<LayoutElement>();
             nameLe.flexibleWidth = 1f;
-            nameLe.minWidth = 100f;
+            nameLe.minWidth = 180f;
 
-            // Kills column
-            var killsGo = new GameObject("Kills", typeof(RectTransform));
-            killsGo.transform.SetParent(row.transform, false);
-            var killsTmp = killsGo.AddComponent<TextMeshProUGUI>();
-            killsTmp.richText = true;
-            killsTmp.text = killsText;
-            killsTmp.fontSize = fontSize;
-            killsTmp.fontStyle = isHeader ? FontStyles.Normal : FontStyles.Bold;
-            killsTmp.alignment = TextAlignmentOptions.Center;
-            killsTmp.color = isHeader ? textColor : UIFactory.AccentColor;
-            killsTmp.textWrappingMode = TextWrappingModes.NoWrap;
-            var killsLe = killsGo.AddComponent<LayoutElement>();
-            killsLe.preferredWidth = 65f;
-            killsLe.minWidth = 65f;
-
-            // Deaths column
-            var deathsGo = new GameObject("Deaths", typeof(RectTransform));
-            deathsGo.transform.SetParent(row.transform, false);
-            var deathsTmp = deathsGo.AddComponent<TextMeshProUGUI>();
-            deathsTmp.richText = true;
-            deathsTmp.text = deathsText;
-            deathsTmp.fontSize = fontSize;
-            deathsTmp.fontStyle = isHeader ? FontStyles.Normal : FontStyles.Bold;
-            deathsTmp.alignment = TextAlignmentOptions.Center;
-            deathsTmp.color = isHeader ? textColor : UIFactory.AccentColor;
-            deathsTmp.textWrappingMode = TextWrappingModes.NoWrap;
-            var deathsLe = deathsGo.AddComponent<LayoutElement>();
-            deathsLe.preferredWidth = 65f;
-            deathsLe.minWidth = 65f;
+            // Numeric columns in crisp Hyperspace Add!
+            CreateScoreboardCell(row.transform, "Points", pointsText, fontSize, isHeader,
+                isHeader ? baseColor : GetPointsTextColor(pointsValue), 104f);
+            CreateScoreboardCell(row.transform, "Kills", killsText, fontSize, isHeader,
+                isHeader ? baseColor : UIFactory.NativeGreen, 56f);
+            CreateScoreboardCell(row.transform, "Assists", assistsText, fontSize, isHeader,
+                isHeader ? baseColor : UIFactory.CyanColor, 56f);
+            CreateScoreboardCell(row.transform, "Deaths", deathsText, fontSize, isHeader,
+                isHeader ? baseColor : UIFactory.SectionLabelColor, 56f);
             return row;
         }
 
-        // ── UI Update ────────────────────────────────────────────────
+        private static void CreateScoreboardCell(Transform parent, string name, string value,
+            float fontSize, bool isHeader, Color color, float width)
+        {
+            var go = new GameObject(name, typeof(RectTransform));
+            go.transform.SetParent(parent, false);
+            var tmp = go.AddComponent<TextMeshProUGUI>();
+            UIFactory.ApplyNativeFont(tmp, bodyFont: false, bold: !isHeader);
+            tmp.richText = true;
+            tmp.text = value;
+            tmp.fontSize = fontSize;
+            tmp.fontStyle = FontStyles.Bold;
+            tmp.alignment = TextAlignmentOptions.Center;
+            tmp.color = color;
+            tmp.textWrappingMode = TextWrappingModes.NoWrap;
+            var le = go.AddComponent<LayoutElement>();
+            le.preferredWidth = width;
+            le.minWidth = width;
+        }
+
+        // ── Live Updates ────────────────────────────────────────────────
 
         private int _lastCompactKills = -1;
         private int _lastCompactDeaths = -1;
+        private int _lastCompactPoints = int.MinValue;
 
         private void UpdateCompactScore()
         {
-            if (_killsText == null || _deathsText == null) return;
+            if (_killsText == null || _deathsText == null || _pointsText == null) return;
 
             var local = _session.GetLocalPlayer();
             int kills = local?.Kills ?? 0;
             int deaths = local?.Deaths ?? 0;
-            // Rebuilding the strings every frame was pure GC churn; the values
-            // change a few times per match. (Colors refresh on HUD re-attach.)
-            if (kills == _lastCompactKills && deaths == _lastCompactDeaths)
+            int points = local?.Points ?? 0;
+            if (kills == _lastCompactKills && deaths == _lastCompactDeaths && points == _lastCompactPoints)
                 return;
+
             _lastCompactKills = kills;
             _lastCompactDeaths = deaths;
+            _lastCompactPoints = points;
+
             ConfigureCompactText(_killsText, GetKillTextColor());
             ConfigureCompactText(_deathsText, GetDeathTextColor());
-            SetCompactScoreText(kills, deaths);
+            Color ptsColor = GetPointsTextColor(points);
+            ConfigureCompactText(_pointsText, ptsColor);
+
+            if (_pointsChipBg != null)
+                _pointsChipBg.color = points < 0
+                    ? new Color(0.160f, 0.025f, 0.025f, 0.88f)
+                    : new Color(0.100f, 0.075f, 0.015f, 0.86f);
+            if (_pointsChipAccent != null)
+                _pointsChipAccent.color = ptsColor;
+            if (_pointsChipOutline != null)
+                _pointsChipOutline.color = new Color(ptsColor.r, ptsColor.g, ptsColor.b, 0.72f);
+
+            SetCompactScoreText(kills, deaths, points);
+        }
+
+        private void UpdatePointsToasts()
+        {
+            if (_pointsToastSlots.Count == 0) return;
+            float now = Time.time;
+            int count = _recentLocalPointEvents.Count;
+            int start = ScoreTracker.GetKillFeedWindowStart(count, _pointsToastSlots.Count);
+            for (int i = 0; i < _pointsToastSlots.Count; i++)
+            {
+                var slot = _pointsToastSlots[i];
+                int idx = start + i;
+                if (idx < count)
+                {
+                    var evt = _recentLocalPointEvents[idx];
+                    float age = now - evt.Timestamp;
+                    float alpha = Mathf.Clamp01(1f - Mathf.Max(0f, age - 1.5f) / (PointsToastFadeDuration - 1.5f));
+                    slot.Root.SetActive(alpha > 0.01f);
+                    if (alpha > 0.01f)
+                    {
+                        bool neg = evt.PointsDelta < 0;
+                        Color accent = neg ? UIFactory.DangerColor : UIFactory.GoldColor;
+                        slot.CanvasGroup.alpha = alpha;
+                        slot.Background.color = neg
+                            ? new Color(0.18f, 0.03f, 0.03f, 0.88f)
+                            : new Color(0.02f, 0.08f, 0.05f, 0.88f);
+                        if (slot.AccentBar != null) slot.AccentBar.color = accent;
+                        if (slot.Outline != null) slot.Outline.color = new Color(accent.r, accent.g, accent.b, 0.60f);
+                        string hex = neg ? UIFactory.DangerHex : UIFactory.GoldHex;
+                        slot.Text.text = $"<color={hex}>{ScorePoints.FormatDelta(evt.PointsDelta)} PTS</color>   {evt.Label}";
+                    }
+                }
+                else
+                {
+                    slot.Root.SetActive(false);
+                }
+            }
         }
 
         private void EnsureCompactNativeHud()
@@ -492,10 +734,6 @@ namespace TCAMultiplayer.UI
 
             if (_compactHud == hud && _compactHudParent == parent && _compactPanel.transform.parent == parent)
             {
-                // HideAll (menu suppression / respawn overlay) deactivates the
-                // panel without reparenting it, so this early-return path must
-                // reactivate the chips or the K/D counter stays hidden after
-                // the HUD comes back.
                 if (!_compactPanel.activeSelf)
                     _compactPanel.SetActive(true);
                 return true;
@@ -511,7 +749,7 @@ namespace TCAMultiplayer.UI
             _compactPanel.SetActive(true);
             ConfigureCompactText(_killsText, GetKillTextColor());
             ConfigureCompactText(_deathsText, GetDeathTextColor());
-
+            ConfigureCompactText(_pointsText, GetPointsTextColor(_lastCompactPoints == int.MinValue ? 0 : _lastCompactPoints));
             return true;
         }
 
@@ -521,8 +759,8 @@ namespace TCAMultiplayer.UI
             rect.anchorMin = new Vector2(0.5f, 1f);
             rect.anchorMax = new Vector2(0.5f, 1f);
             rect.pivot = new Vector2(0.5f, 1f);
-            rect.anchoredPosition = new Vector2(0f, -18f);
-            rect.sizeDelta = new Vector2(420f, 34f);
+            rect.anchoredPosition = new Vector2(0f, -16f);
+            rect.sizeDelta = new Vector2(635f, 38f);
         }
 
         private void SetOverlaySorting(bool aboveRespawnScreen)
@@ -558,13 +796,14 @@ namespace TCAMultiplayer.UI
                 var go = new GameObject("MPScoreText", typeof(RectTransform), typeof(TextMeshProUGUI));
                 go.transform.SetParent(parent, false);
                 tmp = go.GetComponent<TextMeshProUGUI>();
+                UIFactory.ApplyNativeFont(tmp, bodyFont: false, bold: false);
             }
 
             var rect = tmp.rectTransform;
             rect.anchorMin = Vector2.zero;
             rect.anchorMax = Vector2.one;
-            rect.offsetMin = Vector2.zero;
-            rect.offsetMax = Vector2.zero;
+            rect.offsetMin = new Vector2(6f, 2f);
+            rect.offsetMax = new Vector2(-6f, -1f);
             return tmp;
         }
 
@@ -575,16 +814,21 @@ namespace TCAMultiplayer.UI
 
             foreach (var fieldName in new[] { "AirspeedMode", "SelectedWeaponText", "GunStaticText", "GunAmmoText" })
             {
-                var field = typeof(GameHUD).GetField(fieldName,
-                    BindingFlags.NonPublic | BindingFlags.Instance);
+                var field = typeof(GameHUD).GetField(fieldName, BindingFlags.NonPublic | BindingFlags.Instance);
                 var tmp = field?.GetValue(hud) as TextMeshProUGUI;
                 if (tmp != null) return tmp;
             }
-
             return null;
         }
 
-        private TextMeshProUGUI CreateHudScoreChip(Transform parent, Color backgroundColor)
+        private TextMeshProUGUI CreateHudScoreChip(
+            Transform parent,
+            Color backgroundColor,
+            Color accentColor,
+            float width,
+            out Image bgImage,
+            out Image topAccent,
+            out Image outlineImg)
         {
             var chip = new GameObject("ScoreChip", typeof(RectTransform), typeof(Image), typeof(LayoutElement));
             chip.transform.SetParent(parent, false);
@@ -592,12 +836,30 @@ namespace TCAMultiplayer.UI
             var image = chip.GetComponent<Image>();
             image.color = backgroundColor;
             image.raycastTarget = false;
+            bgImage = image;
+
+            UIFactory.AddNativeBorder(chip, 0.72f, accentColor);
+            outlineImg = chip.transform.Find("Outline")?.GetComponent<Image>();
+
+            // Crisp 2px top instrument accent bar
+            var bar = new GameObject("TopAccent", typeof(RectTransform), typeof(Image), typeof(LayoutElement));
+            bar.transform.SetParent(chip.transform, false);
+            bar.GetComponent<LayoutElement>().ignoreLayout = true;
+            topAccent = bar.GetComponent<Image>();
+            topAccent.color = accentColor;
+            topAccent.raycastTarget = false;
+            var barRt = bar.GetComponent<RectTransform>();
+            barRt.anchorMin = new Vector2(0f, 1f);
+            barRt.anchorMax = new Vector2(1f, 1f);
+            barRt.pivot = new Vector2(0.5f, 1f);
+            barRt.sizeDelta = new Vector2(0f, 2.5f);
+            barRt.anchoredPosition = Vector2.zero;
 
             var le = chip.GetComponent<LayoutElement>();
-            le.minWidth = 190f;
-            le.preferredWidth = 190f;
-            le.minHeight = 34f;
-            le.preferredHeight = 34f;
+            le.minWidth = width;
+            le.preferredWidth = width;
+            le.minHeight = 38f;
+            le.preferredHeight = 38f;
 
             return CreateNativeHudText(chip.transform);
         }
@@ -605,9 +867,8 @@ namespace TCAMultiplayer.UI
         private void ConfigureCompactText(TextMeshProUGUI text, Color color)
         {
             if (text == null) return;
-
             text.richText = true;
-            text.fontSize = 21f;
+            text.fontSize = 20f;
             text.fontStyle = FontStyles.Normal;
             text.alignment = TextAlignmentOptions.Center;
             text.textWrappingMode = TextWrappingModes.NoWrap;
@@ -616,13 +877,15 @@ namespace TCAMultiplayer.UI
             text.color = color;
         }
 
-        private void SetCompactScoreText(int kills, int deaths)
+        private void SetCompactScoreText(int kills, int deaths, int points)
         {
-            if (_killsText != null)
-                _killsText.text = $"Kills  {kills:00}";
-            if (_deathsText != null)
-                _deathsText.text = $"Deaths  {deaths:00}";
+            if (_killsText != null) _killsText.text = $"KILLS  {kills:00}";
+            if (_deathsText != null) _deathsText.text = $"DEATHS  {deaths:00}";
+            if (_pointsText != null) _pointsText.text = $"POINTS  {points}";
         }
+
+        private static Color GetPointsTextColor(int points)
+            => points < 0 ? UIFactory.DangerColor : UIFactory.GoldColor;
 
         private static Color GetKillTextColor()
         {
@@ -635,14 +898,9 @@ namespace TCAMultiplayer.UI
                     return color;
                 }
             }
-            catch
-            {
-                // HUD may not be initialized during menu/test transitions.
-            }
+            catch { }
 
-            var fallback = UIFactory.AccentColor;
-            fallback.a = 1f;
-            return fallback;
+            return UIFactory.NativeGreen;
         }
 
         private static Color GetDeathTextColor()
@@ -656,20 +914,14 @@ namespace TCAMultiplayer.UI
                     return color;
                 }
             }
-            catch
-            {
-                // HUD may not be initialized during menu/test transitions.
-            }
+            catch { }
 
-            return new Color(1f, 0.25f, 0.2f, 1f);
+            return UIFactory.DangerColor;
         }
 
         private void UpdateKillFeed()
         {
             var feed = _scoreTracker.KillFeed;
-            // The tracker stores oldest→newest and keeps more history than we
-            // display; render the newest window, not feed[0..N-1] (which showed
-            // stale entries once the feed exceeded the visible slot count).
             int start = ScoreTracker.GetKillFeedWindowStart(feed.Count, _killFeedEntries.Count);
             for (int i = 0; i < _killFeedEntries.Count; i++)
             {
@@ -682,11 +934,16 @@ namespace TCAMultiplayer.UI
                     float alpha = Mathf.Clamp01(1f - (age / KillFeedFadeDuration));
                     uiEntry.Root.SetActive(alpha > 0.01f);
                     uiEntry.CanvasGroup.alpha = alpha;
-                    uiEntry.Background.color = new Color(0f, 0f, 0f, 0.52f * alpha);
-                    // Entry text is immutable once added to the feed; rebuild the
-                    // strings (and TMP meshes) only when the feed itself changed.
                     if (_killFeedDirty)
+                    {
                         uiEntry.Text.text = FormatKillFeedLine(data, richText: true);
+                        if (uiEntry.AccentBar != null)
+                        {
+                            uiEntry.AccentBar.color = data.IsPointEvent
+                                ? (data.PointsDelta < 0 ? UIFactory.DangerColor : UIFactory.GoldColor)
+                                : UIFactory.NativeGreen;
+                        }
+                    }
                 }
                 else
                 {
@@ -698,11 +955,40 @@ namespace TCAMultiplayer.UI
 
         private static string FormatKillFeedLine(KillFeedEntry data, bool richText)
         {
+            if (data.IsPointEvent)
+            {
+                if (!richText) return data.Message;
+                string hex = data.PointsDelta < 0 ? UIFactory.DangerHex : UIFactory.GoldHex;
+                return $"<color={hex}>{data.Message}</color>";
+            }
             if (data.IsSystemMessage)
-                return richText ? $"<color={Green}>{data.Message}</color>" : data.Message;
+                return richText ? $"<color={UIFactory.AccentHex}>{data.Message}</color>" : data.Message;
+
+            string ptsSuffix = "";
+            if (data.PointsDelta != 0 && data.VictimPointsDelta != 0)
+            {
+                ptsSuffix = richText
+                    ? $"  <color={UIFactory.GoldHex}>{ScorePoints.FormatDelta(data.PointsDelta)}</color>/<color={UIFactory.AccentHex}>{ScorePoints.FormatDelta(data.VictimPointsDelta)}</color>"
+                    : $" ({ScorePoints.FormatDelta(data.PointsDelta)}/{ScorePoints.FormatDelta(data.VictimPointsDelta)})";
+            }
+            else if (data.PointsDelta != 0)
+            {
+                string hex = data.PointsDelta < 0 ? UIFactory.DangerHex : UIFactory.GoldHex;
+                ptsSuffix = richText
+                    ? $"  <color={hex}>{ScorePoints.FormatDelta(data.PointsDelta)}</color>"
+                    : $" ({ScorePoints.FormatDelta(data.PointsDelta)})";
+            }
+            else if (data.VictimPointsDelta != 0)
+            {
+                string hex = data.VictimPointsDelta < 0 ? UIFactory.DangerHex : UIFactory.AccentHex;
+                ptsSuffix = richText
+                    ? $"  <color={hex}>{ScorePoints.FormatDelta(data.VictimPointsDelta)}</color>"
+                    : $" ({ScorePoints.FormatDelta(data.VictimPointsDelta)})";
+            }
+
             return richText
-                ? $"<color={Green}>{data.KillerName}</color> [{data.WeaponName}] <color={Green}>{data.VictimName}</color>"
-                : $"{data.KillerName} [{data.WeaponName}] {data.VictimName}";
+                ? $"<color={UIFactory.AccentHex}>{data.KillerName}</color> <color={UIFactory.SageHex}>[{data.WeaponName}]</color> <color={UIFactory.LightBodyHex}>{data.VictimName}</color>{ptsSuffix}"
+                : $"{data.KillerName} [{data.WeaponName}] {data.VictimName}{ptsSuffix}";
         }
 
         private void UpdateFullScoreboard()
@@ -714,11 +1000,9 @@ namespace TCAMultiplayer.UI
             }
             bool justShown = !_scoreboardPanel.activeSelf;
             if (justShown) _scoreboardPanel.SetActive(true);
-            // Rebuilding rows every frame while Tab is held was the hot path.
-            // Rebuild on score events, when first shown, and on a slow timer
-            // (names and player joins can change without OnScoresChanged).
             if (!justShown && !_scoresDirty && Time.unscaledTime < _nextScoreboardRefresh)
                 return;
+
             _scoresDirty = false;
             _nextScoreboardRefresh = Time.unscaledTime + ScoreboardRefreshInterval;
             UpdateScoreboardHeader();
@@ -736,13 +1020,15 @@ namespace TCAMultiplayer.UI
                     var rowGo = CreateScoreboardRow(
                         _scoreboardPlayerContainer.transform,
                         FormatPlayerName(s, isLocal),
-                        s.Kills.ToString(), s.Deaths.ToString(),
-                        isHeader: false, isLocal: isLocal);
+                        s.Points.ToString(), s.Kills.ToString(), s.Assists.ToString(), s.Deaths.ToString(),
+                        isHeader: false, isLocal: isLocal, pointsValue: s.Points, rowIndex: i);
                     _scoreboardRows.Add(new ScoreboardRowUI
                     {
                         Root = rowGo,
                         NameText = rowGo.transform.Find("Name")?.GetComponent<TextMeshProUGUI>(),
+                        PointsText = rowGo.transform.Find("Points")?.GetComponent<TextMeshProUGUI>(),
                         KillsText = rowGo.transform.Find("Kills")?.GetComponent<TextMeshProUGUI>(),
+                        AssistsText = rowGo.transform.Find("Assists")?.GetComponent<TextMeshProUGUI>(),
                         DeathsText = rowGo.transform.Find("Deaths")?.GetComponent<TextMeshProUGUI>(),
                         PeerId = s.PeerId
                     });
@@ -755,9 +1041,14 @@ namespace TCAMultiplayer.UI
                     var s = scores[i];
                     var row = _scoreboardRows[i];
                     bool isLocal = s.PeerId == localId;
-                    if (row.NameText != null)
-                        row.NameText.text = FormatPlayerName(s, isLocal);
+                    if (row.NameText != null) row.NameText.text = FormatPlayerName(s, isLocal);
+                    if (row.PointsText != null)
+                    {
+                        row.PointsText.text = s.Points.ToString();
+                        row.PointsText.color = GetPointsTextColor(s.Points);
+                    }
                     if (row.KillsText != null) row.KillsText.text = s.Kills.ToString();
+                    if (row.AssistsText != null) row.AssistsText.text = s.Assists.ToString();
                     if (row.DeathsText != null) row.DeathsText.text = s.Deaths.ToString();
                 }
             }
@@ -765,8 +1056,8 @@ namespace TCAMultiplayer.UI
 
         private void UpdateScoreboardHeader()
         {
-            if (_scoreboardSubtitle != null)
-                _scoreboardSubtitle.text = GetModeLabel();
+            if (_scoreboardModeBadge != null)
+                _scoreboardModeBadge.text = GetModeLabel();
 
             bool showTeams = _session.IsTeamMode || _session.IsCampaignPvE;
             if (_teamSummaryGo != null && _teamSummaryGo.activeSelf != showTeams)
@@ -775,11 +1066,14 @@ namespace TCAMultiplayer.UI
 
             if (_session.IsCampaignPvE)
             {
-                // Co-op: one combined tally reads better than per-team columns.
-                int total = 0;
+                int totalKills = 0;
+                int totalPoints = 0;
                 for (int t = 1; t <= 4; t++)
-                    total += _scoreTracker.GetTeamKills((MultiplayerTeam)t);
-                _teamSummaryText.text = $"TEAM KILLS  <b>{total}</b>";
+                {
+                    totalKills += _scoreTracker.GetTeamKills((MultiplayerTeam)t);
+                    totalPoints += _scoreTracker.GetTeamPoints((MultiplayerTeam)t);
+                }
+                _teamSummaryText.text = $"<color={UIFactory.GoldHex}>TEAM POINTS  <b>{totalPoints}</b></color>     ·     <color={UIFactory.AccentHex}>TEAM KILLS  <b>{totalKills}</b></color>";
                 return;
             }
 
@@ -788,21 +1082,21 @@ namespace TCAMultiplayer.UI
             {
                 var team = (MultiplayerTeam)t;
                 int kills = _scoreTracker.GetTeamKills(team);
-                if (kills == 0 && !TeamHasPlayers(team)) continue;
-                if (sb.Length > 0) sb.Append("      ");
-                sb.Append($"<color={GetTeamColorHex(team)}>TEAM {t}</color>  <b>{kills}</b>");
+                int pts = _scoreTracker.GetTeamPoints(team);
+                if (kills == 0 && pts == 0 && !TeamHasPlayers(team)) continue;
+                if (sb.Length > 0) sb.Append("        ");
+                string ptsHex = pts < 0 ? UIFactory.DangerHex : UIFactory.GoldHex;
+                sb.Append($"<color={GetTeamColorHex(team)}>TEAM {t}</color>  <color={ptsHex}><b>{pts} PTS</b></color> <color={UIFactory.SageHex}>({kills}K)</color>");
             }
             if (sb.Length == 0)
-                sb.Append("TEAM KILLS  <b>0</b>");
+                sb.Append($"<color={UIFactory.GoldHex}>TEAM POINTS  <b>0</b></color>   ·   <color={UIFactory.AccentHex}>TEAM KILLS  <b>0</b></color>");
             _teamSummaryText.text = sb.ToString();
         }
 
         private bool TeamHasPlayers(MultiplayerTeam team)
         {
             foreach (var kvp in _session.Players)
-            {
                 if (kvp.Value.Team == team) return true;
-            }
             return false;
         }
 
@@ -820,23 +1114,21 @@ namespace TCAMultiplayer.UI
         {
             string name = s.PlayerName ?? $"Player_{s.PeerId}";
             if (isLocal)
-                return $"<color={Green}>{name}</color>";
+                return $"<color={UIFactory.AccentHex}>{name}</color>";
             if ((_session.IsTeamMode || _session.IsCampaignPvE) && s.Team != MultiplayerTeam.None)
                 return $"<color={GetTeamColorHex(s.Team)}>{name}</color>";
             return name;
         }
 
-        // Team1/Team2 mirror the native Blue/Red coalition reading; Team3/Team4
-        // are mod-only and get distinct-but-muted hues.
         private static string GetTeamColorHex(MultiplayerTeam team)
         {
             switch (team)
             {
-                case MultiplayerTeam.Team1: return "#40A0FF";
-                case MultiplayerTeam.Team2: return "#FF5045";
-                case MultiplayerTeam.Team3: return "#FFC840";
+                case MultiplayerTeam.Team1: return "#54C8FF";
+                case MultiplayerTeam.Team2: return "#FF5850";
+                case MultiplayerTeam.Team3: return "#FFD040";
                 case MultiplayerTeam.Team4: return "#C080FF";
-                default: return "#FFFFFF";
+                default: return "#D5EBDD";
             }
         }
 
@@ -867,12 +1159,23 @@ namespace TCAMultiplayer.UI
             public TextMeshProUGUI Text;
             public CanvasGroup CanvasGroup;
             public Image Background;
+            public Image AccentBar;
+        }
+
+        private class PointsToastUIEntry
+        {
+            public GameObject Root;
+            public TextMeshProUGUI Text;
+            public CanvasGroup CanvasGroup;
+            public Image Background;
+            public Image AccentBar;
+            public Image Outline;
         }
 
         private class ScoreboardRowUI
         {
             public GameObject Root;
-            public TextMeshProUGUI NameText, KillsText, DeathsText;
+            public TextMeshProUGUI NameText, PointsText, KillsText, AssistsText, DeathsText;
             public ulong PeerId;
         }
     }

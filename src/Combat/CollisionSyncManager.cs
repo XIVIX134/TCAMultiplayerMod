@@ -12,9 +12,9 @@ using UnityEngine;
 namespace TCAMultiplayer.Combat
 {
     /// <summary>
-    /// Host-authority aircraft collision detection and sync for N-player.
-    /// Only the host runs collision checks; results are broadcast to all peers.
-    /// Clients apply damage upon receiving the collision packet.
+    /// Host-authority aircraft collision detection for N-player.
+    /// Only the host runs collision checks and applies the damage natively;
+    /// the world system replicates the resulting canonical damage to all peers.
     /// </summary>
     public class CollisionSyncManager : IDisposable
     {
@@ -27,8 +27,6 @@ namespace TCAMultiplayer.Combat
         private const float RecentCollisionCooldown = 2f; // seconds
 
         private readonly GameSession _session;
-        private readonly ConnectionManager _connection;
-        private readonly PacketRouter _router;
         private readonly RemoteAircraftManager _remoteManager;
         private readonly FloatingOriginService _originService;
         private readonly Func<UniAircraft> _localAircraftProvider;
@@ -43,20 +41,14 @@ namespace TCAMultiplayer.Combat
 
         public CollisionSyncManager(
             GameSession session,
-            ConnectionManager connection,
-            PacketRouter router,
             RemoteAircraftManager remoteManager,
             FloatingOriginService originService,
             Func<UniAircraft> localAircraftProvider = null)
         {
             _session = session ?? throw new ArgumentNullException(nameof(session));
-            _connection = connection ?? throw new ArgumentNullException(nameof(connection));
-            _router = router ?? throw new ArgumentNullException(nameof(router));
             _remoteManager = remoteManager ?? throw new ArgumentNullException(nameof(remoteManager));
             _originService = originService ?? throw new ArgumentNullException(nameof(originService));
             _localAircraftProvider = localAircraftProvider;
-
-            _router.Register(PacketType.AircraftCollision, HandleCollisionRaw);
             Log.Info(Tag, "Initialized");
         }
 
@@ -68,7 +60,8 @@ namespace TCAMultiplayer.Combat
         {
             if (_disposed) return;
             if (!_session.IsHost || !_session.AircraftCollisionsEnabled) return;
-            if (localAircraft == null) return;
+            var phase = _session.StateMachine.CurrentState;
+            if (phase != GameState.InGame && phase != GameState.Respawning && phase != GameState.Spawning) return;
             _localAircraft = localAircraft;
 
             float now = Time.time;
@@ -96,20 +89,20 @@ namespace TCAMultiplayer.Combat
         /// </summary>
         private void CheckCollisions(UniAircraft localAircraft)
         {
-            var localRb = localAircraft.GetComponent<Rigidbody>();
-            if (localRb == null) return;
-
-            Vector3 localPos = localAircraft.transform.position;
-            Vector3 localVel = localRb.velocity;
+            var localRb = localAircraft != null ? localAircraft.GetComponent<Rigidbody>() : null;
+            if (_session.GetLocalPlayer()?.IsAlive != true) localRb = null;
+            Vector3 localPos = localAircraft != null ? localAircraft.transform.position : Vector3.zero;
+            Vector3 localVel = localRb != null ? localRb.velocity : Vector3.zero;
             ulong localId = _session.LocalPeerId;
 
             // Collect all remote peer IDs into a list for indexed iteration
             var peerIds = new List<ulong>(_remoteManager.GetAllPeerIds());
 
             // Check local vs each remote
-            for (int i = 0; i < peerIds.Count; i++)
+            for (int i = 0; localRb != null && i < peerIds.Count; i++)
             {
                 ulong remoteId = peerIds[i];
+                if (_session.GetPlayer(remoteId)?.IsAlive != true) continue;
                 var remoteAircraft = _remoteManager.GetAircraft(remoteId);
                 if (remoteAircraft == null) continue;
 
@@ -124,6 +117,7 @@ namespace TCAMultiplayer.Combat
             // Check remote vs remote pairs
             for (int i = 0; i < peerIds.Count; i++)
             {
+                if (_session.GetPlayer(peerIds[i])?.IsAlive != true) continue;
                 var aircraftA = _remoteManager.GetAircraft(peerIds[i]);
                 if (aircraftA == null) continue;
                 var rbA = aircraftA.GetComponent<Rigidbody>();
@@ -131,6 +125,7 @@ namespace TCAMultiplayer.Combat
 
                 for (int j = i + 1; j < peerIds.Count; j++)
                 {
+                    if (_session.GetPlayer(peerIds[j])?.IsAlive != true) continue;
                     var aircraftB = _remoteManager.GetAircraft(peerIds[j]);
                     if (aircraftB == null) continue;
                     var rbB = aircraftB.GetComponent<Rigidbody>();
@@ -194,33 +189,6 @@ namespace TCAMultiplayer.Combat
             };
 
             Log.Info(Tag, $"Collision: {idA} <-> {idB}, speed={relativeSpeed:F1}m/s, damage={damageA}");
-
-            // Broadcast to all peers
-            byte[] payload = PacketSerializer.SerializeAircraftCollision(packet);
-            byte[] data = PacketSerializer.Serialize(PacketType.AircraftCollision, payload);
-            _connection.BroadcastReliable(data);
-
-            // Apply damage locally on host as well
-            ApplyCollisionDamage(packet);
-        }
-
-        /// <summary>
-        /// Raw packet handler registered with the router.
-        /// Strips the packet type byte and deserializes.
-        /// </summary>
-        private void HandleCollisionRaw(ulong fromPeerId, byte[] data)
-        {
-            if (_disposed) return;
-
-            // Host already applied damage when it sent the packet
-            if (_session.IsHost) return;
-
-            var (_, payload) = PacketSerializer.Deserialize(data);
-            if (payload == null) return;
-
-            var packet = PacketSerializer.DeserializeAircraftCollision(payload);
-            if (packet.PlayerA == 0 && packet.PlayerB == 0) return; // deserialization failed
-
             ApplyCollisionDamage(packet);
         }
 
@@ -255,8 +223,8 @@ namespace TCAMultiplayer.Combat
             }
             else
             {
-                Log.Debug(Tag, $"Skipping collision damage for non-local peer {peerId}");
-                return;
+                var remote = _remoteManager.GetAircraft(peerId);
+                aircraftGo = remote != null ? remote.gameObject : null;
             }
 
             if (aircraftGo == null)
@@ -331,7 +299,6 @@ namespace TCAMultiplayer.Combat
             if (_disposed) return;
             _disposed = true;
 
-            _router.Unregister(PacketType.AircraftCollision, HandleCollisionRaw);
             _localAircraft = null;
             _recentCollisions.Clear();
             Log.Info(Tag, "Disposed");

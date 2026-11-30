@@ -7,6 +7,15 @@ namespace TCAMultiplayer.Tests
     [TestFixture]
     public class RemoteAircraftManagerStateOrderingTests
     {
+        [TestCase(null, null, null)]
+        [TestCase("", " ", null)]
+        [TestCase(null, "AV-8B", "AV-8B")]
+        [TestCase("MiG-29", "AV-8B", "MiG-29")]
+        public void ReplicaIdentity_WaitsForAuthoritativeType(string packet, string roster, string expected)
+        {
+            Assert.AreEqual(expected, RemoteAircraftManager.ResolveAircraftType(packet, roster));
+        }
+
         private static readonly MethodInfo ShouldAcceptSequenceMethod =
             typeof(RemoteAircraftManager).GetMethod(
                 "ShouldAcceptSequence",

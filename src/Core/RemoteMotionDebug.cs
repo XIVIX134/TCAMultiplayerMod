@@ -40,8 +40,6 @@ namespace TCAMultiplayer.Core
             }
         }
 
-        public static string FlagFilePath => ResolveFlagFilePath();
-
         public static void Poll()
         {
             float now = Time.unscaledTime;

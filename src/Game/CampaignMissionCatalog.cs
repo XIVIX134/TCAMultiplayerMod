@@ -59,6 +59,9 @@ namespace TCAMultiplayer.Game
                             continue;
                         }
 
+                        if (IsExcludedFromCoop(campaign.Name, mission.Arena))
+                            continue;
+
                         var arena = GameData.Core?.ArenaMissions?.GetData(mission.Arena);
                         if (arena == null)
                         {
@@ -89,6 +92,13 @@ namespace TCAMultiplayer.Game
             return result;
         }
 
+        // Prelude's "Island Tour" (T01) is won only by "the player" taking off and
+        // landing. The native runtime credits those only to the host's own aircraft,
+        // so clients could never complete it; co-op omits that mission.
+        internal static bool IsExcludedFromCoop(string campaignName, string arenaName)
+            => string.Equals(campaignName, "__C01", StringComparison.Ordinal)
+                && string.Equals(arenaName, "T01", StringComparison.Ordinal);
+
         public CampaignMissionDescriptor GetFirstMission()
         {
             var missions = GetAllUnlockedMissions();
@@ -111,6 +121,8 @@ namespace TCAMultiplayer.Game
                     return null;
 
                 if (!string.Equals(campaignMission.Arena, selection.ArenaMissionName, StringComparison.Ordinal))
+                    return null;
+                if (IsExcludedFromCoop(campaign.Name, campaignMission.Arena))
                     return null;
 
                 var arena = GameData.Core?.ArenaMissions?.GetData(campaignMission.Arena);

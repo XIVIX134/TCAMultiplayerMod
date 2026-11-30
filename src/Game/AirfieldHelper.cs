@@ -3,6 +3,7 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Reflection;
 using UnityEngine;
+using UnityEngine.SceneManagement;
 using TCAMultiplayer.Core;
 
 namespace TCAMultiplayer.Game
@@ -22,7 +23,6 @@ namespace TCAMultiplayer.Game
         private static PropertyInfo _loadedMapProp;
         private static MethodInfo _getAirfieldByNameMethod;
         private static FieldInfo _displayNameField;
-        private static FieldInfo _strategicTargetAirfieldField;
         private static FieldInfo _runwaysField;
         private static FieldInfo _rampSpawnsField;
         private static MethodInfo _getRunwaySpawnMethod;
@@ -34,11 +34,12 @@ namespace TCAMultiplayer.Game
         private static bool _initialized = false;
         
         // Cached airfield data
-        private static Dictionary<string, object> _cachedAirfields = new Dictionary<string, object>();
+        private static Dictionary<string, object> _cachedAirfields = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
         private static string[] _cachedAirfieldNames = new string[0];
-        private static string[] _lastKnownAirfieldNames = new string[0];
         private static float _lastCacheTime = 0f;
-        // Cache duration hardcoded (was NetworkConfig.AIRFIELD_CACHE_DURATION)
+        private static object _cacheMap;
+        private static string _cacheMapName;
+        private static int _sceneRevision, _cacheSceneRevision = -1;
         
         /// <summary>
         /// Initialize reflection
@@ -74,7 +75,6 @@ namespace TCAMultiplayer.Game
                 }
 
                 var strategicTargetType = Type.GetType("Falcon.Game2.Arena2.StrategicTarget2, Assembly-CSharp");
-                _strategicTargetAirfieldField = strategicTargetType?.GetField("Airfield", flags);
                 
                 // GameLogic type
                 _gameLogicType = Type.GetType("Falcon.Game2.GameLogic, Assembly-CSharp");
@@ -106,6 +106,8 @@ namespace TCAMultiplayer.Game
                     Log.Info(Tag, $"[AirfieldHelper] GameMap type found: GetAirfieldByMapName={_getAirfieldByNameMethod != null}");
                 }
                 
+                SceneManager.sceneLoaded += (_, __) => { _sceneRevision++; ClearCache(); };
+                SceneManager.sceneUnloaded += _ => { _sceneRevision++; ClearCache(); };
                 _initialized = true;
             }
             catch (Exception ex)
@@ -122,59 +124,28 @@ namespace TCAMultiplayer.Game
         {
             Initialize();
             
-            // Use cache if recent
+            EnsureCacheScope();
             if (Time.unscaledTime - _lastCacheTime < 5f && _cachedAirfieldNames.Length > 0)
-            {
                 return _cachedAirfieldNames;
-            }
-            
+
             try
             {
                 if (_airfield2Type == null) return new string[0];
-                
-                // Find all Airfield2 objects in scene
                 var airfields = FindAirfieldComponents(includeInactive: true);
-                Log.Info(Tag, $"[AirfieldHelper] Searching for airfields of type {_airfield2Type.Name}... Found: {airfields?.Length ?? 0}");
-                if (airfields == null || airfields.Length == 0)
-                {
-                    _cachedAirfields.Clear();
-                    if (_lastKnownAirfieldNames.Length > 0)
-                    {
-                        _cachedAirfieldNames = (string[])_lastKnownAirfieldNames.Clone();
-                        _lastCacheTime = Time.unscaledTime;
-                        Log.Info(Tag, $"[AirfieldHelper] No live airfields found; using {_cachedAirfieldNames.Length} cached lobby airfields");
-                        return _cachedAirfieldNames;
-                    }
-
-                    var lobbyFallbackNames = GetLobbyAirfieldFallbacks();
-                    if (lobbyFallbackNames.Length > 0)
-                    {
-                        _cachedAirfieldNames = (string[])lobbyFallbackNames.Clone();
-                        _lastKnownAirfieldNames = (string[])lobbyFallbackNames.Clone();
-                        _lastCacheTime = Time.unscaledTime;
-                        Log.Info(Tag, $"[AirfieldHelper] No live airfields found; using {_cachedAirfieldNames.Length} lobby-selected airfield(s)");
-                        return _cachedAirfieldNames;
-                    }
-
-                    Log.Warning(Tag, "[AirfieldHelper] No airfields found in scene");
-                    return new string[0];
-                }
-                
                 var names = new List<string>();
                 _cachedAirfields.Clear();
                 var selectedAirfields = new Dictionary<string, Component>(StringComparer.OrdinalIgnoreCase);
                 int duplicateNameCount = 0;
 
-                foreach (var airfield in airfields)
+                foreach (var airfield in airfields ?? new Component[0])
                 {
-                    string name = GetAirfieldDisplayName(airfield);
+                    string name = GetAirfieldName(airfield);
                     if (string.IsNullOrEmpty(name)) continue;
 
                     if (selectedAirfields.TryGetValue(name, out var existing))
                     {
                         duplicateNameCount++;
-                        // Prefer the newest-loaded scene instance when duplicate airfield names exist.
-                        // This avoids stale spawn points when duplicate map scenes were left loaded.
+                        // Current-map filtering excludes abandoned scenes; placement breaks ties.
                         if (ShouldPreferAirfieldCandidate(existing, airfield))
                         {
                             selectedAirfields[name] = airfield;
@@ -191,17 +162,14 @@ namespace TCAMultiplayer.Game
                     _cachedAirfields[entry.Key] = entry.Value;
                 }
                 
+                names.Sort(StringComparer.Ordinal);
                 _cachedAirfieldNames = names.ToArray();
-                if (_cachedAirfieldNames.Length > 0)
-                {
-                    _lastKnownAirfieldNames = (string[])_cachedAirfieldNames.Clone();
-                }
                 _lastCacheTime = Time.unscaledTime;
                 
                 Log.Info(Tag, $"[AirfieldHelper] Found {_cachedAirfieldNames.Length} airfields");
                 if (duplicateNameCount > 0)
                 {
-                    Log.Warning(Tag, $"[AirfieldHelper] Detected {duplicateNameCount} duplicate airfield object(s); using newest scene instances");
+                    Log.Warning(Tag, $"[AirfieldHelper] Detected {duplicateNameCount} duplicate airfield object(s); using deterministic current-map instances");
                 }
                 
                 return _cachedAirfieldNames;
@@ -240,18 +208,79 @@ namespace TCAMultiplayer.Game
 
         private static Component[] ToComponents(UnityEngine.Object[] objects)
         {
-            if (objects == null || objects.Length == 0)
-                return new Component[0];
-
-            var components = new List<Component>(objects.Length);
-            foreach (var obj in objects)
+            var components = new List<Component>();
+            var loadedMap = GetLoadedMap() as Component;
+            foreach (var obj in objects ?? new UnityEngine.Object[0])
             {
-                if (obj is Component component && component != null)
-                    components.Add(component);
+                if (!(obj is Component component) || component == null) continue;
+                // An abandoned/background map scene must not supply a spawn for the current map.
+                if (loadedMap != null && component.gameObject.scene != loadedMap.gameObject.scene) continue;
+                components.Add(component);
             }
-            return components.ToArray();
+            return OrderAirfields(components, GetAirfieldName, GetHierarchyPath, c => c.transform.position);
         }
-        
+
+        private static object GetLoadedMap()
+        {
+            var logic = GetGameLogicInstance();
+            var map = logic != null ? _loadedMapProp?.GetValue(logic) : null;
+            return IsUnityObjectAlive(map) ? map : null;
+        }
+
+        private static void EnsureCacheScope()
+        {
+            var map = GetLoadedMap();
+            var mapName = map != null
+                ? _gameMapType?.GetField("MapName", BindingFlags.Public | BindingFlags.Instance)?.GetValue(map) as string
+                : null;
+            UpdateCacheScope(map, mapName, _sceneRevision);
+        }
+
+        internal static void UpdateCacheScope(object map, string mapName, int sceneRevision)
+        {
+            if (ReferenceEquals(map, _cacheMap) && string.Equals(mapName, _cacheMapName, StringComparison.Ordinal)
+                && sceneRevision == _cacheSceneRevision) return;
+            ClearCache();
+            _cacheMap = map; _cacheMapName = mapName; _cacheSceneRevision = sceneRevision;
+        }
+
+        private static int CompareAirfieldCandidates(Component left, Component right)
+        {
+            return CompareAirfieldIdentity(GetAirfieldName(left), GetAirfieldName(right),
+                GetHierarchyPath(left), GetHierarchyPath(right), left.transform.position, right.transform.position);
+        }
+
+        internal static T[] OrderAirfields<T>(IEnumerable<T> candidates, Func<T, string> name,
+            Func<T, string> path, Func<T, Vector3> position)
+        {
+            var sorted = new List<T>(candidates);
+            sorted.Sort((left, right) => CompareAirfieldIdentity(name(left), name(right),
+                path(left), path(right), position(left), position(right)));
+            return sorted.ToArray();
+        }
+
+        private static int CompareAirfieldIdentity(string leftName, string rightName,
+            string leftPath, string rightPath, Vector3 left, Vector3 right)
+        {
+            int comparison = string.CompareOrdinal(leftName, rightName);
+            if (comparison != 0) return comparison;
+            // Instance IDs and native enumeration order differ between peers. Use scene placement.
+            comparison = string.CompareOrdinal(leftPath, rightPath);
+            if (comparison != 0) return comparison;
+            comparison = left.x.CompareTo(right.x);
+            if (comparison != 0) return comparison;
+            comparison = left.z.CompareTo(right.z);
+            return comparison != 0 ? comparison : left.y.CompareTo(right.y);
+        }
+
+        private static string GetHierarchyPath(Component component)
+        {
+            string path = component.gameObject.name;
+            for (var parent = component.transform.parent; parent != null; parent = parent.parent)
+                path = parent.name + "/" + path;
+            return path;
+        }
+
         /// <summary>
         /// Get display name from airfield object
         /// </summary>
@@ -281,242 +310,53 @@ namespace TCAMultiplayer.Game
         {
             if (candidate == null) return false;
             if (existing == null) return true;
-
-            try
-            {
-                int existingHandle = existing.gameObject.scene.handle;
-                int candidateHandle = candidate.gameObject.scene.handle;
-                if (candidateHandle != existingHandle)
-                {
-                    return candidateHandle > existingHandle;
-                }
-            }
-            catch
-            {
-                // Ignore and keep existing on comparison failure.
-            }
-
-            return false;
+            return CompareAirfieldCandidates(candidate, existing) < 0;
         }
 
-        private static string[] GetLobbyAirfieldFallbacks()
-        {
-            // Plugin.Instance pattern not available; return empty array
-            return new string[0];
-        }
-        
-        /// <summary>
-        /// Get airfield by name
-        /// </summary>
+        /// <summary>Resolve only the requested airfield. Fallback is an explicit spawn decision.</summary>
         public static object GetAirfield(string name)
         {
             Initialize();
+            EnsureCacheScope();
             if (string.IsNullOrWhiteSpace(name)) return null;
-            
-            // Check cache
-            if (_cachedAirfields.TryGetValue(name, out var cached))
-            {
-                if (IsUnityObjectAlive(cached))
-                {
-                    return cached;
-                }
 
-                _cachedAirfields.Remove(name);
-            }
-            
-            // Refresh cache
             GetAirfieldNames();
-            
-            // Try again
-            if (_cachedAirfields.TryGetValue(name, out cached))
-            {
-                if (IsUnityObjectAlive(cached))
-                {
-                    return cached;
-                }
+            if (_cachedAirfields.TryGetValue(name, out var cached) && IsUnityObjectAlive(cached))
+                return cached;
 
-                _cachedAirfields.Remove(name);
-            }
+            // Sorted native candidates make label/format aliases independent of discovery order.
+            var match = FindNamedAirfield(FindAirfieldComponents(includeInactive: true) ?? new Component[0],
+                name, GetAirfieldName, GetAirfieldDisplayName);
+            if (match != null) _cachedAirfields[name] = match;
+            return match;
+        }
 
-            // Normalize-based cache match (handles variants like "Toramaru Airfield" vs "ToramaruAirfield")
-            string normalizedRequested = NormalizeAirfieldName(name);
-            foreach (var kvp in _cachedAirfields)
-            {
-                if (!IsUnityObjectAlive(kvp.Value)) continue;
-                if (NormalizeAirfieldName(kvp.Key) == normalizedRequested)
-                {
-                    _cachedAirfields[name] = kvp.Value;
-                    return kvp.Value;
-                }
-            }
-
-            // Prefer the native loaded-map registry before any generic scene fallback.
-            // Campaign Arena home bases can use strategic-target names whose attached
-            // Airfield2 is only reliably resolved through GameMap.GetAirfieldByMapName.
-            try
-            {
-                var gameLogic = GetGameLogicInstance();
-                if (gameLogic != null && _loadedMapProp != null && _getAirfieldByNameMethod != null)
-                {
-                    var loadedMap = _loadedMapProp.GetValue(gameLogic);
-                    if (loadedMap != null)
-                    {
-                        var airfield = _getAirfieldByNameMethod.Invoke(loadedMap, new object[] { name });
-                        if (airfield != null)
-                        {
-                            _cachedAirfields[name] = airfield;
-                            var resolvedName = GetAirfieldName(airfield);
-                            if (!string.IsNullOrWhiteSpace(resolvedName))
-                                _cachedAirfields[resolvedName] = airfield;
-                            return airfield;
-                        }
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                Log.Warning(Tag, $"[AirfieldHelper] LoadedMap airfield lookup error: {ex.Message}");
-            }
-
-            // Direct scene scan fallback (independent from GameLogic map reflection).
-            try
-            {
-                var airfields = FindAirfieldComponents(includeInactive: true);
-                if (airfields != null)
-                {
-                    Component firstAlive = null;
-                    foreach (var airfieldComp in airfields)
-                    {
-                        if (airfieldComp == null || airfieldComp.gameObject == null) continue;
-                        if (firstAlive == null) firstAlive = airfieldComp;
-
-                        string displayName = GetAirfieldDisplayName(airfieldComp);
-                        string objectName = airfieldComp.gameObject.name;
-                        bool isMatch =
-                            string.Equals(displayName, name, StringComparison.OrdinalIgnoreCase) ||
-                            string.Equals(objectName, name, StringComparison.OrdinalIgnoreCase) ||
-                            NormalizeAirfieldName(displayName) == normalizedRequested ||
-                            NormalizeAirfieldName(objectName) == normalizedRequested;
-
-                        if (!isMatch) continue;
-
-                        _cachedAirfields[name] = airfieldComp;
-                        if (!string.IsNullOrEmpty(displayName))
-                        {
-                            _cachedAirfields[displayName] = airfieldComp;
-                        }
-                        if (!string.IsNullOrEmpty(objectName))
-                        {
-                            _cachedAirfields[objectName] = airfieldComp;
-                        }
-                        return airfieldComp;
-                    }
-
-                    // As last resort, return first available airfield instead of hard-failing spawn.
-                    if (firstAlive != null)
-                    {
-                        string fallbackName = GetAirfieldDisplayName(firstAlive) ?? firstAlive.gameObject.name;
-                        Log.Warning(Tag, $"[AirfieldHelper] Airfield '{name}' not found, falling back to '{fallbackName}'");
-                        _cachedAirfields[name] = firstAlive;
-                        return firstAlive;
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                Log.Warning(Tag, $"[AirfieldHelper] Direct airfield scan error: {ex.Message}");
-            }
-            
-            // Try via GameLogic.LoadedMap.GetAirfieldByMapName
-            try
-            {
-                var gameLogic = GetGameLogicInstance();
-                if (gameLogic != null && _loadedMapProp != null && _getAirfieldByNameMethod != null)
-                {
-                    var loadedMap = _loadedMapProp.GetValue(gameLogic);
-                    if (loadedMap != null)
-                    {
-                        var airfield = _getAirfieldByNameMethod.Invoke(loadedMap, new object[] { name });
-                        if (airfield != null)
-                        {
-                            _cachedAirfields[name] = airfield;
-                            return airfield;
-                        }
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                Log.Warning(Tag, $"[AirfieldHelper] GetAirfield error: {ex.Message}");
-            }
-            
+        internal static T FindNamedAirfield<T>(IEnumerable<T> orderedCandidates, string requested,
+            Func<T, string> name, Func<T, string> displayName) where T : class
+        {
+            if (string.IsNullOrWhiteSpace(requested)) return null;
+            var candidates = new List<T>(orderedCandidates);
+            foreach (var candidate in candidates)
+                if (string.Equals(name(candidate), requested, StringComparison.OrdinalIgnoreCase)) return candidate;
+            string normalized = NormalizeAirfieldName(requested);
+            if (normalized.Length == 0) return null;
+            foreach (var candidate in candidates)
+                if (NormalizeAirfieldName(name(candidate)) == normalized
+                    || NormalizeAirfieldName(displayName(candidate)) == normalized) return candidate;
             return null;
         }
 
         public static bool TryResolveLoadedAirfieldName(string name, out string resolvedName, out object airfieldObject)
         {
-            Initialize();
-            resolvedName = null;
-            airfieldObject = null;
-            if (string.IsNullOrWhiteSpace(name))
-                return false;
-
-            string normalizedRequested = NormalizeAirfieldName(name);
-
-            try
-            {
-                GetAirfieldNames();
-                foreach (var kvp in _cachedAirfields)
-                {
-                    if (!IsUnityObjectAlive(kvp.Value)) continue;
-                    if (NormalizeAirfieldName(kvp.Key) != normalizedRequested) continue;
-
-                    airfieldObject = kvp.Value;
-                    resolvedName = GetAirfieldName(kvp.Value) ?? kvp.Key;
-                    return !string.IsNullOrWhiteSpace(resolvedName);
-                }
-
-                var airfields = FindAirfieldComponents(includeInactive: true);
-                if (airfields == null)
-                    return false;
-
-                foreach (var airfieldComp in airfields)
-                {
-                    if (airfieldComp == null || airfieldComp.gameObject == null) continue;
-
-                    string displayName = GetAirfieldDisplayName(airfieldComp);
-                    string objectName = airfieldComp.gameObject.name;
-                    bool isMatch =
-                        string.Equals(displayName, name, StringComparison.OrdinalIgnoreCase) ||
-                        string.Equals(objectName, name, StringComparison.OrdinalIgnoreCase) ||
-                        NormalizeAirfieldName(displayName) == normalizedRequested ||
-                        NormalizeAirfieldName(objectName) == normalizedRequested;
-
-                    if (!isMatch) continue;
-
-                    airfieldObject = airfieldComp;
-                    resolvedName = string.IsNullOrWhiteSpace(objectName)
-                        ? displayName
-                        : objectName;
-                    _cachedAirfields[name] = airfieldComp;
-                    if (!string.IsNullOrEmpty(displayName))
-                        _cachedAirfields[displayName] = airfieldComp;
-                    if (!string.IsNullOrEmpty(objectName))
-                        _cachedAirfields[objectName] = airfieldComp;
-                    return !string.IsNullOrWhiteSpace(resolvedName);
-                }
-            }
-            catch (Exception ex)
-            {
-                Log.Warning(Tag, $"[AirfieldHelper] Loaded airfield lookup failed for '{name}': {ex.Message}");
-            }
-
-            return false;
+            airfieldObject = GetAirfield(name);
+            resolvedName = GetAirfieldName(airfieldObject);
+            return airfieldObject != null && !string.IsNullOrWhiteSpace(resolvedName);
         }
 
         public static bool TryGetDeterministicLoadedAirfield(out string resolvedName, out object airfieldObject)
         {
             Initialize();
+            EnsureCacheScope();
             resolvedName = null;
             airfieldObject = null;
 
@@ -533,7 +373,7 @@ namespace TCAMultiplayer.Game
                         candidates.Add(airfield);
                 }
 
-                candidates.Sort((a, b) => string.CompareOrdinal(GetAirfieldName(a), GetAirfieldName(b)));
+                candidates.Sort(CompareAirfieldCandidates);
                 foreach (var airfield in candidates)
                 {
                     string name = GetAirfieldName(airfield);
@@ -563,6 +403,7 @@ namespace TCAMultiplayer.Game
             out Quaternion rotation)
         {
             Initialize();
+            EnsureCacheScope();
             resolvedName = null;
             position = Vector3.zero;
             rotation = Quaternion.identity;
@@ -580,7 +421,7 @@ namespace TCAMultiplayer.Game
                         candidates.Add(airfield);
                 }
 
-                candidates.Sort((a, b) => string.CompareOrdinal(GetAirfieldName(a), GetAirfieldName(b)));
+                candidates.Sort(CompareAirfieldCandidates);
                 foreach (var airfield in candidates)
                 {
                     string name = GetAirfieldName(airfield);
@@ -603,30 +444,6 @@ namespace TCAMultiplayer.Game
             return false;
         }
 
-        public static string ResolveAirfieldNameForStrategicTarget(string targetMapName)
-        {
-            Initialize();
-            if (string.IsNullOrWhiteSpace(targetMapName))
-                return targetMapName;
-
-            try
-            {
-                var targetType = Type.GetType("Falcon.Game2.Arena2.StrategicTarget2, Assembly-CSharp");
-                var targetMapField = targetType?.GetField("AllLoadedTargetsByMapName", BindingFlags.Public | BindingFlags.Static);
-                var targetMap = targetMapField?.GetValue(null) as System.Collections.IDictionary;
-                var target = targetMap != null && targetMap.Contains(targetMapName)
-                    ? targetMap[targetMapName]
-                    : null;
-                var airfield = target != null ? _strategicTargetAirfieldField?.GetValue(target) : null;
-                return GetAirfieldName(airfield) ?? targetMapName;
-            }
-            catch (Exception ex)
-            {
-                Log.Warning(Tag, $"[AirfieldHelper] Failed to resolve airfield for strategic target '{targetMapName}': {ex.Message}");
-                return targetMapName;
-            }
-        }
-
         public static string GetAirfieldName(object airfield)
         {
             if (airfield == null)
@@ -645,7 +462,7 @@ namespace TCAMultiplayer.Game
             return GetAirfieldDisplayName(airfield);
         }
 
-        private static string NormalizeAirfieldName(string value)
+        internal static string NormalizeAirfieldName(string value)
         {
             if (string.IsNullOrWhiteSpace(value)) return string.Empty;
             var chars = new List<char>(value.Length);
@@ -696,16 +513,6 @@ namespace TCAMultiplayer.Game
             return null;
         }
         
-        /// <summary>
-        /// Get spawn position and rotation from airfield
-        /// </summary>
-        public static (Vector3 position, Quaternion rotation) GetSpawnPoint(string airfieldName, Core.LobbySpawnType spawnType)
-        {
-            return TryGetSpawnPoint(airfieldName, spawnType, out var position, out var rotation)
-                ? (position, rotation)
-                : (Vector3.zero, Quaternion.identity);
-        }
-
         public static bool TryGetSpawnPoint(
             string airfieldName,
             Core.LobbySpawnType spawnType,
@@ -737,16 +544,6 @@ namespace TCAMultiplayer.Game
             return TryGetSpawnPoint(airfield, spawnType, spawnSlot, spawnCount, out position, out rotation);
         }
         
-        /// <summary>
-        /// Get spawn position and rotation from airfield object
-        /// </summary>
-        public static (Vector3 position, Quaternion rotation) GetSpawnPoint(object airfield, Core.LobbySpawnType spawnType)
-        {
-            return TryGetSpawnPoint(airfield, spawnType, out var position, out var rotation)
-                ? (position, rotation)
-                : (Vector3.zero, Quaternion.identity);
-        }
-
         public static bool TryGetSpawnPoint(
             object airfield,
             Core.LobbySpawnType spawnType,
@@ -1227,27 +1024,9 @@ namespace TCAMultiplayer.Game
             _cachedAirfields.Clear();
             _cachedAirfieldNames = new string[0];
             _lastCacheTime = 0f;
-        }
-        
-        /// <summary>
-        /// Check if map is loaded
-        /// </summary>
-        public static bool IsMapLoaded()
-        {
-            Initialize();
-            
-            try
-            {
-                var gameLogic = GetGameLogicInstance();
-                if (gameLogic != null && _loadedMapProp != null)
-                {
-                    var loadedMap = _loadedMapProp.GetValue(gameLogic);
-                    return loadedMap != null;
-                }
-            }
-            catch { }
-            
-            return false;
+            _cacheMap = null;
+            _cacheMapName = null;
+            _cacheSceneRevision = -1;
         }
         
         /// <summary>
@@ -1272,8 +1051,8 @@ namespace TCAMultiplayer.Game
                             return mapNameProp.GetValue(loadedMap) as string;
                         }
                         
-                        // Try name field
-                        var nameField = _gameMapType?.GetField("name", BindingFlags.Public | BindingFlags.Instance);
+                        // MapName is a field in the supported native build.
+                        var nameField = _gameMapType?.GetField("MapName", BindingFlags.Public | BindingFlags.Instance);
                         if (nameField != null)
                         {
                             return nameField.GetValue(loadedMap) as string;

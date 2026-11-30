@@ -23,7 +23,6 @@ namespace TCAMultiplayer.Game
         private static FieldInfo _coreMapsField;
         private static FieldInfo _mapsDataField;
         private static FieldInfo _mapNameField;
-        private static FieldInfo _mapDisplayNameField;
         private static FieldInfo _mapSelectableField;
         private static FieldInfo _mapDefaultAirfieldField;
         private static FieldInfo _mapAirfieldsField;
@@ -49,7 +48,6 @@ namespace TCAMultiplayer.Game
                 {
                     _mapDataType = _getByNameMethod.ReturnType;
                     _mapNameField = _mapDataType.GetField("Name", BindingFlags.Public | BindingFlags.Instance | BindingFlags.FlattenHierarchy);
-                    _mapDisplayNameField = _mapDataType.GetField("DisplayName", BindingFlags.Public | BindingFlags.Instance);
                     _mapSelectableField = _mapDataType.GetField("IsSelectable", BindingFlags.Public | BindingFlags.Instance);
                     _mapDefaultAirfieldField = _mapDataType.GetField("DefaultAirfield", BindingFlags.Public | BindingFlags.Instance);
                     _mapAirfieldsField = _mapDataType.GetField("Airfields", BindingFlags.Public | BindingFlags.Instance);
@@ -86,11 +84,11 @@ namespace TCAMultiplayer.Game
             try
             {
                 var result = _getDefaultMapNameMethod?.Invoke(null, null) as string;
-                return string.IsNullOrEmpty(result) ? "ActionIsland" : result;
+                return string.IsNullOrEmpty(result) ? "ActionIsland2" : result;
             }
             catch
             {
-                return "ActionIsland";
+                return "ActionIsland2";
             }
         }
 
@@ -171,6 +169,7 @@ namespace TCAMultiplayer.Game
                 Log.Warning(Tag, $"GetAirfieldNames failed for '{mapName}': {ex.Message}");
             }
 
+            names.Sort(StringComparer.Ordinal);
             return names;
         }
 
@@ -187,18 +186,8 @@ namespace TCAMultiplayer.Game
                 if (!string.IsNullOrEmpty(defaultAirfield))
                     return defaultAirfield;
 
-                var airfields = mapData != null ? _mapAirfieldsField?.GetValue(mapData) : null;
-                if (airfields is System.Collections.IEnumerable enumerable)
-                {
-                    foreach (var airfield in enumerable)
-                    {
-                        var name = _strategicNameField?.GetValue(airfield) as string;
-                        if (!string.IsNullOrEmpty(name))
-                            return name;
-                    }
-                }
-
-                return string.Empty;
+                var names = GetAirfieldNames(mapName);
+                return names.Count > 0 ? names[0] : string.Empty;
             }
             catch
             {
@@ -240,11 +229,37 @@ namespace TCAMultiplayer.Game
 
         public static bool IsAirfieldOnMap(string mapName, string airfieldName)
         {
-            if (string.IsNullOrEmpty(airfieldName)) return false;
-            foreach (var name in GetAirfieldNames(mapName))
+            return TryResolveAirfieldName(mapName, airfieldName, out _);
+        }
+
+        /// <summary>Resolve metadata names and display labels to the map's actual key.</summary>
+        public static bool TryResolveAirfieldName(string mapName, string airfieldName, out string resolvedName)
+        {
+            resolvedName = null;
+            if (string.IsNullOrWhiteSpace(airfieldName)) return false;
+            var names = GetAirfieldNames(mapName);
+            var defaultName = GetDefaultAirfieldName(mapName);
+            if (!string.IsNullOrWhiteSpace(defaultName) && !names.Contains(defaultName))
+                names.Add(defaultName);
+            names.Sort(StringComparer.Ordinal);
+
+            // Prefer a real key before a display label that happens to collide with it.
+            foreach (var name in names)
                 if (string.Equals(name, airfieldName, StringComparison.OrdinalIgnoreCase))
-                    return true;
+                { resolvedName = name; return true; }
+            string normalized = AirfieldHelper.NormalizeAirfieldName(airfieldName);
+            if (normalized.Length == 0) return false;
+            foreach (var name in names)
+                if (AirfieldHelper.NormalizeAirfieldName(name) == normalized
+                    || AirfieldHelper.NormalizeAirfieldName(GetAirfieldDisplayName(mapName, name)) == normalized)
+                { resolvedName = name; return true; }
             return false;
+        }
+
+        public static string ResolveAirfieldSelection(string mapName, string airfieldName)
+        {
+            return TryResolveAirfieldName(mapName, airfieldName, out var resolvedName)
+                ? resolvedName : GetDefaultAirfieldName(mapName);
         }
     }
 }

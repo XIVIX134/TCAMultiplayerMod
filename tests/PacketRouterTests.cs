@@ -7,6 +7,24 @@ namespace TCAMultiplayer.Tests
     public class PacketRouterTests
     {
         [Test]
+        public void Clear_RemovesCachedDispatchAndAllowsFreshRegistration()
+        {
+            var router = new PacketRouter();
+            int oldCalls = 0, newCalls = 0;
+            System.Action<ulong, byte[]> old = (_, __) => oldCalls++;
+            var packet = PacketSerializer.Serialize(PacketType.Chat);
+            router.Register(PacketType.Chat, old);
+            router.Clear();
+            router.Unregister(PacketType.Chat, old);
+            router.Route(1, packet);
+            Assert.AreEqual(0, oldCalls);
+            router.Register(PacketType.Chat, (_, __) => newCalls++);
+            router.Route(1, packet);
+            Assert.AreEqual(0, oldCalls);
+            Assert.AreEqual(1, newCalls);
+        }
+
+        [Test]
         public void Register_AllowsMultipleHandlersForSamePacketType()
         {
             var router = new PacketRouter();

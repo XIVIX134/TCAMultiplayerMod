@@ -15,6 +15,23 @@ namespace TCAMultiplayer.Patches
     {
         private const string ModVersionPrefix = "TCAMP";
 
+        internal static void AdoptExisting()
+        {
+            try
+            {
+                var field = AccessTools.Field(typeof(VersionNumberDisplay), "versionText");
+                foreach (var display in UnityEngine.Object.FindObjectsByType<VersionNumberDisplay>(FindObjectsSortMode.None))
+                {
+                    if (display == null) continue;
+                    StartPostfix(field?.GetValue(display) as Text);
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Warning("MENU", $"Failed adopting existing VersionNumberDisplay: {ex.Message}");
+            }
+        }
+
         [HarmonyPostfix]
         [HarmonyPatch("Start")]
         private static void StartPostfix(Text ___versionText)
@@ -38,7 +55,7 @@ namespace TCAMultiplayer.Patches
                 if (rect != null && rect.sizeDelta.x > 0f && rect.sizeDelta.x < 300f)
                     rect.sizeDelta = new Vector2(300f, rect.sizeDelta.y);
 
-                ___versionText.text = $"{gameVersion.TrimEnd()}  {ModVersionPrefix} {PluginMetadata.Version}";
+                ___versionText.text = $"{gameVersion.TrimEnd()}  {ModVersionPrefix} {PluginMetadata.DisplayVersion}";
                 Log.Info("MENU", $"Injected TCAMP version into native version label: {PluginMetadata.Version}");
             }
             catch (Exception ex)

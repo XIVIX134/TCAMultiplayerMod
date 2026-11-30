@@ -35,6 +35,7 @@ New-Item -ItemType Directory -Path $destinationRoot -Force | Out-Null
 
 $references = @(
     @{ Name = "Assembly-CSharp.dll"; SourceDir = $managedDir },
+    @{ Name = "Assembly-CSharp-firstpass.dll"; SourceDir = $managedDir },
     @{ Name = "Newtonsoft.Json.dll"; SourceDir = $managedDir },
     @{ Name = "UnityEngine.dll"; SourceDir = $managedDir },
     @{ Name = "UnityEngine.CoreModule.dll"; SourceDir = $managedDir },
@@ -55,7 +56,9 @@ $references = @(
     @{ Name = "Rewired_Core.dll"; SourceDir = $managedDir },
     @{ Name = "Facepunch.Steamworks.Win64.dll"; SourceDir = $managedDir },
     @{ Name = "BepInEx.dll"; SourceDir = $bepInExCoreDir },
-    @{ Name = "0Harmony.dll"; SourceDir = $bepInExCoreDir }
+    @{ Name = "0Harmony.dll"; SourceDir = $bepInExCoreDir },
+    @{ Name = "MonoMod.Utils.dll"; SourceDir = $bepInExCoreDir },
+    @{ Name = "MonoMod.RuntimeDetour.dll"; SourceDir = $bepInExCoreDir }
 )
 
 $missing = @()

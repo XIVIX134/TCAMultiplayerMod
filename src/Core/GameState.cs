@@ -30,7 +30,10 @@ namespace TCAMultiplayer.Core
         Respawning,
 
         /// <summary>Transitioning back to lobby.</summary>
-        ReturningToLobby
+        ReturningToLobby,
+
+        /// <summary>Map loaded; applying the host battlefield before entering flight.</summary>
+        CatchingUp
     }
 
     /// <summary>
@@ -108,9 +111,14 @@ namespace TCAMultiplayer.Core
                 },
                 [GameState.Loading] = new HashSet<GameState>
                 {
+                    GameState.CatchingUp,
                     GameState.Spawning,
                     GameState.Disconnected,
                     GameState.ReturningToLobby
+                },
+                [GameState.CatchingUp] = new HashSet<GameState>
+                {
+                    GameState.Spawning, GameState.Respawning, GameState.ReturningToLobby, GameState.Disconnected
                 },
                 [GameState.Spawning] = new HashSet<GameState>
                 {

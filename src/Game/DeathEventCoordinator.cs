@@ -27,6 +27,7 @@ namespace TCAMultiplayer.Game
 
         private Damageable _lastReportedDamageable;
         private UniAircraft _lastReportedAircraft;
+        private UniAircraft _criticalAircraft;
         private ulong _recentRemoteAttackerId;
         private string _recentRemoteWeaponName;
         private float _recentRemoteDamageTime;
@@ -58,8 +59,14 @@ namespace TCAMultiplayer.Game
             if (attackerId == 0 || attackerId == _session.LocalPeerId)
                 return;
 
+            bool keepExisting = IsEnvironmentWeapon(weaponName)
+                && _recentRemoteAttackerId == attackerId
+                && Time.time - _recentRemoteDamageTime <= RecentRemoteDamageCreditWindow
+                && !IsEnvironmentWeapon(_recentRemoteWeaponName);
+
             _recentRemoteAttackerId = attackerId;
-            _recentRemoteWeaponName = string.IsNullOrEmpty(weaponName) ? "Unknown" : weaponName;
+            if (!keepExisting)
+                _recentRemoteWeaponName = string.IsNullOrEmpty(weaponName) ? "Unknown" : weaponName;
             _recentRemoteDamageTime = Time.time;
         }
 
@@ -67,6 +74,7 @@ namespace TCAMultiplayer.Game
         {
             _lastReportedDamageable = null;
             _lastReportedAircraft = null;
+            _criticalAircraft = null;
             _recentRemoteAttackerId = 0;
             _recentRemoteWeaponName = null;
             _recentRemoteDamageTime = 0f;
@@ -115,8 +123,10 @@ namespace TCAMultiplayer.Game
             string nativePhase,
             bool finalDestroyEvent)
         {
+            uint life = _lifeIdProvider();
+            uint match = _session.MatchId;
             await Cysharp.Threading.Tasks.UniTask.Yield();
-            if (_disposed) return;
+            if (_disposed || _lifeIdProvider() != life || _session.MatchId != match) return;
 
             // Unity-alive checks: after FinalDestroyAircraft the reference
             // compares null even though it still works for dedup bookkeeping.
@@ -132,11 +142,47 @@ namespace TCAMultiplayer.Game
                     ReportLocalEjection(aircraft, damageable, nativePhase);
                     break;
                 case AircraftLossKind.Undetermined:
-                    Log.Debug(Tag, $"Critical burn (phase={nativePhase}) — deferring death classification");
+                    Log.Debug(Tag, $"Critical burn (phase={nativePhase}) — deferring death classification and watching for pilot ejection");
+                    if (!ReferenceEquals(_criticalAircraft, aircraft))
+                    {
+                        _criticalAircraft = aircraft;
+                        WatchCriticalBurnForEjection(aircraft, damageable, life, match).Forget();
+                    }
                     break;
                 default:
                     ReportLocalAircraftDeath(aircraft, damageable, damage, nativePhase);
                     break;
+            }
+        }
+
+        /// <summary>
+        /// SpawnManager clears _localAircraft on critical burn, and native
+        /// UniAircraft.EjectPilots() may not re-fire OnAircraftDestroyed once
+        /// the airframe is already burning. Poll ArePilotsEjected on the
+        /// burning airframe so a pilot who punches out during the burn window
+        /// is immediately credited as an ejection (Forced Ejection / Pilot
+        /// Survived) instead of waiting for the empty husk to explode as a death.
+        /// </summary>
+        private async Cysharp.Threading.Tasks.UniTaskVoid WatchCriticalBurnForEjection(
+            UniAircraft aircraft,
+            Damageable damageable,
+            uint life,
+            uint match)
+        {
+            while (!_disposed && _lifeIdProvider() == life && _session.MatchId == match)
+            {
+                if (ReferenceEquals(aircraft, _lastReportedAircraft))
+                    return;
+                if (aircraft == null)
+                    return;
+                if (aircraft.ArePilotsEjected)
+                {
+                    ReportLocalEjection(aircraft, damageable, "critical-eject");
+                    return;
+                }
+                if (aircraft.Damage == null || aircraft.Damage.IsDestroyed)
+                    return;
+                await Cysharp.Threading.Tasks.UniTask.Yield();
             }
         }
 
@@ -262,6 +308,8 @@ namespace TCAMultiplayer.Game
             var localAircraft = _localAircraftProvider();
             if (localAircraft != null)
                 return ReferenceEquals(aircraft, localAircraft);
+            if (_criticalAircraft != null && ReferenceEquals(aircraft, _criticalAircraft))
+                return true;
 
             var player = UniAircraft.Player;
             return player != null && !IsRemoteClone(player) && ReferenceEquals(aircraft, player);
@@ -294,6 +342,7 @@ namespace TCAMultiplayer.Game
         private static bool IsEnvironmentWeapon(string weaponName)
         {
             return string.IsNullOrEmpty(weaponName)
+                || string.Equals(weaponName, "Fire", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(weaponName, "World", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(weaponName, "Ground", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(weaponName, "Water", StringComparison.OrdinalIgnoreCase)
@@ -309,6 +358,7 @@ namespace TCAMultiplayer.Game
             Damageable.OnAnythingDestroyed -= HandleAnythingDestroyed;
             _lastReportedDamageable = null;
             _lastReportedAircraft = null;
+            _criticalAircraft = null;
             Log.Info(Tag, "Disposed");
         }
     }

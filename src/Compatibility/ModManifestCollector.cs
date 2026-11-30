@@ -1,817 +1,391 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
 using TCAMultiplayer.Core;
 using TCAMultiplayer.Protocol;
 
 namespace TCAMultiplayer.Compatibility
 {
-    /// <summary>
-    /// Performs a hash-based Mods-folder compatibility handshake and optional
-    /// Mods-folder sync from host to client.
-    /// </summary>
-    public class ModManifestCollector : IDisposable
+    public sealed class ModSyncContext
     {
-        private const string Tag = "MOD-COMPAT";
-        private const int SyncChunkSize = 960;
-        // Per-frame ceiling on newly-sent chunks (caps microbursts).
-        private const int SyncChunksPerUpdate = 96;
-        // Max unacked mod-sync chunks allowed in flight to a peer. The transfer
-        // only tops this window up as ACKs arrive, so it self-paces to the link's
-        // real capacity (throughput ≈ window / RTT) instead of blasting 32 chunks
-        // every frame regardless of whether the link can carry them. Blasting
-        // flooded the VPN link, inflating RTT via bufferbloat (450→2184 ms) and
-        // triggering a retransmit storm that made a 16 MB sync never finish.
-        // ~768 chunks ≈ 740 KB in flight.
-        private const int SyncInFlightWindow = 768;
-        private const int MaxSyncPackageBytes = ModFileManifest.MaxSyncPackageBytes;
+        public ModContentStore Store;
+        public string Game;
+        public Func<CancellationToken, Task<ModProfileManifest>> Snapshot;
+        public Func<bool> Unchanged = () => true;
+        public Func<bool> Ready = () => true;
+    }
 
+    public sealed class ModManifestCollector : IDisposable
+    {
         private readonly GameSession _session;
         private readonly ConnectionManager _connection;
         private readonly PacketRouter _router;
-        private readonly Dictionary<ulong, ModFileManifest> _clientManifests =
-            new Dictionary<ulong, ModFileManifest>();
-        private readonly Dictionary<uint, IncomingTransfer> _incomingTransfers =
-            new Dictionary<uint, IncomingTransfer>();
-        private readonly Dictionary<ulong, OutgoingTransfer> _outgoingTransfers =
-            new Dictionary<ulong, OutgoingTransfer>();
-        private readonly List<ulong> _finishedPeers = new List<ulong>();
-        private bool _disposed;
-        private uint _nextTransferId = 1;
-        private ModFileManifest _hostManifestForPrompt;
-        private string _hostManifestHashForPrompt;
-
-        // Client-side verification recovery: after we send our manifest we wait
-        // for the host's verdict. If that verdict is lost (e.g. during a VPN
-        // dropout) the client otherwise sits on the lobby forever. While
-        // awaiting, re-send the manifest periodically — the host re-processes it
-        // idempotently and re-sends the verdict, so verification self-heals.
-        private bool _awaitingVerdict;
-        private float _verdictWaitElapsed;
-        private const float VerdictRetryInterval = 10f;
-
-        /// <summary>When false, skip mod file comparison and immediately accept all peers.</summary>
-        public bool ModCheckingEnabled { get; set; } = true;
-
+        private readonly ModSyncContext _context;
+        private readonly CancellationTokenSource _lifetime = new CancellationTokenSource();
+        private CancellationTokenSource _download;
+        private readonly string _client = Guid.NewGuid().ToString("N"), _offer = Guid.NewGuid().ToString("N");
+        private readonly Dictionary<ulong, ModSyncMessage> _hellos = new Dictionary<ulong, ModSyncMessage>();
+        private readonly Dictionary<ulong, HostTransfer> _hosts = new Dictionary<ulong, HostTransfer>();
+        private Task<ModProfileManifest> _snapshot;
+        private Task<ModMismatchInfo> _reviewing;
+        private Task<ModSyncMessage> _largeOffer;
+        private ModSyncMessage _reviewOffer;
+        private ModProfileManifest _local;
+        private ModSyncMessage _remote;
+        private string _operation;
+        private string _cacheLease;
+        private Task<Queue<Range>> _planning;
+        private Task<string> _building;
+        private Queue<Range> _ranges;
+        private readonly Dictionary<string, PendingRange> _pending = new Dictionary<string, PendingRange>();
+        private bool _disposed, _invalid, _helloWanted, _begun;
+        private float _clock, _lastHello = -10, _lastBegin, _beginDeadline;
+        private long _received, _total;
+        public static bool RestartRequired { get; internal set; }
+        public bool IsSyncInProgress { get; private set; }
+        public string PreparedProfile { get; private set; }
+        public ModMismatchInfo CurrentReview { get; private set; }
+        public long ContentBytesSent { get; private set; }
+        public long ContentBytesReceived { get; private set; }
+        public string Status { get; private set; }
         public event Action OnCompatibilityAccepted;
         public event Action<ModMismatchInfo> OnCompatibilityMismatch;
         public event Action<string> OnSyncStatus;
-        /// <summary>Typed transfer progress: (chunks received, chunk count).</summary>
-        public event Action<int, int> OnSyncProgress;
+        public event Action<long, long> OnSyncProgress;
         public event Action OnCompatibilityStateChanged;
 
-        // Drop a stalled incoming transfer after this long without a chunk so an
-        // abandoned sync can't park up to 128 MB of partial chunks forever.
-        private const float IncomingTransferTimeoutSeconds = 30f;
-        private float _lastIncomingPurgeTime;
-
-        public ModManifestCollector(
-            GameSession session,
-            ConnectionManager connection,
-            PacketRouter router)
+        public ModManifestCollector(GameSession session, ConnectionManager connection, PacketRouter router, ModSyncContext context = null)
         {
-            _session = session ?? throw new ArgumentNullException(nameof(session));
-            _connection = connection ?? throw new ArgumentNullException(nameof(connection));
-            _router = router ?? throw new ArgumentNullException(nameof(router));
-
-            _router.Register(PacketType.ModManifest, HandleManifestRaw);
-            _router.Register(PacketType.ModCompatibilityResult, HandleCompatibilityResultRaw);
-            _router.Register(PacketType.ModSyncRequest, HandleSyncRequestRaw);
-            _router.Register(PacketType.ModSyncChunk, HandleSyncChunkRaw);
-
-            _session.OnPlayerJoined += OnPlayerJoined;
-
-            // Session creation runs on the main thread well before the first
-            // handshake Collect() (client: connected + peer id assigned;
-            // host: first client manifest arrives). Start warming the per-file
-            // hash cache now so that Collect() is stat-only instead of a
-            // ~1.4 s whole-Mods-folder SHA-256 pass on the main thread.
-            ModFileManifest.BeginHashCachePrewarm();
-
-            Log.Info(Tag, "Initialized");
+            _session = session; _connection = connection; _router = router;
+            _context = context ?? new ModSyncContext { Store = ModProfileRuntime.Store, Game = ModProfileRuntime.GameKey,
+                Snapshot = ModProfileRuntime.SnapshotAsync, Ready = () => ModProfileRuntime.LoadComplete,
+                Unchanged = () => ModProfileRuntime.LoadComplete && !ModProfileRuntime.ContentChanged && string.IsNullOrEmpty(ModProfileRuntime.Error) };
+            _router.Register(PacketType.ModManifest, OnControl); _router.Register(PacketType.ModCompatibilityResult, OnControl);
+            _router.Register(PacketType.ModSyncRequest, OnControl); _router.Register(PacketType.ModSyncChunk, OnChunk);
+            SetVerified(_session.LocalPeerId, false);
+            if (_context.Ready()) StartSnapshot();
+            Status = "Checking loaded game mods...";
+        }
+        private void StartSnapshot()
+        {
+            try { _snapshot = _context.Snapshot(_lifetime.Token).ContinueWith(task => {
+                var profile = task.GetAwaiter().GetResult(); profile.Validate(_context.Game); _ = profile.Hash; _ = profile.ContentHash; return profile;
+            }, _lifetime.Token, TaskContinuationOptions.None, TaskScheduler.Default); }
+            catch (Exception ex) { _snapshot = Task.FromException<ModProfileManifest>(ex); }
         }
 
-        // Unity-free clock for transfer staleness (the class stays testable
-        // without UnityEngine.Time).
-        private float _clockSeconds;
-
-        public void Update(float deltaTime)
+        public void SendManifest() { _helloWanted = true; if (_local != null) SendHello(); }
+        private void SendHello()
         {
-            if (_disposed)
-                return;
+            if (_disposed || _invalid || _local == null || _session.SessionId == 0 || _session.LocalPeerId == 0) return;
+            if (_session.IsHost) { foreach (var hello in _hellos.ToArray()) Reply(hello.Key, hello.Value); return; }
+            var message = Message("hello"); message.Content = _local.ContentHash; message.Loaded = _context.Unchanged();
+            Send(1, PacketType.ModManifest, message); _lastHello = _clock;
+        }
+        private ModSyncMessage Message(string kind) => new ModSyncMessage { Kind = kind, Client = _client,
+            Session = _session.SessionId, Wire = _connection.Config.ModVersion, Offer = _remote?.Offer, Plan = _remote?.Plan, Operation = _operation };
+        private void Send(ulong peer, PacketType type, ModSyncMessage message) => _connection.SendReliable(peer, ModSyncProtocol.Encode(type, message));
 
-            _clockSeconds += deltaTime;
-
-            // Client: nudge the host until a verdict arrives (self-heals a verdict
-            // dropped during a link blip, which otherwise strands us in the lobby).
-            if (!_session.IsHost)
+        private void OnControl(ulong from, byte[] data)
+        {
+            if (_disposed) return;
+            if (_invalid)
             {
-                if (_awaitingVerdict)
-                {
-                    _verdictWaitElapsed += deltaTime;
-                    if (_verdictWaitElapsed >= VerdictRetryInterval)
+                if (_session.IsHost && data != null && data.Length <= 8192)
+                    try
                     {
-                        _verdictWaitElapsed = 0f;
-                        Log.Info(Tag, "No mod compatibility verdict yet — re-sending manifest");
-                        SendManifest();
+                        var hello = ModSyncProtocol.Decode(data);
+                        if (hello.Kind == "hello" && hello.Session == _session.SessionId && hello.Wire == _connection.Config.ModVersion && _session.GetPlayer(from) != null)
+                            Send(from, PacketType.ModCompatibilityResult, new ModSyncMessage { Kind = "error", Client = hello.Client,
+                                Session = _session.SessionId, Wire = _connection.Config.ModVersion, Offer = _offer, Error = Status });
                     }
+                    catch (Exception) { }
+                return;
+            }
+            if (data?.Length > 8192)
+            {
+                if (_session.IsHost || from != 1 || data.Length > ModProfileManifest.MaxManifestBytes + 8192 || _largeOffer != null) return;
+                var owned = (byte[])data.Clone(); var game = _context.Game;
+                _largeOffer = Task.Run(() => { var parsed = ModSyncProtocol.Decode(owned); parsed.Profile?.Validate(game); _ = parsed.Profile?.Hash; return parsed; }, _lifetime.Token);
+                return;
+            }
+            try { HandleControl(from, ModSyncProtocol.Decode(data), false); }
+            catch (Exception ex) { SetStatus("Rejected mod-sync message: " + ex.Message); }
+        }
+        private void HandleControl(ulong from, ModSyncMessage message, bool profileValidated)
+        {
+            try
+            {
+                if (message.Session != _session.SessionId || message.Wire != _connection.Config.ModVersion) return;
+                if (_session.IsHost)
+                {
+                    if (from == _session.LocalPeerId || _session.GetPlayer(from) == null) return;
+                    if (message.Kind == "hello") { _hellos[from] = message; if (_local != null) Reply(from, message); return; }
+                    HostRequest(from, message); return;
                 }
-                PurgeStalledIncomingTransfers();
-                return;
+                if (from != 1 || message.Client != _client) return;
+                switch (message.Kind)
+                {
+                    case "accepted":
+                        if (_local != null && _context.Unchanged() && message.Content == _local.ContentHash)
+                        { CancelSync(); _remote = message; _helloWanted = false; SetVerified(_session.LocalPeerId, true); OnCompatibilityAccepted?.Invoke(); SetStatus("Loaded game mods verified."); }
+                        break;
+                    case "offer":
+                        if (!Guid.TryParseExact(message.Offer, "N", out _) || message.Profile == null) return;
+                        if (message.Profile.Game != _context.Game) throw new InvalidDataException("Host uses another game build.");
+                        // Large frames were validated off the main thread. A small frame can
+                        // still expand into a large profile, so its size cannot skip validation.
+                        if (!profileValidated) message.Profile.Validate(_context.Game);
+                        if (message.Plan != message.Profile.Hash) throw new InvalidDataException("Host mod list identity mismatch.");
+                        if (IsSyncInProgress && _remote?.Offer == message.Offer && _remote?.Plan == message.Plan) return;
+                        CancelSync(); _remote = message; _helloWanted = false;
+                        CurrentReview = Review(message.Profile); CurrentReview.CanSync = false; CurrentReview.ReviewPending = true;
+                        CurrentReview.Reason += "\nChecking cached files and download size...";
+                        OnCompatibilityMismatch?.Invoke(CurrentReview);
+                        _reviewOffer = message; var profile = message.Profile;
+                        _reviewing = Task.Run(() => {
+                            var review = Review(profile); var seen = new HashSet<string>();
+                            foreach (var file in profile.Files) if (seen.Add(file.Sha256))
+                                foreach (int chunk in _context.Store.MissingChunks(file, _lifetime.Token)) review.DownloadBytes += ModContentStore.ChunkLength(file, chunk);
+                            review.Reason += "\nDownload needed: " + FormatBytes(review.DownloadBytes) + ".";
+                            return review;
+                        }, _lifetime.Token); break;
+                    case "begin-ack":
+                        if (Matches(message) && IsSyncInProgress) _begun = true; break;
+                    case "error":
+                        if ((_remote == null || message.Offer == _remote.Offer) && (message.Operation == null || message.Operation == _operation)) Fail(message.Error ?? "Host could not provide these mods."); break;
+                }
             }
-
-            if (_outgoingTransfers.Count == 0)
-                return;
-
-            _finishedPeers.Clear();
-            foreach (var kvp in _outgoingTransfers)
-            {
-                SendOutgoingSyncBatch(kvp.Key, kvp.Value);
-                if (kvp.Value.IsComplete)
-                    _finishedPeers.Add(kvp.Key);
-            }
-
-            foreach (ulong peerId in _finishedPeers)
-            {
-                _outgoingTransfers.Remove(peerId);
-            }
+            catch (Exception ex) { SetStatus("Rejected mod-sync message: " + ex.Message); }
         }
 
-        public void SendManifest()
+        private void Reply(ulong peer, ModSyncMessage hello)
         {
-            var manifest = ModFileManifest.Collect();
-            var packet = new ModManifestPacket
+            if (_local == null || !_context.Unchanged()) return;
+            bool compatible = hello.Loaded && hello.Content == _local.ContentHash;
+            SetVerified(peer, compatible);
+            var reply = new ModSyncMessage { Kind = compatible ? "accepted" : "offer", Session = _session.SessionId,
+                Client = hello.Client, Offer = _offer, Plan = _local.Hash, Content = _local.ContentHash,
+                Wire = _connection.Config.ModVersion, Profile = compatible ? null : _local };
+            Send(peer, PacketType.ModCompatibilityResult, reply);
+        }
+        private void HostRequest(ulong peer, ModSyncMessage message)
+        {
+            if (_local == null || !_hellos.TryGetValue(peer, out var hello) || hello.Client != message.Client
+                || message.Offer != _offer || message.Plan != _local.Hash || !Guid.TryParseExact(message.Operation, "N", out _)) return;
+            if (message.Kind == "begin")
             {
-                PeerId = _session.LocalPeerId,
-                ManifestData = manifest.Serialize(),
-                ModVersion = PluginMetadata.Version
-            };
-
-            var payload = PacketSerializer.SerializeModManifest(packet);
-            var frame = PacketSerializer.Serialize(PacketType.ModManifest, payload);
-            _connection.BroadcastReliable(frame);
-            Log.Info(Tag, $"Sent Mods manifest: files={manifest.Files.Count}, hash={manifest.ManifestHash.Substring(0, 16)}");
-
-            // Clients wait for a verdict; arm the retry timer (hosts don't wait).
-            if (!_session.IsHost)
-            {
-                _awaitingVerdict = true;
-                _verdictWaitElapsed = 0f;
+                if (!_hosts.TryGetValue(peer, out var transfer) || transfer.Operation != message.Operation)
+                    _hosts[peer] = transfer = new HostTransfer { Operation = message.Operation };
+                transfer.LastActivity = _clock;
+                SetSyncing(peer, true); message.Kind = "begin-ack"; Send(peer, PacketType.ModCompatibilityResult, message); return;
             }
+            if (!_hosts.TryGetValue(peer, out var host) || host.Operation != message.Operation) return;
+            host.LastActivity = _clock;
+            if (message.Kind == "cancel" || message.Kind == "complete") { _hosts.Remove(peer); SetSyncing(peer, false); return; }
+            if (message.Kind != "range" || host.Queue.Count >= 4) return;
+            var files = _local.Files.ToArray();
+            if (message.File < 0 || message.File >= files.Length || message.Chunk < 0 || message.Chunk >= files[message.File].Chunks.Count) return;
+            string key = message.File + ":" + message.Chunk;
+            if (host.Current?.File == message.File && host.Current.Chunk == message.Chunk || host.Queue.Any(m => m.File == message.File && m.Chunk == message.Chunk)) return;
+            host.Queue.Enqueue(message);
         }
 
         public void RequestSyncFromHost()
         {
-            if (_session.IsHost)
-                return;
-            if (_hostManifestForPrompt == null || string.IsNullOrWhiteSpace(_hostManifestHashForPrompt))
+            if (_disposed || _invalid || _session.IsHost || _remote?.Profile == null || IsSyncInProgress || CurrentReview?.CanSync != true || _reviewing != null) return;
+            CancelSync(); IsSyncInProgress = true; _operation = Guid.NewGuid().ToString("N");
+            _download = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token); var token = _download.Token;
+            var profile = _remote.Profile; _received = _total = 0;
+            _planning = Task.Run(() =>
             {
-                OnSyncStatus?.Invoke("No host mod manifest available to sync");
-                return;
+                _context.Store.Preflight(profile); _context.Store.SaveManifest(profile);
+                token.ThrowIfCancellationRequested();
+                string transferLease = ModActivationJournal.Lease(_context.Store.Root, profile.Hash);
+                token.Register(() => { try { File.Delete(transferLease); } catch (IOException) { } });
+                token.ThrowIfCancellationRequested();
+                var ranges = new Queue<Range>(); var files = profile.Files.ToArray(); var seen = new HashSet<string>();
+                for (int i = 0; i < files.Length; i++) if (seen.Add(files[i].Sha256))
+                    foreach (int chunk in _context.Store.MissingChunks(files[i], token)) ranges.Enqueue(new Range { File = i, Chunk = chunk });
+                return ranges;
+            }, token);
+            SetStatus("Checking cached content and disk space. Your normal mods are unchanged.");
+        }
+        public void CancelSync()
+        {
+            if (IsSyncInProgress && _remote != null && _operation != null && !_session.IsHost)
+                Send(1, PacketType.ModSyncRequest, Message("cancel"));
+            _download?.Cancel(); _download?.Dispose(); _download = null; IsSyncInProgress = false; _operation = null;
+            _planning = null; _building = null; _ranges = null; _pending.Clear(); _begun = false;
+            PreparedProfile = null; RestartRequired = false;
+        }
+        private bool Matches(ModSyncMessage message) => message.Session == _session.SessionId && message.Client == _client
+            && message.Offer == _remote?.Offer && message.Operation == _operation;
+        private void OnChunk(ulong from, byte[] data)
+        {
+            if (_disposed || _session.IsHost || from != 1 || !IsSyncInProgress || !_begun) return;
+            try
+            {
+                var chunk = ModSyncProtocol.ReadChunk(data);
+                if (!Matches(chunk.Scope)) return;
+                string key = chunk.Scope.File + ":" + chunk.Scope.Chunk;
+                if (!_pending.TryGetValue(key, out var pending) || pending.Write != null) return;
+                var file = _remote.Profile.Files.ElementAt(pending.Range.File); var token = _download.Token;
+                pending.Write = Task.Run(() => _context.Store.StoreChunk(file, pending.Range.Chunk, chunk.Data, token), token);
+                pending.Bytes = chunk.Data.Length; ContentBytesReceived += chunk.Data.Length;
             }
-
-            var packet = new ModSyncRequestPacket
-            {
-                PeerId = _session.LocalPeerId,
-                HostManifestHash = _hostManifestHashForPrompt
-            };
-            var payload = PacketSerializer.SerializeModSyncRequest(packet);
-            var frame = PacketSerializer.Serialize(PacketType.ModSyncRequest, payload);
-            _connection.BroadcastReliable(frame);
-            OnSyncStatus?.Invoke("Requesting mod sync from host...");
-            Log.Info(Tag, $"Requested mod sync for host manifest {_hostManifestHashForPrompt.Substring(0, 16)}");
+            catch (Exception ex) { Fail("Mod download rejected: " + ex.Message); }
         }
 
-        // ── Auto-verification (mod checking disabled) ──────────────────
-
-        /// <summary>
-        /// When the host has mod checking disabled, mark every new player as
-        /// verified immediately without waiting for their manifest packet.
-        /// Eliminates the timing window where HasUnverifiedPeers could return
-        /// true between the player joining and HandleManifestReceived running.
-        /// </summary>
-        private void OnPlayerJoined(PlayerInfo player)
+        public void Update(float deltaTime)
         {
-            if (_disposed || !_session.IsHost || ModCheckingEnabled)
-                return;
-
-            player.IsModsVerified = true;
-            Log.Info(Tag, $"Player {player.PeerId} auto-verified (mod checking disabled)");
-        }
-
-        private void HandleManifestRaw(ulong fromPeerId, byte[] data)
-        {
-            if (_disposed) return;
-            var (_, payload) = PacketSerializer.Deserialize(data);
-            if (payload == null)
+            if (_disposed || float.IsNaN(deltaTime) || float.IsInfinity(deltaTime) || deltaTime < 0) return;
+            _clock += deltaTime;
+            if (_snapshot == null && _local == null && !_invalid && _context.Ready()) StartSnapshot();
+            if (_local != null && !_context.Unchanged() && !_invalid)
             {
-                Log.Warning(Tag, $"Null ModManifest payload from peer {fromPeerId}");
-                return;
+                _invalid = true; CancelSync(); foreach (var player in _session.Players.Values) SetVerified(player.PeerId, false);
+                if (_session.IsHost) foreach (var hello in _hellos)
+                    Send(hello.Key, PacketType.ModCompatibilityResult, new ModSyncMessage { Kind = "error", Client = hello.Value.Client,
+                        Session = _session.SessionId, Wire = _connection.Config.ModVersion, Offer = _offer,
+                        Error = "The host's loaded mods changed. Rejoin after the host restarts; verified downloads are retained." });
+                _hosts.Clear(); SetStatus("Loaded mods changed. Restart before continuing multiplayer."); return;
             }
-
-            var packet = PacketSerializer.DeserializeModManifest(payload);
-            HandleManifestReceived(fromPeerId, packet);
-        }
-
-        private void HandleManifestReceived(ulong fromPeerId, ModManifestPacket packet)
-        {
-            if (!_session.IsHost)
+            if (_snapshot?.IsCompleted == true)
             {
-                Log.Warning(Tag, "Non-host received manifest packet, ignoring");
-                return;
-            }
-
-            string clientVersion = packet.ModVersion ?? "";
-            string hostVersion = PluginMetadata.Version;
-            bool versionMatches = string.Equals(hostVersion, clientVersion, StringComparison.Ordinal);
-
-            ModFileManifest clientManifest = null;
-            ModFileManifest hostManifest = null;
-            ModFileManifest.ModManifestDiff diff = null;
-            string reason = "";
-
-            bool isCompatible;
-
-            if (ModCheckingEnabled)
-            {
+                var task = _snapshot; _snapshot = null;
                 try
                 {
-                    clientManifest = ModFileManifest.Deserialize(packet.ManifestData);
-                    hostManifest = ModFileManifest.Collect();
-                    diff = clientManifest.CompareTo(hostManifest);
+                    _local = task.GetAwaiter().GetResult();
+                    _context.Store.SaveManifest(_local);
+                    _cacheLease = ModActivationJournal.Lease(_context.Store.Root, _local.Hash);
+                    SetVerified(_session.LocalPeerId, _session.IsHost && _context.Unchanged());
+                    if (_helloWanted || _session.IsHost) SendHello();
+                    SetStatus("Loaded game mod inventory ready.");
                 }
-                catch (Exception ex)
-                {
-                    reason = $"Invalid client mod manifest: {ex.Message}";
-                }
-
-                isCompatible = versionMatches && diff != null && diff.IsCompatible;
-                if (!versionMatches)
-                {
-                    string shownClientVersion = string.IsNullOrWhiteSpace(clientVersion) ? "unknown/old build" : clientVersion;
-                    reason = $"TCAMP version mismatch - host {hostVersion}, client {shownClientVersion}";
-                }
-                else if (!isCompatible && string.IsNullOrEmpty(reason))
-                {
-                    reason = $"Mod files mismatch ({diff.ToSummary()}). Sync or match the host Mods folder.";
-                }
-
-                if (clientManifest != null)
-                    _clientManifests[fromPeerId] = clientManifest;
+                catch (Exception ex) { _invalid = true; SetStatus("Game mods could not be verified: " + ex.Message); }
             }
-            else
+            if (_invalid) return;
+            if (_largeOffer?.IsCompleted == true)
             {
-                isCompatible = versionMatches;
-                if (!versionMatches)
-                {
-                    string shownClientVersion = string.IsNullOrWhiteSpace(clientVersion) ? "unknown/old build" : clientVersion;
-                    reason = $"TCAMP version mismatch - host {hostVersion}, client {shownClientVersion}";
-                }
-                Log.Info(Tag, $"Mod checking disabled — peer {fromPeerId} accepted without manifest comparison");
+                var task = _largeOffer; _largeOffer = null;
+                try { HandleControl(1, task.GetAwaiter().GetResult(), true); }
+                catch (Exception ex) { SetStatus("Rejected mod list: " + ex.Message); }
             }
-
-            var player = _session.GetPlayer(fromPeerId);
-            if (player != null)
+            if (_reviewing?.IsCompleted == true)
             {
-                player.IsModsVerified = isCompatible;
-                player.IsModSyncing = false;
-                OnCompatibilityStateChanged?.Invoke();
+                var task = _reviewing; _reviewing = null;
+                if (_reviewOffer == _remote)
+                    try { CurrentReview = task.GetAwaiter().GetResult(); OnCompatibilityMismatch?.Invoke(CurrentReview); }
+                    catch (Exception ex) { CurrentReview.CanSync = false; CurrentReview.Reason = "Could not inspect cached mods: " + ex.Message; OnCompatibilityMismatch?.Invoke(CurrentReview); }
             }
-
-            if (isCompatible)
-            {
-                Log.Info(Tag, $"Peer {fromPeerId} Mods manifest accepted");
-            }
-            else
-            {
-                Log.Warning(Tag, $"Peer {fromPeerId} Mods manifest rejected: {reason}");
-                if (diff != null)
-                {
-                    if (diff.Missing.Count > 0)
-                        Log.Info(Tag, $"  missing on client: {string.Join(", ", diff.Missing.Take(8).Select(f => f.Path))}");
-                    if (diff.Changed.Count > 0)
-                        Log.Info(Tag, $"  changed vs host: {string.Join(", ", diff.Changed.Take(8).Select(f => f.Path))}");
-                }
-            }
-
-            var result = new ModCompatibilityResultPacket
-            {
-                PeerId = fromPeerId,
-                IsCompatible = isCompatible,
-                RejectionReason = reason,
-                HostModVersion = hostVersion,
-                HostManifestData = isCompatible ? null : hostManifest?.Serialize()
-            };
-
-            var resultPayload = PacketSerializer.SerializeModCompatibilityResult(result);
-            var resultFrame = PacketSerializer.Serialize(PacketType.ModCompatibilityResult, resultPayload);
-            _connection.SendReliable(fromPeerId, resultFrame);
+            if (_session.IsHost) { UpdateHostTransfers(); return; }
+            if (_helloWanted && _local != null && _clock - _lastHello >= 10) SendHello();
+            if (!IsSyncInProgress) return;
+            try { UpdateDownload(); } catch (Exception ex) { Fail(ex.Message); }
         }
-
-        private void HandleCompatibilityResultRaw(ulong fromPeerId, byte[] data)
+        private void UpdateHostTransfers()
         {
-            if (_disposed) return;
-            var (_, payload) = PacketSerializer.Deserialize(data);
-            if (payload == null)
+            foreach (var item in _hosts.ToArray())
             {
-                Log.Warning(Tag, $"Null ModCompatibilityResult payload from peer {fromPeerId}");
-                return;
-            }
-
-            var packet = PacketSerializer.DeserializeModCompatibilityResult(payload);
-            HandleCompatibilityResult(packet);
-        }
-
-        private void HandleCompatibilityResult(ModCompatibilityResultPacket packet)
-        {
-            // Got a verdict (accept or mismatch) — stop nudging the host.
-            _awaitingVerdict = false;
-
-            bool isCompatible = packet.IsCompatible;
-            string reason = packet.RejectionReason ?? "";
-            string hostVersion = packet.HostModVersion ?? "";
-            if (isCompatible && !string.Equals(hostVersion, PluginMetadata.Version, StringComparison.Ordinal))
-            {
-                string shownHostVersion = string.IsNullOrWhiteSpace(hostVersion) ? "unknown/old build" : hostVersion;
-                isCompatible = false;
-                reason = $"TCAMP version mismatch - host {shownHostVersion}, client {PluginMetadata.Version}";
-            }
-
-            if (isCompatible)
-            {
-                Log.Info(Tag, "Mods compatible with host");
-                OnCompatibilityAccepted?.Invoke();
-                return;
-            }
-
-            ModFileManifest hostManifest = null;
-            ModFileManifest.ModManifestDiff diff = null;
-            try
-            {
-                if (packet.HostManifestData != null && packet.HostManifestData.Length > 0)
+                var host = item.Value;
+                if (_clock - host.LastActivity > 45) { _hosts.Remove(item.Key); SetSyncing(item.Key, false); continue; }
+                if (host.Read?.IsCompleted == true && _connection.GetReliablePendingCount(item.Key) < 128)
                 {
-                    hostManifest = ModFileManifest.Deserialize(packet.HostManifestData);
-                    diff = ModFileManifest.Collect().CompareTo(hostManifest);
-                    _hostManifestForPrompt = hostManifest;
-                    _hostManifestHashForPrompt = hostManifest.ManifestHash;
+                    try { var bytes = host.Read.GetAwaiter().GetResult(); _connection.SendReliable(item.Key, ModSyncProtocol.Chunk(host.Current, bytes)); ContentBytesSent += bytes.Length; }
+                    catch (Exception ex) { host.Current.Kind = "error"; host.Current.Error = ex.Message; Send(item.Key, PacketType.ModCompatibilityResult, host.Current); _hosts.Remove(item.Key); SetSyncing(item.Key, false); }
+                    host.Read = null; host.Current = null;
                 }
-            }
-            catch (Exception ex)
-            {
-                Log.Warning(Tag, $"Could not parse host manifest for sync prompt: {ex.Message}");
-            }
-
-            Log.Warning(Tag, $"Mod incompatible: {reason}");
-            OnCompatibilityMismatch?.Invoke(new ModMismatchInfo
-            {
-                Reason = reason,
-                HostManifest = hostManifest,
-                Diff = diff,
-                CanSync = hostManifest != null && diff != null && diff.Unsyncable.Count == 0,
-                HostManifestHash = _hostManifestHashForPrompt
-            });
-        }
-
-        private void HandleSyncRequestRaw(ulong fromPeerId, byte[] data)
-        {
-            if (_disposed || !_session.IsHost)
-                return;
-
-            var (_, payload) = PacketSerializer.Deserialize(data);
-            if (payload == null)
-                return;
-
-            var packet = PacketSerializer.DeserializeModSyncRequest(payload);
-            if (packet.PeerId != fromPeerId)
-            {
-                Log.Warning(Tag, $"Rejected ModSyncRequest from peer {fromPeerId} for peer {packet.PeerId}");
-                return;
-            }
-
-            var player = _session.GetPlayer(fromPeerId);
-            if (player != null)
-            {
-                player.IsModSyncing = true;
-                OnCompatibilityStateChanged?.Invoke();
-            }
-
-            if (!_clientManifests.TryGetValue(fromPeerId, out var clientManifest))
-            {
-                Log.Warning(Tag, $"Peer {fromPeerId} requested sync before sending a manifest");
-                if (player != null)
+                if (host.Read == null && host.Queue.Count > 0 && _connection.GetReliablePendingCount(item.Key) < 128)
                 {
-                    player.IsModSyncing = false;
-                    OnCompatibilityStateChanged?.Invoke();
-                }
-                return;
-            }
-
-            try
-            {
-                var hostManifest = ModFileManifest.Collect();
-                if (!string.Equals(hostManifest.ManifestHash, packet.HostManifestHash, StringComparison.Ordinal))
-                {
-                    Log.Warning(Tag, $"Peer {fromPeerId} requested stale host manifest {packet.HostManifestHash}");
-                    SendRejectedResult(fromPeerId, "Host mods changed. Try joining again.", hostManifest);
-                    if (player != null)
-                    {
-                        player.IsModSyncing = false;
-                        OnCompatibilityStateChanged?.Invoke();
-                    }
-                    return;
-                }
-
-                var diff = clientManifest.CompareTo(hostManifest);
-                if (diff.Unsyncable.Count > 0)
-                {
-                    SendRejectedResult(fromPeerId,
-                        $"Mod files mismatch ({diff.ToSummary()}). Remove blocked files manually, then sync again.",
-                        hostManifest);
-                    if (player != null)
-                    {
-                        player.IsModSyncing = false;
-                        OnCompatibilityStateChanged?.Invoke();
-                    }
-                    return;
-                }
-
-                byte[] package = hostManifest.BuildSyncPackage(clientManifest);
-                SendSyncPackage(fromPeerId, package);
-                OnSyncStatus?.Invoke($"Sending mod sync to peer {fromPeerId}...");
-            }
-            catch (Exception ex)
-            {
-                Log.Warning(Tag, $"Failed to build sync package for peer {fromPeerId}: {ex.Message}");
-                SendRejectedResult(fromPeerId, $"Mod sync failed on host: {ex.Message}", ModFileManifest.Collect());
-                if (player != null)
-                {
-                    player.IsModSyncing = false;
-                    OnCompatibilityStateChanged?.Invoke();
+                    host.Current = host.Queue.Dequeue(); var request = host.Current;
+                    var file = _local.Files.ElementAt(request.File);
+                    host.Read = Task.Run(() => _context.Store.ReadChunk(file, request.Chunk), _lifetime.Token);
                 }
             }
         }
-
-        private void SendRejectedResult(ulong peerId, string reason, ModFileManifest hostManifest)
+        private void UpdateDownload()
         {
-            var result = new ModCompatibilityResultPacket
+            if (_planning?.IsCompleted == true)
             {
-                PeerId = peerId,
-                IsCompatible = false,
-                RejectionReason = reason,
-                HostModVersion = PluginMetadata.Version,
-                HostManifestData = hostManifest?.Serialize()
-            };
-            var payload = PacketSerializer.SerializeModCompatibilityResult(result);
-            _connection.SendReliable(peerId, PacketSerializer.Serialize(PacketType.ModCompatibilityResult, payload));
-        }
-
-        private void SendSyncPackage(ulong peerId, byte[] package)
-        {
-            if (package == null || package.Length == 0)
-                throw new InvalidOperationException("Empty sync package");
-            if (package.Length > MaxSyncPackageBytes)
-                throw new InvalidOperationException("Sync package is too large");
-
-            uint transferId = _nextTransferId++;
-            if (_nextTransferId == 0)
-                _nextTransferId = 1;
-
-            var transfer = new OutgoingTransfer(transferId, package, SyncChunkSize);
-            _outgoingTransfers[peerId] = transfer;
-            SendOutgoingSyncBatch(peerId, transfer);
-            Log.Info(Tag, $"Queued sync package to peer {peerId}: {package.Length} bytes in {transfer.ChunkCount} chunks");
-        }
-
-        private void SendOutgoingSyncBatch(ulong peerId, OutgoingTransfer transfer)
-        {
-            if (transfer == null || transfer.IsComplete)
-                return;
-
-            // Flow control: only top the in-flight window up, never exceed it.
-            // GetReliablePendingCount covers ALL reliable packets to this peer, so
-            // gameplay/lobby traffic keeps priority and the sync fills only the
-            // slack — it can no longer monopolize the reliable channel or flood
-            // the link. When the window is full we skip this frame and retry next.
-            int inFlight = _connection.GetReliablePendingCount(peerId);
-            int budget = Math.Min(SyncChunksPerUpdate, SyncInFlightWindow - inFlight);
-            if (budget <= 0)
-                return;
-
-            int sent = 0;
-            while (sent < budget && !transfer.IsComplete)
-            {
-                int index = transfer.NextChunkIndex;
-                int offset = index * transfer.ChunkSize;
-                int length = Math.Min(transfer.ChunkSize, transfer.Package.Length - offset);
-                var chunk = new byte[length];
-                Buffer.BlockCopy(transfer.Package, offset, chunk, 0, length);
-
-                var packet = new ModSyncChunkPacket
-                {
-                    PeerId = peerId,
-                    TransferId = transfer.TransferId,
-                    ChunkIndex = index,
-                    ChunkCount = transfer.ChunkCount,
-                    TotalBytes = transfer.Package.Length,
-                    ChunkData = chunk
-                };
-                var payload = PacketSerializer.SerializeModSyncChunk(packet);
-                var frame = PacketSerializer.Serialize(PacketType.ModSyncChunk, payload);
-                _connection.SendReliable(peerId, frame);
-                transfer.NextChunkIndex++;
-                sent++;
+                var task = _planning; _planning = null; _ranges = task.GetAwaiter().GetResult();
+                var files = _remote.Profile.Files.ToArray(); _total = _ranges.Sum(r => (long)ModContentStore.ChunkLength(files[r.File], r.Chunk));
+                CurrentReview.DownloadBytes = _total;
+                if (_ranges.Count != 0) { Send(1, PacketType.ModSyncRequest, Message("begin")); _lastBegin = _clock; _beginDeadline = _clock + 30; }
+                SetStatus(_ranges.Count == 0 ? "All required files are cached. Preparing the lobby setup..." : "Downloading only missing game-mod content...");
             }
-
-            if (transfer.IsComplete)
+            if (_ranges == null) return;
+            if (!_begun && _ranges.Count > 0)
+            { if (_clock > _beginDeadline) throw new IOException("The host did not accept the transfer. Rejoin to resume cached progress."); if (_clock - _lastBegin > 5) { Send(1, PacketType.ModSyncRequest, Message("begin")); _lastBegin = _clock; } return; }
+            foreach (var entry in _pending.ToArray())
             {
-                Log.Info(Tag, $"Sent sync package to peer {peerId}: {transfer.Package.Length} bytes in {transfer.ChunkCount} chunks");
+                var pending = entry.Value;
+                if (pending.Write?.IsCompleted == true)
+                { pending.Write.GetAwaiter().GetResult(); _received += pending.Bytes; _pending.Remove(entry.Key); OnSyncProgress?.Invoke(_received, _total); }
+                else if (pending.Write == null && _clock - pending.SentAt > 10)
+                { if (++pending.Attempts > 3) throw new IOException("Download stalled. Retry to resume verified progress."); Request(pending); }
+            }
+            while (_pending.Count < 4 && _ranges.Count > 0)
+            {
+                var pending = new PendingRange { Range = _ranges.Dequeue() }; _pending[pending.Range.File + ":" + pending.Range.Chunk] = pending; Request(pending);
+            }
+            if (_ranges.Count == 0 && _pending.Count == 0 && _building == null)
+            {
+                var token = _download.Token; var profile = _remote.Profile;
+                _building = Task.Run(() => _context.Store.BuildProfile(profile, token), token); SetStatus("Verifying the complete lobby setup...");
+            }
+            if (_building?.IsCompleted == true)
+            {
+                _building.GetAwaiter().GetResult(); _building = null;
+                Send(1, PacketType.ModSyncRequest, Message("complete"));
+                PreparedProfile = _remote.Profile.Hash; RestartRequired = true; IsSyncInProgress = false;
+                SetStatus("Lobby mods prepared. Restart and rejoin to load them. Your normal setup is preserved.");
             }
         }
-
-        private void HandleSyncChunkRaw(ulong fromPeerId, byte[] data)
+        private void Request(PendingRange pending)
+        { var message = Message("range"); message.File = pending.Range.File; message.Chunk = pending.Range.Chunk; Send(1, PacketType.ModSyncRequest, message); pending.SentAt = _clock; }
+        private void Fail(string reason)
         {
-            if (_disposed || _session.IsHost)
-                return;
-            if (fromPeerId != 1)
-            {
-                Log.Warning(Tag, $"Rejected ModSyncChunk from non-host peer {fromPeerId}");
-                return;
-            }
-
-            var (_, payload) = PacketSerializer.Deserialize(data);
-            if (payload == null)
-                return;
-
-            var packet = PacketSerializer.DeserializeModSyncChunk(payload);
-            if (packet.PeerId != _session.LocalPeerId)
-            {
-                Log.Warning(Tag, $"Rejected ModSyncChunk for peer {packet.PeerId}");
-                return;
-            }
-            if (packet.TotalBytes <= 0 || packet.TotalBytes > MaxSyncPackageBytes
-                || packet.ChunkCount <= 0 || packet.ChunkIndex < 0 || packet.ChunkIndex >= packet.ChunkCount
-                || packet.ChunkData == null)
-            {
-                Log.Warning(Tag, "Rejected malformed ModSyncChunk");
-                return;
-            }
-
-            // Both ends use the same fixed chunk size, so the chunk count and
-            // every chunk's length are fully determined by TotalBytes — reject
-            // anything inconsistent instead of allocating for it.
-            int expectedChunks = (packet.TotalBytes + SyncChunkSize - 1) / SyncChunkSize;
-            int expectedLength = packet.ChunkIndex == packet.ChunkCount - 1
-                ? packet.TotalBytes - (packet.ChunkCount - 1) * SyncChunkSize
-                : SyncChunkSize;
-            if (packet.ChunkCount != expectedChunks || packet.ChunkData.Length != expectedLength)
-            {
-                Log.Warning(Tag, $"Rejected inconsistent ModSyncChunk {packet.ChunkIndex}/{packet.ChunkCount} ({packet.ChunkData.Length} bytes)");
-                return;
-            }
-
-            if (!_incomingTransfers.TryGetValue(packet.TransferId, out var transfer))
-            {
-                // The host sends one transfer at a time; a new id supersedes any
-                // partial older transfer (e.g. from a re-requested sync).
-                if (_incomingTransfers.Count > 0)
-                {
-                    Log.Info(Tag, $"Dropping {_incomingTransfers.Count} superseded mod sync transfer(s)");
-                    _incomingTransfers.Clear();
-                }
-                transfer = new IncomingTransfer(packet.TransferId, packet.ChunkCount, packet.TotalBytes);
-                _incomingTransfers[packet.TransferId] = transfer;
-            }
-
-            if (!transfer.TryAdd(packet.ChunkIndex, packet.ChunkData))
-                return;
-
-            transfer.LastActivitySeconds = _clockSeconds;
-            if (transfer.ShouldReportProgress())
-                OnSyncProgress?.Invoke(transfer.ReceivedCount, transfer.ChunkCount);
-            if (!transfer.IsComplete)
-                return;
-
-            _incomingTransfers.Remove(packet.TransferId);
-            byte[] package = transfer.Assemble();
-            var result = ModFileManifest.ApplySyncPackage(package, _hostManifestHashForPrompt);
-            if (!result.Success)
-            {
-                Log.Warning(Tag, $"Mod sync apply failed: {result.Message}");
-                OnCompatibilityMismatch?.Invoke(new ModMismatchInfo
-                {
-                    Reason = "Mod sync failed: " + result.Message,
-                    HostManifest = _hostManifestForPrompt,
-                    Diff = _hostManifestForPrompt != null ? ModFileManifest.Collect().CompareTo(_hostManifestForPrompt) : null,
-                    CanSync = _hostManifestForPrompt != null,
-                    HostManifestHash = _hostManifestHashForPrompt
-                });
-                return;
-            }
-
-            Log.Info(Tag, result.Message);
-            var reloadResult = ReloadGameDataAfterSync();
-            if (!reloadResult.Success)
-            {
-                Log.Warning(Tag, $"Game data reload after mod sync failed: {reloadResult.Message}");
-                OnSyncStatus?.Invoke(result.Message + ". Restart required: " + reloadResult.Message);
-                return;
-            }
-
-            Log.Info(Tag, reloadResult.Message);
-            OnSyncStatus?.Invoke(result.Message + ". Game data reloaded. Rechecking with host...");
-            SendManifest();
+            CancelSync(); _helloWanted = false; SetVerified(_session.LocalPeerId, false); SetStatus(reason);
+            if (_remote?.Profile != null) { CurrentReview = Review(_remote.Profile); CurrentReview.Reason = reason + "\n" + CurrentReview.Reason; OnCompatibilityMismatch?.Invoke(CurrentReview); }
+            else { CurrentReview = new ModMismatchInfo { Reason = reason, CanSync = false }; OnCompatibilityMismatch?.Invoke(CurrentReview); }
         }
-
-        /// <summary>Remove per-peer manifest and outgoing transfer state when a peer disconnects.</summary>
-        public void CleanupPeer(ulong peerId)
+        private ModMismatchInfo Review(ModProfileManifest host)
         {
-            _clientManifests.Remove(peerId);
-            _outgoingTransfers.Remove(peerId);
+            string names = string.Join("\n", host.Mods.Select(m => "• " + SafeText(m.Name) + (string.IsNullOrEmpty(m.Version) ? "" : " · " + SafeText(m.Version)) + " — " + SafeText(m.Source)));
+            var extras = _local?.Mods.Where(m => !host.Mods.Any(h => h.Id == m.Id)).Select(m => SafeText(m.Name)).ToArray() ?? Array.Empty<string>();
+            string reason = (host.Mods.Count == 0 ? "This lobby uses no additional game mods." : "Required lobby mods, in load order:\n" + names)
+                + (extras.Length > 0 ? "\nInactive only in this lobby: " + string.Join(", ", extras) : "")
+                + "\nYour personal mods, Workshop files, settings and plugins stay untouched. Loaded content changes require a restart.";
+            return new ModMismatchInfo { Reason = reason, CanSync = true, HostManifestHash = host.Hash, Profile = host };
         }
-
-        private void PurgeStalledIncomingTransfers()
-        {
-            if (_incomingTransfers.Count == 0)
-                return;
-            if (_clockSeconds - _lastIncomingPurgeTime < 5f)
-                return;
-            _lastIncomingPurgeTime = _clockSeconds;
-
-            List<uint> stale = null;
-            foreach (var kvp in _incomingTransfers)
-            {
-                if (_clockSeconds - kvp.Value.LastActivitySeconds > IncomingTransferTimeoutSeconds)
-                    (stale ?? (stale = new List<uint>())).Add(kvp.Key);
-            }
-            if (stale == null)
-                return;
-
-            foreach (uint transferId in stale)
-                _incomingTransfers.Remove(transferId);
-            Log.Warning(Tag, $"Dropped {stale.Count} stalled mod sync transfer(s)");
-            OnSyncStatus?.Invoke("Mod sync stalled — transfer dropped. Sync again to retry.");
-        }
-
-        private static SyncReloadResult ReloadGameDataAfterSync()
-        {
-            try
-            {
-                Falcon.GameData.LoadAllGameData(forceReload: true);
-                Falcon.GameDataLoadouts.RefreshLoadoutDictionaries();
-                return SyncReloadResult.Ok("Game data reloaded after mod sync");
-            }
-            catch (Exception ex)
-            {
-                return SyncReloadResult.Failed(ex.Message);
-            }
-        }
-
+        private static string SafeText(string value) => (value ?? "").Replace("<", "‹").Replace(">", "›");
+        public static string FormatBytes(long value) => value >= 1024L * 1024 * 1024 ? (value / (1024d * 1024 * 1024)).ToString("0.0") + " GiB"
+            : value >= 1024 * 1024 ? (value / (1024d * 1024)).ToString("0.0") + " MiB" : (value / 1024d).ToString("0.0") + " KiB";
+        private void SetVerified(ulong peer, bool value) { var player = _session.GetPlayer(peer); if (player != null) { player.IsModsVerified = value; if (value) player.IsModSyncing = false; } OnCompatibilityStateChanged?.Invoke(); }
+        private void SetSyncing(ulong peer, bool value) { var player = _session.GetPlayer(peer); if (player != null) player.IsModSyncing = value; OnCompatibilityStateChanged?.Invoke(); }
+        private void SetStatus(string value) { value = SafeText(value); if (value.Length > 2048) value = value.Substring(0, 2048); Status = value; Log.Info("MOD-SYNC", value); OnSyncStatus?.Invoke(value); }
+        public void CleanupPeer(ulong peerId) { _hellos.Remove(peerId); _hosts.Remove(peerId); }
         public void Dispose()
         {
-            if (_disposed) return;
-            _disposed = true;
-
-            _router.Unregister(PacketType.ModManifest, HandleManifestRaw);
-            _router.Unregister(PacketType.ModCompatibilityResult, HandleCompatibilityResultRaw);
-            _router.Unregister(PacketType.ModSyncRequest, HandleSyncRequestRaw);
-            _router.Unregister(PacketType.ModSyncChunk, HandleSyncChunkRaw);
-            _session.OnPlayerJoined -= OnPlayerJoined;
-            _outgoingTransfers.Clear();
-            _incomingTransfers.Clear();
-            OnCompatibilityAccepted = null;
-            OnCompatibilityMismatch = null;
-            OnSyncStatus = null;
-            OnSyncProgress = null;
-            OnCompatibilityStateChanged = null;
-            Log.Info(Tag, "Disposed");
+            if (_disposed) return; CancelSync(); _disposed = true; _lifetime.Cancel(); _hosts.Clear();
+            if (_cacheLease != null) { try { System.IO.File.Delete(_cacheLease); } catch (IOException) { } }
+            _router.Unregister(PacketType.ModManifest, OnControl); _router.Unregister(PacketType.ModCompatibilityResult, OnControl);
+            _router.Unregister(PacketType.ModSyncRequest, OnControl); _router.Unregister(PacketType.ModSyncChunk, OnChunk);
         }
-
         public sealed class ModMismatchInfo
         {
-            public string Reason;
-            public ModFileManifest HostManifest;
-            public ModFileManifest.ModManifestDiff Diff;
+            public string Reason, HostManifestHash;
             public bool CanSync;
-            public string HostManifestHash;
-
-            public string Summary
-            {
-                get
-                {
-                    if (Diff == null)
-                        return Reason ?? "Mod files mismatch";
-                    return $"{Reason} ({Diff.ToSummary()})";
-                }
-            }
+            public bool ReviewPending;
+            public long DownloadBytes;
+            public ModProfileManifest Profile;
         }
-
-        private sealed class IncomingTransfer
-        {
-            private readonly byte[][] _chunks;
-            private int _receivedCount;
-            private int _lastReportedCount;
-
-            public IncomingTransfer(uint transferId, int chunkCount, int totalBytes)
-            {
-                TransferId = transferId;
-                ChunkCount = chunkCount;
-                TotalBytes = totalBytes;
-                _chunks = new byte[chunkCount][];
-            }
-
-            public uint TransferId { get; }
-            public int ChunkCount { get; }
-            public int TotalBytes { get; }
-            public int ReceivedCount => _receivedCount;
-            public bool IsComplete => _receivedCount == ChunkCount;
-            /// <summary>Collector clock time of the last accepted chunk (staleness purge).</summary>
-            public float LastActivitySeconds;
-
-            public bool ShouldReportProgress()
-            {
-                if (_receivedCount == _lastReportedCount)
-                    return false;
-
-                int reportStep = Math.Max(1, ChunkCount / 100);
-                if (_receivedCount == 1 || IsComplete || _receivedCount - _lastReportedCount >= reportStep)
-                {
-                    _lastReportedCount = _receivedCount;
-                    return true;
-                }
-
-                return false;
-            }
-
-            public bool TryAdd(int index, byte[] data)
-            {
-                if (index < 0 || index >= ChunkCount || data == null)
-                    return false;
-                if (_chunks[index] != null)
-                    return false;
-                _chunks[index] = data;
-                _receivedCount++;
-                return true;
-            }
-
-            public byte[] Assemble()
-            {
-                var result = new byte[TotalBytes];
-                int offset = 0;
-                for (int i = 0; i < _chunks.Length; i++)
-                {
-                    var chunk = _chunks[i];
-                    if (chunk == null)
-                        throw new InvalidOperationException("Sync transfer is incomplete");
-                    if (offset + chunk.Length > result.Length)
-                        throw new InvalidOperationException("Sync transfer overflow");
-
-                    Buffer.BlockCopy(chunk, 0, result, offset, chunk.Length);
-                    offset += chunk.Length;
-                }
-
-                if (offset != result.Length)
-                    throw new InvalidOperationException("Sync transfer size mismatch");
-
-                return result;
-            }
-        }
-
-        private sealed class OutgoingTransfer
-        {
-            public OutgoingTransfer(uint transferId, byte[] package, int chunkSize)
-            {
-                TransferId = transferId;
-                Package = package ?? throw new ArgumentNullException(nameof(package));
-                ChunkSize = chunkSize;
-                ChunkCount = (package.Length + chunkSize - 1) / chunkSize;
-            }
-
-            public uint TransferId { get; }
-            public byte[] Package { get; }
-            public int ChunkSize { get; }
-            public int ChunkCount { get; }
-            public int NextChunkIndex { get; set; }
-            public bool IsComplete => NextChunkIndex >= ChunkCount;
-        }
-
-        private struct SyncReloadResult
-        {
-            public bool Success;
-            public string Message;
-
-            public static SyncReloadResult Ok(string message)
-            {
-                return new SyncReloadResult { Success = true, Message = message };
-            }
-
-            public static SyncReloadResult Failed(string message)
-            {
-                return new SyncReloadResult
-                {
-                    Success = false,
-                    Message = string.IsNullOrWhiteSpace(message) ? "unknown reload error" : message
-                };
-            }
-        }
+        private sealed class Range { internal int File, Chunk; }
+        private sealed class PendingRange { internal Range Range; internal float SentAt; internal int Attempts, Bytes; internal Task Write; }
+        private sealed class HostTransfer { internal string Operation; internal float LastActivity; internal Queue<ModSyncMessage> Queue = new Queue<ModSyncMessage>(); internal ModSyncMessage Current; internal Task<byte[]> Read; }
     }
 }

@@ -12,10 +12,16 @@ namespace TCAMultiplayer.Core
     {
         private readonly object _lock = new object();
         private readonly Dictionary<ulong, PlayerInfo> _players = new Dictionary<ulong, PlayerInfo>();
+        // A roster can observe a respawn life before its permission arrives.
+        // These are unconsumed permissions, never another source of life IDs.
+        private readonly Dictionary<ulong, (ulong Session, uint Match, uint Life)> _observedRespawnGrants =
+            new Dictionary<ulong, (ulong, uint, uint)>();
         private bool _disposed;
 
         /// <summary>State machine governing the session lifecycle.</summary>
         public GameStateMachine StateMachine { get; }
+        public ulong SessionId { get; internal set; }
+        public uint MatchId { get; internal set; }
 
         /// <summary>Whether the local peer is the host of this session.</summary>
         public bool IsHost { get; }
@@ -36,11 +42,15 @@ namespace TCAMultiplayer.Core
         }
 
         // ── Lobby settings ──────────────────────────────────────────────
-        public string MapName { get; set; } = "ActionIsland";
+        public string MapName { get; set; } = "ActionIsland2";
         public string HostName { get; set; } = "Host";
         public LobbySpawnType SpawnType { get; set; } = LobbySpawnType.Runway;
         public TimeOfDaySetting TimeOfDay { get; set; } = TimeOfDaySetting.Morning;
         public bool AircraftCollisionsEnabled { get; set; } = true;
+        public bool AllowMidSessionJoin { get; set; } = true;
+        public bool IsReturningPlayer { get; internal set; }
+        public bool RestoreAircraftOnJoin { get; internal set; }
+        public string JoinProgress { get; internal set; } = "";
         // Campaign PvE always allows aircraft/loadout selection — the briefing
         // menu's LOADOUT button shows the full aircraft list, so forcing mission
         // defaults is obsolete. The setter is a no-op so every existing call
@@ -78,6 +88,12 @@ namespace TCAMultiplayer.Core
         public GameSession(bool isHost)
         {
             IsHost = isHost;
+            if (isHost)
+            {
+                var bytes = new byte[8];
+                using (var random = System.Security.Cryptography.RandomNumberGenerator.Create())
+                    do { random.GetBytes(bytes); SessionId = BitConverter.ToUInt64(bytes, 0); } while (SessionId == 0);
+            }
             StateMachine = new GameStateMachine();
             StateMachine.OnStateChanged += HandleStateChanged;
         }
@@ -126,6 +142,7 @@ namespace TCAMultiplayer.Core
                     return;
 
                 _players.Remove(peerId);
+                _observedRespawnGrants.Remove(peerId);
             }
 
             OnPlayerLeft?.Invoke(removed);
@@ -233,7 +250,68 @@ namespace TCAMultiplayer.Core
 
                 player.IsAlive = true;
                 player.IsAwaitingRespawn = false;
+                player.AwaitingFirstAircraft = true;
+                player.LoadoutEpoch = 1;
+                _observedRespawnGrants.Remove(peerId);
                 return player.LifeId;
+            }
+        }
+
+        /// <summary>Adopt a host-issued life exactly, including when joining after earlier respawns.</summary>
+        internal bool ApplyHostLife(ulong peerId, uint lifeId)
+        {
+            ThrowIfDisposed();
+            lock (_lock)
+            {
+                if (lifeId == 0 || !_players.TryGetValue(peerId, out var player)) return false;
+                uint delta = unchecked(lifeId - player.LifeId);
+                if (player.LifeId != 0 && (delta == 0 || delta >= 0x80000000u)) return false;
+                player.LifeId = lifeId;
+                player.IsAlive = true;
+                player.IsAwaitingRespawn = false;
+                player.LoadoutEpoch = 1;
+                _observedRespawnGrants.Remove(peerId);
+                return true;
+            }
+        }
+
+        /// <summary>Observe roster state without consuming its separately delivered spawn permission.</summary>
+        internal void ObserveHostLife(ulong peerId, uint lifeId, uint epoch, bool alive, bool awaitingRespawn)
+        {
+            ThrowIfDisposed();
+            lock (_lock)
+            {
+                if (!_players.TryGetValue(peerId, out var player)) return;
+                uint delta = unchecked(lifeId - player.LifeId);
+                if (lifeId != 0 && (player.LifeId == 0 || (delta != 0 && delta < 0x80000000u)))
+                {
+                    _observedRespawnGrants.Remove(peerId);
+                    player.LifeId = lifeId; player.LoadoutEpoch = epoch;
+                    player.IsAlive = alive; player.IsAwaitingRespawn = awaitingRespawn;
+                    var state = StateMachine.CurrentState;
+                    if (!IsHost && alive && !awaitingRespawn &&
+                        (state == GameState.InGame || state == GameState.Respawning || state == GameState.Spawning))
+                        _observedRespawnGrants[peerId] = (SessionId, MatchId, lifeId);
+                }
+                else if (lifeId == player.LifeId && !alive)
+                {
+                    player.IsAlive = false; player.IsAwaitingRespawn = awaitingRespawn;
+                    _observedRespawnGrants.Remove(peerId);
+                }
+            }
+        }
+
+        /// <summary>Consume an exact host permission once, including one observed first in a roster.</summary>
+        internal bool TryConsumeRespawnGrant(ulong peerId, uint lifeId)
+        {
+            lock (_lock)
+            {
+                if (ApplyHostLife(peerId, lifeId)) return true;
+                if (!_players.TryGetValue(peerId, out var player) || !IsCurrentLiveLife(peerId, lifeId)
+                    || !_observedRespawnGrants.TryGetValue(peerId, out var grant)
+                    || grant.Session != SessionId || grant.Match != MatchId || grant.Life != lifeId) return false;
+                _observedRespawnGrants.Remove(peerId);
+                return true;
             }
         }
 
@@ -252,6 +330,7 @@ namespace TCAMultiplayer.Core
 
                 player.IsAlive = false;
                 player.IsAwaitingRespawn = true;
+                _observedRespawnGrants.Remove(peerId);
                 return player.LifeId;
             }
         }
@@ -304,6 +383,7 @@ namespace TCAMultiplayer.Core
             lock (_lock)
             {
                 _players.Clear();
+                _observedRespawnGrants.Clear();
             }
 
             // Null out all event subscribers to prevent leaks

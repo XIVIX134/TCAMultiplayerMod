@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net472</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <AssemblyName>TCAMP.RuntimeProbe</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="../../libs/*.dll"><Private>false</Private></Reference>
+    <Reference Include="TCAMP">
+      <HintPath>../../src/bin/Release/net472/TCAMP.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+</Project>

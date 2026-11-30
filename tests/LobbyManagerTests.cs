@@ -12,6 +12,83 @@ namespace TCAMultiplayer.Tests
     [TestFixture]
     public class LobbyManagerTests
     {
+        [TestCase(false)]
+        [TestCase(true)]
+        public void RestartControls_ConvergeUnderReorderingAndRejectPriorMatch(bool startBeforeReturn)
+        {
+            using (var session = new GameSession(false))
+            using (var transport = new FakeTransport())
+            using (var connection = new ConnectionManager(transport))
+            {
+                session.LocalPeerId = 2;
+                var player = session.AddPlayer(2, "Client");
+                session.StateMachine.TryTransition(GameState.ClientLobby);
+                var router = new PacketRouter();
+                using (var lobby = new LobbyManager(session, connection, router))
+                {
+                    int starts = 0, spawns = 0;
+                    lobby.OnGameStarting += _ => starts++;
+                    lobby.OnAllPlayersLoaded += () => spawns++;
+                    byte[] first = Frame(PacketType.LobbyStartGame, PacketSerializer.SerializeLobbyStartGame(
+                        new LobbyStartGamePacket { MatchId = 1, MapName = "ActionIsland2" }));
+                    byte[] next = Frame(PacketType.LobbyStartGame, PacketSerializer.SerializeLobbyStartGame(
+                        new LobbyStartGamePacket { MatchId = 2, MapName = "ActionIsland2" }));
+                    byte[] end = Frame(PacketType.LobbyReturnToLobby, PacketSerializer.SerializeLobbyReturnToLobby(1));
+                    router.Route(1, first);
+                    session.StateMachine.TryTransition(GameState.Spawning);
+                    session.StateMachine.TryTransition(GameState.InGame);
+                    router.Route(1, startBeforeReturn ? next : end);
+                    router.Route(1, startBeforeReturn ? end : next);
+                    Assert.AreEqual(GameState.Loading, session.StateMachine.CurrentState);
+                    Assert.AreEqual(2, lobby.MatchId);
+                    Assert.AreEqual(2, starts);
+                    router.Route(1, end);
+                    router.Route(1, first);
+                    router.Route(1, next);
+                    Assert.AreEqual(GameState.Loading, session.StateMachine.CurrentState);
+                    Assert.AreEqual(2, starts);
+                    lobby.SendLoadingComplete(1);
+                    Assert.IsFalse(player.IsLoaded, "previous asynchronous load completed the new match");
+                    router.Route(1, Frame(PacketType.LobbySpawnPlayers, PacketSerializer.SerializeLobbySpawnPlayers(
+                        new LobbySpawnPlayersPacket { MatchId = 1, Lives = new[] { new PlayerLifeAssignment { PeerId = 2, LifeId = 1 } } })));
+                    Assert.AreEqual(0, spawns);
+                    lobby.SendLoadingComplete(2);
+                    router.Route(1, Frame(PacketType.LobbySpawnPlayers, PacketSerializer.SerializeLobbySpawnPlayers(
+                        new LobbySpawnPlayersPacket { MatchId = 2, Lives = new[] { new PlayerLifeAssignment { PeerId = 2, LifeId = 1 } } })));
+                    Assert.AreEqual(GameState.Spawning, session.StateMachine.CurrentState);
+                    Assert.AreEqual(1, spawns);
+                }
+            }
+        }
+
+        [Test]
+        public void HostLoadingGate_RejectsCompletionForAnotherMatch()
+        {
+            using (var session = new GameSession(true))
+            using (var transport = new FakeTransport())
+            using (var connection = new ConnectionManager(transport))
+            {
+                session.LocalPeerId = 1;
+                session.AddPlayer(1, "Host");
+                var peer = session.AddPlayer(2, "Client");
+                peer.IsModsVerified = true; peer.IsReady = true;
+                session.StateMachine.TryTransition(GameState.HostingLobby);
+                var router = new PacketRouter();
+                using (var lobby = new LobbyManager(session, connection, router))
+                {
+                    lobby.StartGame();
+                    lobby.SendLoadingComplete();
+                    router.Route(2, Frame(PacketType.LobbyLoadingComplete, PacketSerializer.SerializeLobbyLoadingComplete(
+                        new LobbyLoadingCompletePacket { PeerId = 2, MatchId = lobby.MatchId + 1 })));
+                    Assert.IsFalse(peer.IsLoaded);
+                    Assert.AreEqual(GameState.Loading, session.StateMachine.CurrentState);
+                    router.Route(2, Frame(PacketType.LobbyLoadingComplete, PacketSerializer.SerializeLobbyLoadingComplete(
+                        new LobbyLoadingCompletePacket { PeerId = 2, MatchId = lobby.MatchId })));
+                    Assert.AreEqual(GameState.Spawning, session.StateMachine.CurrentState);
+                }
+            }
+        }
+
         [OneTimeSetUp]
         public void SetUpLogging()
         {
@@ -279,6 +356,7 @@ namespace TCAMultiplayer.Tests
                     router.Route(1, Frame(PacketType.LobbyStartGame,
                         PacketSerializer.SerializeLobbyStartGame(new LobbyStartGamePacket
                         {
+                            MatchId = 1,
                             MapName = "CampaignMap",
                             SpawnType = Protocol.LobbySpawnType.Runway,
                             TimeOfDay = Protocol.TimeOfDay.Morning,
@@ -574,37 +652,54 @@ namespace TCAMultiplayer.Tests
         }
 
         [Test]
-        public void ClientWelcome_InitializesAndAnnouncesLocalSelectionDefaults()
+        public void ClientWelcome_InitializesLocalDefaultsAndDefersSelectionsUntilModVerification()
         {
-            using (var session = new GameSession(isHost: false))
             using (var transport = new FakeTransport())
             using (var connection = new ConnectionManager(transport))
             {
-                transport.Connect("127.0.0.1", 7777);
-                session.LocalPeerId = 0;
-                session.StateMachine.TryTransition(GameState.ClientLobby);
-                var router = new PacketRouter();
-                using (new LobbyManager(session, connection, router))
+                connection.JoinSession("127.0.0.1", 7777);
+                var session = connection.Session;
+                var router = connection.Router;
+                using (var lobby = new LobbyManager(session, connection, router))
                 {
                     router.Route(1, Frame(PacketType.LobbyWelcome,
                         PacketSerializer.SerializeLobbyWelcome(new LobbyWelcomePacket
                         {
                             AssignedPeerId = 2,
-                            HostName = "TCA Server"
+                            HostName = "TCA Server", Attempt = connection.JoinAttempt, ResumeToken = new string('A', 64), SessionId = 42
                         })));
+
+                    var local = session.GetLocalPlayer();
+                    Assert.IsNotNull(local);
+                    Assert.AreEqual(2UL, session.LocalPeerId);
+                    Assert.IsFalse(string.IsNullOrEmpty(local.SelectedAircraft));
+                    Assert.IsFalse(string.IsNullOrEmpty(local.SelectedLoadout));
+
+                    // Before mod verification, only LobbyPlayerJoined is sent so the host
+                    // never receives premature unverified selection/ready packets.
+                    var preVerifyTypes = transport.SentReliablePacketTypes;
+                    Assert.Contains(PacketType.LobbyPlayerJoined, preVerifyTypes);
+                    Assert.IsFalse(preVerifyTypes.Contains(PacketType.AircraftSelect));
+                    Assert.IsFalse(preVerifyTypes.Contains(PacketType.LoadoutSelect));
+                    Assert.IsFalse(preVerifyTypes.Contains(PacketType.LobbyAirfieldSelect));
+
+                    lobby.ToggleReady();
+                    Assert.IsFalse(local.IsReady);
+                    Assert.IsFalse(transport.SentReliablePacketTypes.Contains(PacketType.LobbyPlayerReady));
+
+                    // Once host accepts mod compatibility, AnnounceLocalPlayer transmits selections
+                    // and ToggleReady is allowed.
+                    local.IsModsVerified = true;
+                    lobby.AnnounceLocalPlayer();
+                    lobby.ToggleReady();
+
+                    var postVerifyTypes = transport.SentReliablePacketTypes;
+                    Assert.Contains(PacketType.AircraftSelect, postVerifyTypes);
+                    Assert.Contains(PacketType.LoadoutSelect, postVerifyTypes);
+                    Assert.Contains(PacketType.LobbyAirfieldSelect, postVerifyTypes);
+                    Assert.Contains(PacketType.LobbyPlayerReady, postVerifyTypes);
+                    Assert.IsTrue(local.IsReady);
                 }
-
-                var local = session.GetLocalPlayer();
-                Assert.IsNotNull(local);
-                Assert.AreEqual(2UL, session.LocalPeerId);
-                Assert.IsFalse(string.IsNullOrEmpty(local.SelectedAircraft));
-                Assert.IsFalse(string.IsNullOrEmpty(local.SelectedLoadout));
-
-                var sentTypes = transport.SentReliablePacketTypes;
-                Assert.Contains(PacketType.AircraftSelect, sentTypes);
-                Assert.Contains(PacketType.LoadoutSelect, sentTypes);
-                Assert.Contains(PacketType.LobbyAirfieldSelect, sentTypes);
-                Assert.Contains(PacketType.LobbyPlayerJoined, sentTypes);
             }
         }
 
@@ -773,6 +868,7 @@ namespace TCAMultiplayer.Tests
             using (var connection = new ConnectionManager(transport))
             {
                 session.LocalPeerId = 2;
+                session.AddPlayer(2, "Client");
                 session.StateMachine.TryTransition(GameState.ClientLobby);
                 var router = new PacketRouter();
                 int allLoadedCount = 0;
@@ -782,16 +878,18 @@ namespace TCAMultiplayer.Tests
                     lobby.OnAllPlayersLoaded += () => allLoadedCount++;
 
                     router.Route(1, Frame(PacketType.LobbySpawnPlayers,
-                        PacketSerializer.SerializeLobbySpawnPlayers(new LobbySpawnPlayersPacket { Timestamp = 1f })));
+                        PacketSerializer.SerializeLobbySpawnPlayers(new LobbySpawnPlayersPacket { Timestamp = 1f, MatchId = 1, Lives = new[] { new PlayerLifeAssignment { PeerId = 2, LifeId = 1 } } })));
                     Assert.AreEqual(GameState.ClientLobby, session.StateMachine.CurrentState);
 
-                    session.StateMachine.TryTransition(GameState.Loading);
+                    router.Route(1, Frame(PacketType.LobbyStartGame,
+                        PacketSerializer.SerializeLobbyStartGame(new LobbyStartGamePacket { MatchId = 1, MapName = "ActionIsland2" })));
+                    lobby.SendLoadingComplete();
                     router.Route(3, Frame(PacketType.LobbySpawnPlayers,
-                        PacketSerializer.SerializeLobbySpawnPlayers(new LobbySpawnPlayersPacket { Timestamp = 2f })));
+                        PacketSerializer.SerializeLobbySpawnPlayers(new LobbySpawnPlayersPacket { Timestamp = 2f, MatchId = 1, Lives = new[] { new PlayerLifeAssignment { PeerId = 2, LifeId = 1 } } })));
                     Assert.AreEqual(GameState.Loading, session.StateMachine.CurrentState);
 
                     router.Route(1, Frame(PacketType.LobbySpawnPlayers,
-                        PacketSerializer.SerializeLobbySpawnPlayers(new LobbySpawnPlayersPacket { Timestamp = 3f })));
+                        PacketSerializer.SerializeLobbySpawnPlayers(new LobbySpawnPlayersPacket { Timestamp = 3f, MatchId = 1, Lives = new[] { new PlayerLifeAssignment { PeerId = 2, LifeId = 1 } } })));
                 }
 
                 Assert.AreEqual(GameState.Spawning, session.StateMachine.CurrentState);
@@ -862,14 +960,17 @@ namespace TCAMultiplayer.Tests
 
                     transport.EmitPeerConnected(2);
                     transport.EmitPeerConnected(3);
+                    transport.EmitDataReceived(2, ReliableFrame(1, new SessionHello { Attempt = new string('a', 32) }.Encode()));
+                    transport.EmitDataReceived(3, ReliableFrame(1, new SessionHello { Attempt = new string('b', 32) }.Encode()));
                     transport.SentReliablePacketTypes.Clear();
 
                     transport.EmitPeerDisconnected(2);
                 }
 
-                Assert.IsNull(session.GetPlayer(2));
+                Assert.IsNotNull(session.GetPlayer(2));
+                Assert.IsFalse(session.GetPlayer(2).IsConnected);
                 Assert.IsNotNull(session.GetPlayer(3));
-                Assert.AreEqual(2, session.PlayerCount);
+                Assert.AreEqual(3, session.PlayerCount);
                 Assert.GreaterOrEqual(changedCount, 1);
                 Assert.Contains(PacketType.LobbyState, transport.SentReliablePacketTypes);
             }
@@ -936,7 +1037,7 @@ namespace TCAMultiplayer.Tests
                     PacketSerializer.SerializeLobbyWelcome(new LobbyWelcomePacket
                     {
                         AssignedPeerId = 2,
-                        HostName = "Host"
+                        HostName = "Host", SessionId = 42
                     })));
                 int delivered = 0;
 
@@ -964,6 +1065,113 @@ namespace TCAMultiplayer.Tests
         private static byte[] Frame(PacketType type, byte[] payload)
         {
             return PacketSerializer.Serialize(type, payload);
+        }
+
+        [Test]
+        public void UnorderedLobbyStateAheadOfReturnToLobby_AppliesCleanlyOnReturn()
+        {
+            using (var session = new GameSession(isHost: false))
+            using (var transport = new FakeTransport())
+            using (var connection = new ConnectionManager(transport))
+            {
+                session.LocalPeerId = 2;
+                session.AddPlayer(1, "Host").IsHost = true;
+                session.AddPlayer(2, "Client");
+                foreach (var phase in new[] { GameState.ClientLobby, GameState.Loading, GameState.Spawning, GameState.InGame })
+                    Assert.IsTrue(session.StateMachine.TryTransition(phase));
+                session.MatchId = 1;
+                session.MapName = "ActionIsland2";
+
+                var router = new PacketRouter();
+                using (new LobbyManager(session, connection, router))
+                {
+                    // Unordered reliable delivery: Host's post-match LobbyState (ActiveMatch=0, new map)
+                    // arrives BEFORE LobbyReturnToLobby(1).
+                    router.Route(1, LobbyStateFrame(new LobbyStatePacket
+                    {
+                        HostName = "TCA Server",
+                        MapName = "SandIslandNext",
+                        Revision = 5,
+                        ActiveMatch = 0,
+                        GameStarted = false,
+                        GameLoading = false,
+                        Players = new[]
+                        {
+                            new LobbyPlayerInfo { PeerId = 1, PlayerName = "Host", IsHost = true },
+                            new LobbyPlayerInfo { PeerId = 2, PlayerName = "Client" }
+                        }
+                    }));
+
+                    Assert.AreEqual(GameState.InGame, session.StateMachine.CurrentState);
+                    Assert.AreEqual("ActionIsland2", session.MapName, "Deferred post-match state must not mutate active gameplay");
+
+                    // Now LobbyReturnToLobby(1) arrives and transitions back to ClientLobby.
+                    router.Route(1, Frame(PacketType.LobbyReturnToLobby,
+                        PacketSerializer.SerializeLobbyReturnToLobby(1)));
+
+                    Assert.AreEqual(GameState.ClientLobby, session.StateMachine.CurrentState);
+                    Assert.AreEqual("SandIslandNext", session.MapName,
+                        "Buffered post-match LobbyState must apply immediately on return to lobby");
+                }
+            }
+        }
+
+        [Test]
+        public void ReturningToAircraftClient_AnnounceLocalPlayer_SkipsLockedSelectionPackets()
+        {
+            using (var session = new GameSession(isHost: false))
+            using (var transport = new FakeTransport())
+            using (var connection = new ConnectionManager(transport))
+            {
+                transport.Connect("127.0.0.1", 7777);
+                session.LocalPeerId = 2;
+                session.StateMachine.TryTransition(GameState.ClientLobby);
+                var local = session.AddPlayer(2, "ReturningPilot");
+                local.IsModsVerified = true;
+                local.IsAlive = true;
+                local.AwaitingFirstAircraft = false;
+                local.ParticipatedMatch = 1;
+                local.SelectedAircraft = "AV8B";
+                local.SelectedLoadout = "Air Superiority";
+                local.SelectedAirfield = "ToramaruAirfield";
+
+                var router = new PacketRouter();
+                using (var lobby = new LobbyManager(session, connection, router))
+                {
+                    // Host broadcasts that Match 1 is in progress and peer 2 has a live aircraft.
+                    router.Route(1, LobbyStateFrame(new LobbyStatePacket
+                    {
+                        HostName = "TCA Server",
+                        MapName = "ActionIsland2",
+                        Revision = 1,
+                        ActiveMatch = 1,
+                        GameStarted = true,
+                        Players = new[]
+                        {
+                            new LobbyPlayerInfo { PeerId = 1, PlayerName = "Host", IsHost = true, HasSessionState = true, ParticipatedMatch = 1, IsAlive = true },
+                            new LobbyPlayerInfo
+                            {
+                                PeerId = 2, PlayerName = "ReturningPilot",
+                                SelectedAircraft = "AV8B", SelectedLoadout = "Air Superiority", SelectedAirfield = "ToramaruAirfield",
+                                HasSessionState = true, ParticipatedMatch = 1, IsAlive = true, IsConnected = true, LifeId = 7
+                            }
+                        }
+                    }));
+
+                    Assert.IsTrue(lobby.RestoringExistingAircraft);
+                    transport.SentReliablePacketTypes.Clear();
+
+                    lobby.AnnounceLocalPlayer();
+
+                    Assert.Contains(PacketType.LobbyPlayerJoined, transport.SentReliablePacketTypes);
+                    Assert.IsFalse(transport.SentReliablePacketTypes.Contains(PacketType.AircraftSelect),
+                        "Returning-to-aircraft announce must not send AircraftSelect while aircraft is locked");
+                    Assert.IsFalse(transport.SentReliablePacketTypes.Contains(PacketType.LoadoutSelect),
+                        "Returning-to-aircraft announce must not send LoadoutSelect while aircraft is locked");
+                    Assert.IsFalse(transport.SentReliablePacketTypes.Contains(PacketType.LobbyAirfieldSelect),
+                        "Returning-to-aircraft announce must not send LobbyAirfieldSelect while aircraft is locked");
+                }
+            }
         }
 
         private static byte[] ReliableFrame(uint sequence, byte[] payload)

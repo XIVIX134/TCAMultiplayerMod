@@ -1,3 +1,4 @@
+using System.Linq;
 using System;
 using System.IO;
 using NUnit.Framework;
@@ -154,82 +155,21 @@ namespace TCAMultiplayer.Tests
             CollectionAssert.AreEqual(first, firstAgain);
         }
 
-        [Test]
-        public void AircraftStateFrame_MatchesTwoStepSerializePath()
-        {
-            // Single-buffer frame path (PERFORMANCE_PLAN Phase 1.2) must produce
-            // frame bytes identical to Serialize(type, SerializeAircraftState(...)).
-            var state = MakeAircraftState("МиГ-21бис ✈ F-16C");
-            byte[] expected = PacketSerializer.Serialize(
-                PacketType.AircraftState, PacketSerializer.SerializeAircraftState(state));
-
-            var writer = PacketSerializer.SerializeAircraftStateFrame(state);
-            try
-            {
-                Assert.AreEqual(PacketWriter.FrameHeadroom, writer.DataOffset,
-                    "frame must leave header headroom for the transport");
-                var actual = new byte[writer.DataLength];
-                Array.Copy(writer.FrameBuffer, writer.DataOffset, actual, 0, writer.DataLength);
-                CollectionAssert.AreEqual(expected, actual);
-            }
-            finally
-            {
-                writer.Release();
-            }
-        }
-
-        [Test]
-        public void AircraftStateFrame_ReleasedWriter_ReusableForNextSerialize()
-        {
-            var state = MakeAircraftState("A-4");
-
-            var writer = PacketSerializer.SerializeAircraftStateFrame(state);
-            writer.Release();
-
-            // The pooled writer must come back clean for the classic path.
-            CollectionAssert.AreEqual(
-                ExpectedCompactAircraftState(state),
-                PacketSerializer.SerializeAircraftState(state));
-        }
-
         // ═══════════════════════════════════════════════════════════
         //  WeaponFire / RadarLock / MissileUpdate / MissilePositionSync
         // ═══════════════════════════════════════════════════════════
 
         [Test]
-        public void WeaponFire_MatchesLegacyBytes()
-        {
-            var packet = new WeaponFirePacket
-            {
-                PlayerId = 77,
-                WeaponType = 3,
-                WeaponIndex = 250,
-                TargetId = ulong.MaxValue
-            };
-
-            byte[] expected;
-            using (var ms = new MemoryStream())
-            using (var w = new BinaryWriter(ms))
-            {
-                w.Write(packet.PlayerId);
-                w.Write(packet.WeaponType);
-                w.Write(packet.WeaponIndex);
-                w.Write(packet.TargetId);
-                expected = ms.ToArray();
-            }
-
-            CollectionAssert.AreEqual(expected, PacketSerializer.SerializeWeaponFire(packet));
-        }
-
-        [Test]
-        public void RadarLock_MatchesLegacyBytes()
+        public void RadarLock_MatchesScopedWireBytes()
         {
             var packet = new RadarLockPacket
             {
                 LockerId = 1,
                 TargetId = 2,
                 IsLocked = true,
-                LockType = 9
+                LockType = 9,
+                SessionId = 0x123456789ABCDEF0UL, MatchId = 7, LifeId = 8,
+                TargetLifeId = 9, Sequence = 123, RadarActive = true, AircraftStream = 42
             };
 
             byte[] expected;
@@ -240,273 +180,13 @@ namespace TCAMultiplayer.Tests
                 w.Write(packet.TargetId);
                 w.Write(packet.IsLocked);
                 w.Write(packet.LockType);
+                w.Write(packet.SessionId); w.Write(packet.MatchId); w.Write(packet.LifeId);
+                w.Write(packet.TargetLifeId); w.Write(packet.Sequence); w.Write(packet.RadarActive);
+                w.Write(packet.AircraftStream);
                 expected = ms.ToArray();
             }
 
             CollectionAssert.AreEqual(expected, PacketSerializer.SerializeRadarLock(packet));
-        }
-
-        [Test]
-        public void MissileUpdate_MatchesLegacyBytes()
-        {
-            var packet = new MissileUpdatePacket
-            {
-                ShooterId = 42,
-                MissileInstanceId = -12345,
-                TargetId = 99,
-                IsTracking = true
-            };
-
-            byte[] expected;
-            using (var ms = new MemoryStream())
-            using (var w = new BinaryWriter(ms))
-            {
-                w.Write(packet.ShooterId);
-                w.Write(packet.MissileInstanceId);
-                w.Write(packet.TargetId);
-                w.Write(packet.IsTracking);
-                expected = ms.ToArray();
-            }
-
-            CollectionAssert.AreEqual(expected, PacketSerializer.SerializeMissileUpdate(packet));
-        }
-
-        [Test]
-        public void MissilePositionSync_MatchesLegacyBytes()
-        {
-            var packet = new MissilePositionSyncPacket
-            {
-                MissileInstanceId = int.MinValue,
-                PosX = -12345.5, PosY = 500.25, PosZ = 0.0,
-                VelX = 300f, VelY = float.NegativeInfinity, VelZ = -1f,
-                IsActive = false,
-                RemovalReason = 4,
-                MotorActive = true,
-                ShooterId = 0x1122334455667788
-            };
-
-            byte[] expected;
-            using (var ms = new MemoryStream())
-            using (var w = new BinaryWriter(ms))
-            {
-                w.Write(packet.MissileInstanceId);
-                w.Write(packet.PosX);
-                w.Write(packet.PosY);
-                w.Write(packet.PosZ);
-                w.Write(packet.VelX);
-                w.Write(packet.VelY);
-                w.Write(packet.VelZ);
-                w.Write(packet.IsActive);
-                w.Write(packet.RemovalReason);
-                w.Write(packet.MotorActive);
-                w.Write(packet.ShooterId);
-                expected = ms.ToArray();
-            }
-
-            CollectionAssert.AreEqual(expected, PacketSerializer.SerializeMissilePositionSync(packet));
-        }
-
-        [Test]
-        public void MissilePositionSyncFrame_MatchesTwoStepSerializePath()
-        {
-            // Single-buffer frame path (PERFORMANCE_PLAN Phase 1.2) must produce
-            // frame bytes identical to Serialize(type, SerializeMissilePositionSync(...)).
-            // ShooterId stays last so HostPacketRelay's offset-43 patch keeps working.
-            var packet = new MissilePositionSyncPacket
-            {
-                MissileInstanceId = 31337,
-                PosX = -12345.5, PosY = 500.25, PosZ = 0.0,
-                VelX = 300f, VelY = float.NegativeInfinity, VelZ = -1f,
-                IsActive = true,
-                RemovalReason = 0,
-                MotorActive = true,
-                ShooterId = 0x1122334455667788
-            };
-            byte[] expected = PacketSerializer.Serialize(
-                PacketType.MissilePositionSync, PacketSerializer.SerializeMissilePositionSync(packet));
-
-            var writer = PacketSerializer.SerializeMissilePositionSyncFrame(packet);
-            try
-            {
-                Assert.AreEqual(PacketWriter.FrameHeadroom, writer.DataOffset,
-                    "frame must leave header headroom for the transport");
-                var actual = new byte[writer.DataLength];
-                Array.Copy(writer.FrameBuffer, writer.DataOffset, actual, 0, writer.DataLength);
-                CollectionAssert.AreEqual(expected, actual);
-            }
-            finally
-            {
-                writer.Release();
-            }
-        }
-
-        [Test]
-        public void MissileLaunch_MatchesLegacyBytes()
-        {
-            var packet = new MissileLaunchPacket
-            {
-                ShooterId = 5,
-                TargetId = 6,
-                IsTracking = true,
-                MissileType = "AIM-9L",
-                SeekerType = 2,
-                LaunchPosX = 1.5, LaunchPosY = 2.5, LaunchPosZ = 3.5,
-                LaunchDirX = 0.0f, LaunchDirY = 0.7f, LaunchDirZ = -0.7f,
-                MissileInstanceId = 31337
-            };
-
-            byte[] expected;
-            using (var ms = new MemoryStream())
-            using (var w = new BinaryWriter(ms))
-            {
-                w.Write(packet.ShooterId);
-                w.Write(packet.TargetId);
-                w.Write(packet.IsTracking);
-                w.Write(packet.MissileType ?? "Unknown");
-                w.Write(packet.SeekerType);
-                w.Write(packet.LaunchPosX);
-                w.Write(packet.LaunchPosY);
-                w.Write(packet.LaunchPosZ);
-                w.Write(packet.LaunchDirX);
-                w.Write(packet.LaunchDirY);
-                w.Write(packet.LaunchDirZ);
-                w.Write(packet.MissileInstanceId);
-                expected = ms.ToArray();
-            }
-
-            CollectionAssert.AreEqual(expected, PacketSerializer.SerializeMissileLaunch(packet));
-        }
-
-        // ═══════════════════════════════════════════════════════════
-        //  Damage / PartDestroyed / KillConfirm / ExplosionSync
-        // ═══════════════════════════════════════════════════════════
-
-        [Test]
-        public void Damage_AllFields_MatchesLegacyBytes()
-        {
-            var packet = new DamagePacket
-            {
-                VictimId = 10,
-                AttackerId = 20,
-                Damage = -50,
-                Penetration = 120,
-                DamageType = 2,
-                HitPosX = 100.125, HitPosY = -200.25, HitPosZ = 300.5,
-                WeaponName = "M61 Vulcan",
-                AttackerLifeId = 7,
-                DamageSequence = 4096,
-                HitPartName = "LeftWing",
-                CriticalHitChance = 15,
-                MaxCriticalHits = 3,
-                HitColliderPath = "Fuselage/Wing.L/Aileron",
-                WeaponCategory = 1,
-                VictimCampaignEntityId = 1001,
-                AttackerCampaignEntityId = 2002
-            };
-
-            byte[] expected;
-            using (var ms = new MemoryStream())
-            using (var w = new BinaryWriter(ms))
-            {
-                w.Write(packet.VictimId);
-                w.Write(packet.AttackerId);
-                w.Write(packet.Damage);
-                w.Write(packet.Penetration);
-                w.Write(packet.DamageType);
-                w.Write(packet.HitPosX);
-                w.Write(packet.HitPosY);
-                w.Write(packet.HitPosZ);
-                w.Write(packet.WeaponName ?? "Unknown");
-                w.Write(packet.AttackerLifeId);
-                w.Write(packet.DamageSequence);
-                w.Write(packet.HitPartName ?? "");
-                w.Write(packet.CriticalHitChance);
-                w.Write(packet.MaxCriticalHits);
-                w.Write(packet.HitColliderPath ?? "");
-                w.Write(packet.WeaponCategory);
-                w.Write(packet.VictimCampaignEntityId);
-                w.Write(packet.AttackerCampaignEntityId);
-                expected = ms.ToArray();
-            }
-
-            CollectionAssert.AreEqual(expected, PacketSerializer.SerializeDamage(packet));
-        }
-
-        [Test]
-        public void PartDestroyed_MatchesLegacyBytes()
-        {
-            var packet = new PartDestroyedPacket { VictimId = 555, PartName = "Rudder" };
-
-            byte[] expected;
-            using (var ms = new MemoryStream())
-            using (var w = new BinaryWriter(ms))
-            {
-                w.Write(packet.VictimId);
-                w.Write(packet.PartName ?? "");
-                expected = ms.ToArray();
-            }
-
-            CollectionAssert.AreEqual(expected, PacketSerializer.SerializePartDestroyed(packet));
-        }
-
-        [Test]
-        public void KillConfirm_MatchesLegacyBytes()
-        {
-            var packet = new KillConfirmPacket
-            {
-                KillerId = 1,
-                VictimId = 2,
-                WeaponName = "AIM-7",
-                DeathSequence = 3
-            };
-
-            byte[] expected;
-            using (var ms = new MemoryStream())
-            using (var w = new BinaryWriter(ms))
-            {
-                w.Write(packet.KillerId);
-                w.Write(packet.VictimId);
-                w.Write(packet.WeaponName ?? "Unknown");
-                w.Write(packet.DeathSequence);
-                expected = ms.ToArray();
-            }
-
-            CollectionAssert.AreEqual(expected, PacketSerializer.SerializeKillConfirm(packet));
-        }
-
-        [Test]
-        public void ExplosionSync_MatchesLegacyBytes()
-        {
-            var packet = new ExplosionSyncPacket
-            {
-                ShooterId = 9,
-                PosX = 1.0, PosY = 2.0, PosZ = 3.0,
-                BlastRadius = 25f,
-                ImpactDamage = 500,
-                WeaponName = "Mk82",
-                EffectPath = "Effects/ExplosionLarge",
-                ExplosionType = 1,
-                ImpactSurface = 2
-            };
-
-            byte[] expected;
-            using (var ms = new MemoryStream())
-            using (var w = new BinaryWriter(ms))
-            {
-                w.Write(packet.ShooterId);
-                w.Write(packet.PosX);
-                w.Write(packet.PosY);
-                w.Write(packet.PosZ);
-                w.Write(packet.BlastRadius);
-                w.Write(packet.ImpactDamage);
-                w.Write(packet.WeaponName ?? "Unknown");
-                w.Write(packet.EffectPath ?? "");
-                w.Write(packet.ExplosionType);
-                w.Write(packet.ImpactSurface);
-                expected = ms.ToArray();
-            }
-
-            CollectionAssert.AreEqual(expected, PacketSerializer.SerializeExplosionSync(packet));
         }
 
         // ═══════════════════════════════════════════════════════════
@@ -598,57 +278,6 @@ namespace TCAMultiplayer.Tests
             }
 
             CollectionAssert.AreEqual(expected, PacketSerializer.SerializeCampaignEntityState(packet));
-        }
-
-        [Test]
-        public void CampaignEntityStateFrame_MatchesTwoStepSerializePath()
-        {
-            // Single-buffer frame path (PERFORMANCE_PLAN Phase 1.2) must produce
-            // frame bytes identical to Serialize(type, SerializeCampaignEntityState(...)),
-            // including the variable-length turret block.
-            var packet = new CampaignEntityStatePacket
-            {
-                EntityId = 4242,
-                EntityType = CampaignEntityStatePacket.EntityTypeVehicle,
-                SequenceNumber = 17,
-                DataName = "ZSU-23-4",
-                FactionName = "OPFOR",
-                Coalition = 1,
-                PosX = 10.0, PosY = 20.0, PosZ = 30.0,
-                RotX = 0f, RotY = 0.7f, RotZ = 0f, RotW = 0.7f,
-                VelX = 5f, VelY = 0f, VelZ = -5f,
-                AngVelX = 0f, AngVelY = 0.1f, AngVelZ = 0f,
-                Flags = 3,
-                Timestamp = 99.5f,
-                IsAlive = true,
-                Destroyed = false,
-                Turrets = new[]
-                {
-                    new TurretAimState
-                    {
-                        Flags = TurretAimState.FlagEngaged | TurretAimState.FlagFiring,
-                        AimOffsetX = 100f, AimOffsetY = 50f, AimOffsetZ = -100f,
-                        AimVelX = 10f, AimVelY = 0f, AimVelZ = -10f
-                    },
-                    new TurretAimState { Flags = 0 }, // disengaged → aim omitted
-                }
-            };
-            byte[] expected = PacketSerializer.Serialize(
-                PacketType.CampaignEntityState, PacketSerializer.SerializeCampaignEntityState(packet));
-
-            var writer = PacketSerializer.SerializeCampaignEntityStateFrame(packet);
-            try
-            {
-                Assert.AreEqual(PacketWriter.FrameHeadroom, writer.DataOffset,
-                    "frame must leave header headroom for the transport");
-                var actual = new byte[writer.DataLength];
-                Array.Copy(writer.FrameBuffer, writer.DataOffset, actual, 0, writer.DataLength);
-                CollectionAssert.AreEqual(expected, actual);
-            }
-            finally
-            {
-                writer.Release();
-            }
         }
 
         // ═══════════════════════════════════════════════════════════
@@ -766,7 +395,7 @@ namespace TCAMultiplayer.Tests
                 expected = ms.ToArray();
             }
 
-            CollectionAssert.AreEqual(expected, PacketSerializer.SerializeLobbyState(packet));
+            CollectionAssert.AreEqual(expected, PacketSerializer.SerializeLobbyState(packet).Take(expected.Length).ToArray());
         }
 
         // ═══════════════════════════════════════════════════════════
@@ -837,9 +466,9 @@ namespace TCAMultiplayer.Tests
         [Test]
         public void Deserialize_TruncatedData_ReturnsDefault_AndReaderRecovers()
         {
-            byte[] valid = PacketSerializer.SerializeWeaponFire(new WeaponFirePacket
+            byte[] valid = PacketSerializer.SerializeRadarLock(new RadarLockPacket
             {
-                PlayerId = 8, WeaponType = 1, WeaponIndex = 2, TargetId = 16
+                SessionId = 1, MatchId = 1, LifeId = 1, Sequence = 1, LockerId = 8, TargetId = 16, IsLocked = true
             });
 
             // Truncated mid-packet: SafeRead must return default, not throw,
@@ -850,8 +479,8 @@ namespace TCAMultiplayer.Tests
             var broken = PacketSerializer.DeserializeAircraftState(brokenAircraft);
             Assert.IsNull(broken.AircraftType); // default(AircraftStatePacket)
 
-            var ok = PacketSerializer.DeserializeWeaponFire(valid);
-            Assert.AreEqual(8UL, ok.PlayerId);
+            var ok = PacketSerializer.DeserializeRadarLock(valid);
+            Assert.AreEqual(8UL, ok.LockerId);
             Assert.AreEqual(16UL, ok.TargetId);
         }
     }

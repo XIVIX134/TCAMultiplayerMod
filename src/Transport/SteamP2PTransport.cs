@@ -1,830 +1,484 @@
 using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Linq;
+using System.Security.Cryptography;
+using System.Text;
+using System.Threading.Tasks;
 using Steamworks;
 using Steamworks.Data;
 using TCAMultiplayer.Core;
 
 namespace TCAMultiplayer.Transport
 {
-    /// <summary>
-    /// Steam P2P transport using Facepunch.Steamworks legacy SteamNetworking API.
-    ///
-    /// <para><b>Architecture:</b> The host creates a Steam lobby for discovery;
-    /// clients join via the host's SteamId extracted from lobby metadata.
-    /// NAT traversal and relay fallback are handled automatically by Steam's
-    /// relay network — no port forwarding is required.</para>
-    ///
-    /// <para><b>Threading model:</b> All public methods are safe to call from
-    /// the main Unity thread. <see cref="Send"/> and <see cref="Broadcast"/>
-    /// are also safe from background threads because they delegate to
-    /// <c>SteamNetworking.SendP2PPacket</c>, which is thread-safe.
-    /// Incoming packets are polled in <see cref="Update"/> on the main thread
-    /// via <see cref="SteamNetworking.IsP2PPacketAvailable"/>.</para>
-    ///
-    /// <para><b>PeerId mapping:</b> The host's peerId is always <c>1</c>.
-    /// Clients use their own <c>SteamId.Value</c> as their peerId.
-    /// The mapping is maintained in <see cref="_peerSteamIds"/> (peerId → SteamId)
-    /// and <see cref="_steamIdToPeerId"/> (SteamId.Value → peerId).</para>
-    ///
-    /// <para><b>Lobby lifecycle:</b> The host creates a lobby in
-    /// <see cref="StartHost"/> and sets metadata (<c>game</c>, <c>name</c>,
-    /// <c>version</c>, <c>host_steamid</c>, <c>map</c>) before making it
-    /// visible. Clients query the lobby list via
-    /// <see cref="SteamMatchmaking.LobbyList"/> and extract the host SteamId
-    /// from the <c>host_steamid</c> metadata key to connect.</para>
-    /// </summary>
-    public sealed class SteamP2PTransport : ITransport
+    /// <summary>Steam lobby discovery and authenticated SteamNetworkingSockets connections.</summary>
+    public sealed class SteamP2PTransport : ITransport, ITransportFrameLimits, ITransportDiagnostics
     {
         private const string Tag = "STEAM";
+        private const byte Control = 0xFC, Hello = 1, Welcome = 2, Keepalive = 3;
+        internal const int MaxUnreliableFrameBytes = 1200;
+        private const int MaxPendingConnections = 16;
+        private const int MaxPendingControlBytes = 256;
+        private const long PendingHandshakeTimeoutMs = 15000;
+        int ITransportFrameLimits.MaxFrameBytes => MaxUnreliableFrameBytes;
+        private sealed class Peer
+        {
+            internal ulong Id, SteamId, Nonce;
+            internal uint Connection;
+            internal long LastReceived;
+            internal bool Recovering;
+        }
+        private sealed class Pending
+        {
+            internal ulong SteamId;
+            internal long Started;
+        }
+        private readonly TransportConfig _config;
+        private readonly SteamSocketsNetwork _network;
+        private readonly Func<long> _now;
+        private readonly ConcurrentDictionary<ulong, Peer> _peers = new ConcurrentDictionary<ulong, Peer>();
+        private readonly Dictionary<ulong, Peer> _steamPeers = new Dictionary<ulong, Peer>();
+        private readonly Dictionary<uint, Pending> _pending = new Dictionary<uint, Pending>();
+        private readonly HashSet<ulong> _connectedPeerIds = new HashSet<ulong>();
+        private Lobby? _lobby, _requestedLobby;
+        private Task<Lobby?> _lobbyTask;
+        private Task<RoomEnter> _joinTask;
+        private bool _creatingLobby, _disposed, _nativeConnected;
+        private volatile bool _running;
+        private ulong _localSteamId, _hostSteamId, _nonce, _hostNonce, _nextPeerId = 2;
+        private uint _clientConnection;
+        private long _started, _lastHello, _lastKeepalive, _nextConnect;
+        private string _map;
+        // Steam membership belongs to the account, including across transport replacements.
+        private static readonly Dictionary<ulong, (object Owner, ulong Lobby)> LobbyOwners = new Dictionary<ulong, (object, ulong)>();
 
-        // ── P2P channels ─────────────────────────────────────────────
-        // Channel 0: unreliable (state updates, keepalive)
-        // Channel 1: reliable (lobby packets, handshake, chat)
-        private const int CH_UNRELIABLE = 0;
-        private const int CH_RELIABLE   = 1;
-
-        /// <summary>
-        /// Max packets read per channel per <see cref="Update"/> call. Steady-state traffic
-        /// is far below this, so the budget only engages during bursts, spreading the cost
-        /// across frames instead of hitching a single frame. Unread packets remain queued
-        /// inside Steam's per-channel P2P buffers (FIFO — nothing is dropped, ordering is
-        /// preserved) and are polled on subsequent frames. The budget is per channel so a
-        /// burst on the unreliable channel can never starve the reliable channel.
-        /// </summary>
-        private const int MaxPacketsPerChannelPerUpdate = 256;
-
-        // ── Protocol markers ─────────────────────────────────────────
-        // Single-byte markers used to identify special packets in PollIncomingPackets.
-        // These are distinct from application data to avoid accidental collisions.
-        private const byte MARKER_HANDSHAKE = 0x01;
-        private const byte MARKER_KEEPALIVE  = 0x02;
-        private const byte MARKER_DISCONNECT = 0x03;
-
-        // ── ITransport events ────────────────────────────────────────
         public event Action<ulong, byte[]> OnDataReceived;
         public event Action<ulong> OnPeerConnected;
         public event Action<ulong> OnPeerDisconnected;
-
-        // ── ITransport properties ────────────────────────────────────
+        public event Action<string> OnStatusChanged;
         public bool IsHost { get; private set; }
         public bool IsConnected { get; private set; }
         public ulong LocalPeerId { get; private set; }
         public IReadOnlyCollection<ulong> ConnectedPeers => _connectedPeerIds;
+        public string StatusMessage { get; private set; } = "";
+        private string Version => string.IsNullOrEmpty(_config.ModVersion) ? PluginMetadata.NetworkVersion : _config.ModVersion;
 
-        // ── Configuration ────────────────────────────────────────────
-        private readonly TransportConfig _config;
-
-        // ── State ────────────────────────────────────────────────────
-        private volatile bool _isRunning;
-        private bool _disposed;
-
-        // ── Peer tracking (main-thread only) ─────────────────────────
-        // These dictionaries are only accessed from the main Unity thread
-        // (Update, AcceptNewPeer, RemovePeer, Send, Broadcast). No locking
-        // is needed because all mutations happen in Update() or event
-        // handlers that run on the main thread.
-        private readonly Dictionary<ulong, SteamId> _peerSteamIds = new Dictionary<ulong, SteamId>();
-        private readonly Dictionary<ulong, ulong> _steamIdToPeerId = new Dictionary<ulong, ulong>();
-        private readonly HashSet<ulong> _connectedPeerIds = new HashSet<ulong>();
-        private readonly Dictionary<ulong, long> _lastReceivedMs = new Dictionary<ulong, long>();
-        private ulong _nextPeerId = 2; // Host is always 1; clients start at 2
-
-        // ── Event queue (for main-thread dispatch) ───────────────────
-        private readonly ConcurrentQueue<TransportEvent> _eventQueue
-            = new ConcurrentQueue<TransportEvent>();
-
-        // ── Lobby ────────────────────────────────────────────────────
-        private Lobby? _currentLobby;
-        private string _currentMapName;
-
-        // ── Host SteamId (client-side: the host we're connecting to) ─
-        private SteamId _hostSteamId;
-
-        // ── Keepalive timing ─────────────────────────────────────────
-        private long _lastKeepaliveMs;
-        private readonly Stopwatch _clock = new Stopwatch();
-
-        // ── Saved delegates for event cleanup ────────────────────────
-        private Action<SteamId> _onP2PSessionRequest;
-        private Action<SteamId, P2PSessionError> _onP2PConnectionFailed;
-        private Action<Lobby, Friend> _onLobbyMemberJoined;
-        private Action<Lobby, Friend> _onLobbyMemberLeave;
-        private Action<Lobby, Friend> _onLobbyMemberDisconnected;
-
-        public SteamP2PTransport(TransportConfig config)
+        public SteamP2PTransport(TransportConfig config) : this(config, new SteamSocketsNetwork()) { }
+        internal SteamP2PTransport(TransportConfig config, SteamSocketsNetwork network, Func<long> now = null)
         {
             _config = config ?? throw new ArgumentNullException(nameof(config));
-            _clock.Start();
+            _network = network ?? throw new ArgumentNullException(nameof(network));
+            var clock = Stopwatch.StartNew();
+            _now = now ?? (() => clock.ElapsedMilliseconds);
         }
 
-        // ═══════════════════════════════════════════════════════════════
-        // ITransport — Lifecycle
-        // ═══════════════════════════════════════════════════════════════
+        internal void PrepareLobbyJoin(Lobby lobby)
+        {
+            if (_running) throw new InvalidOperationException("Already connecting or connected.");
+            _requestedLobby = lobby;
+        }
 
-        /// <inheritdoc />
+        private void Begin(bool host, ulong hostSteamId = 0)
+        {
+            if (_disposed) throw new ObjectDisposedException(nameof(SteamP2PTransport));
+            if (_running) throw new InvalidOperationException("Disconnect before starting another connection.");
+            if (!_network.IsReady) throw new InvalidOperationException("Steam is unavailable. Start Steam and launch the game through it.");
+            ulong localSteamId = _network.LocalId;
+            if (localSteamId == 0) throw new InvalidOperationException("Steam could not identify the local player.");
+            if (!host && hostSteamId == localSteamId)
+                throw new ArgumentException("Choose a lobby hosted by another Steam player.", "address");
+            // Identity is valid only after readiness, and cleanup must also work after Steam shuts down.
+            _localSteamId = localSteamId;
+            _running = true; IsHost = host; IsConnected = host;
+            LocalPeerId = host ? 1UL : 0;
+            _nonce = NewNonce(); _hostNonce = host ? _nonce : 0;
+            _started = _lastKeepalive = _now(); _lastHello = long.MinValue / 2;
+            _nextConnect = _started;
+        }
+
         public void StartHost(int port)
         {
-            ThrowIfSteamNotReady();
-
-            if (_isRunning)
+            Begin(true);
+            try
             {
-                Log.Warning(Tag, "StartHost called while already running");
-                return;
+                _network.Listen();
+                SetStatus("Creating Steam lobby...");
+                _creatingLobby = true;
+                int lobbyCapacity = _config.MaxConnections >= 0 ? Math.Max(1, _config.MaxConnections + 1) : 8;
+                _lobbyTask = _network.CreateLobby(lobbyCapacity);
             }
-
-            IsHost = true;
-            IsConnected = true;
-            LocalPeerId = 1;
-            _isRunning = true;
-            _lastKeepaliveMs = _clock.ElapsedMilliseconds;
-
-            // Enable Steam relay fallback for NAT traversal.
-            // This allows connections through Steam's relay network when
-            // direct P2P fails (symmetric NAT, firewalls, etc.).
-            SteamNetworking.AllowP2PPacketRelay(true);
-
-            SubscribeSteamEvents();
-            CreateLobbyAsync();
-
-            Log.Info(Tag, $"Hosting Steam P2P session (SteamId: {SteamClient.SteamId})");
+            catch { Disconnect(); throw; }
         }
 
-        /// <inheritdoc />
         public void Connect(string address, int port)
         {
-            ThrowIfSteamNotReady();
-
-            if (_isRunning)
+            if (!ulong.TryParse(address, out ulong host) || host == 0)
+                throw new ArgumentException("Choose a lobby hosted by another Steam player.", nameof(address));
+            Begin(false, host); _hostSteamId = host;
+            try
             {
-                Log.Warning(Tag, "Connect called while already running");
-                return;
+                SetStatus("Joining Steam lobby...");
+                _creatingLobby = false;
+                _lobbyTask = _requestedLobby.HasValue ? Task.FromResult(_requestedLobby) : _network.FindLobby(host);
             }
-
-            // Address is the host's SteamId as a string (from lobby metadata)
-            if (!ulong.TryParse(address, out ulong hostId))
-            {
-                throw new ArgumentException(
-                    $"Address must be a valid SteamId (ulong). Got: '{address}'", nameof(address));
-            }
-
-            _hostSteamId = hostId;
-            IsHost = false;
-            IsConnected = false;
-            LocalPeerId = SteamClient.SteamId.Value;
-            _isRunning = true;
-            _lastKeepaliveMs = _clock.ElapsedMilliseconds;
-
-            // Enable Steam relay fallback for NAT traversal
-            SteamNetworking.AllowP2PPacketRelay(true);
-
-            SubscribeSteamEvents();
-
-            // Initiate P2P connection by sending a handshake packet to the host.
-            // Steam will fire OnP2PSessionRequest on the host side, which calls
-            // AcceptP2PSessionWithUser to establish the bidirectional channel.
-            bool sent = SteamNetworking.SendP2PPacket(
-                _hostSteamId, new byte[] { MARKER_HANDSHAKE }, 1, CH_RELIABLE, P2PSend.Reliable);
-            Log.Info(Tag, $"Sent handshake to {hostId}: {sent}");
-
-            Log.Info(Tag, $"Connecting to Steam host {hostId}");
+            catch { Disconnect(); throw; }
         }
 
-        /// <inheritdoc />
-        public void Disconnect()
-        {
-            if (!_isRunning) return;
-
-            Shutdown();
-            Log.Info(Tag, "Disconnected from Steam P2P session");
-        }
-
-        /// <inheritdoc />
-        public void DisconnectPeer(ulong peerId)
-        {
-            if (!_isRunning || peerId == 0)
-                return;
-
-            if (IsHost)
-            {
-                if (!_peerSteamIds.TryGetValue(peerId, out var steamId))
-                    return;
-
-                SteamNetworking.SendP2PPacket(
-                    steamId, new byte[] { MARKER_DISCONNECT }, 1, CH_RELIABLE, P2PSend.Reliable);
-                SteamNetworking.CloseP2PSessionWithUser(steamId);
-                RemovePeer(peerId);
-                _eventQueue.Enqueue(TransportEvent.PeerDisconnected(peerId));
-                return;
-            }
-
-            if (peerId == 1)
-                Disconnect();
-        }
-
-        // ═══════════════════════════════════════════════════════════════
-        // ITransport — Send / Broadcast (thread-safe)
-        // ═══════════════════════════════════════════════════════════════
-
-        /// <inheritdoc />
-        public void Send(ulong peerId, byte[] data, bool reliable)
-        {
-            if (data == null || data.Length == 0) return;
-
-            SteamId target;
-
-            if (IsHost)
-            {
-                if (!_peerSteamIds.TryGetValue(peerId, out target))
-                {
-                    Log.Debug(Tag, $"Send: unknown peer {peerId}");
-                    return;
-                }
-            }
-            else
-            {
-                // Client can only send to the host (peerId 1)
-                if (peerId != 1)
-                {
-                    Log.Debug(Tag, $"Client can only send to host (peer 1), got {peerId}");
-                    return;
-                }
-                target = _hostSteamId;
-            }
-
-            int channel = reliable ? CH_RELIABLE : CH_UNRELIABLE;
-            P2PSend sendType = reliable ? P2PSend.Reliable : P2PSend.UnreliableNoDelay;
-
-            if (!SteamNetworking.SendP2PPacket(target, data, data.Length, channel, sendType))
-            {
-                Log.Debug(Tag, $"SendP2PPacket to {target} failed");
-            }
-        }
-
-        /// <inheritdoc />
-        public void Broadcast(byte[] data, bool reliable, ulong? except = null)
-        {
-            if (data == null || data.Length == 0) return;
-
-            int channel = reliable ? CH_RELIABLE : CH_UNRELIABLE;
-            P2PSend sendType = reliable ? P2PSend.Reliable : P2PSend.UnreliableNoDelay;
-
-            if (IsHost)
-            {
-                foreach (var kvp in _peerSteamIds)
-                {
-                    if (except.HasValue && kvp.Key == except.Value) continue;
-                    SteamNetworking.SendP2PPacket(kvp.Value, data, data.Length, channel, sendType);
-                }
-            }
-            else
-            {
-                // Client only knows the host
-                if (except.HasValue && except.Value == 1) return;
-                SteamNetworking.SendP2PPacket(_hostSteamId, data, data.Length, channel, sendType);
-            }
-        }
-
-        // ═══════════════════════════════════════════════════════════════
-        // ITransport — Update (main thread only)
-        // ═══════════════════════════════════════════════════════════════
-
-        /// <inheritdoc />
         public void Update()
         {
-            if (!_isRunning) return;
-
-            // 1. Poll all Steam P2P channels for incoming packets
-            PollIncomingPackets(CH_UNRELIABLE);
-            PollIncomingPackets(CH_RELIABLE);
-
-            // 2. Drain event queue → fire callbacks on main thread
-            while (_eventQueue.TryDequeue(out var evt))
+            if (!_running) return;
+            try
             {
-                switch (evt.Type)
-                {
-                    case TransportEventType.DataReceived:
-                        OnDataReceived?.Invoke(evt.PeerId, evt.Data);
-                        break;
-                    case TransportEventType.PeerConnected:
-                        OnPeerConnected?.Invoke(evt.PeerId);
-                        break;
-                    case TransportEventType.PeerDisconnected:
-                        OnPeerDisconnected?.Invoke(evt.PeerId);
-                        break;
-                }
+                if (!_network.IsReady) { Fail("Steam became unavailable. Start Steam and join again."); return; }
+                PollLobby();
+                if (!_running) return;
+                _network.Pump();
+                for (int i = 0; i < 512 && _running && _network.TryRead(out var message); i++) Handle(message);
+                if (!_running) return;
+                Tick();
             }
-
-            // 3. Keepalive / timeout checks
-            ProcessKeepalive();
+            catch (Exception ex) { Fail("Steam connection failed: " + ex.Message); }
         }
 
-        /// <inheritdoc />
-        public void Dispose()
+        private void PollLobby()
         {
-            if (_disposed) return;
-            _disposed = true;
-            Disconnect();
-        }
-
-        // ═══════════════════════════════════════════════════════════════
-        // Packet polling (main thread)
-        // ═══════════════════════════════════════════════════════════════
-
-        private void PollIncomingPackets(int channel)
-        {
-            // Read available packets on this channel, up to the per-frame budget.
-            // Anything beyond the budget stays queued inside Steam's P2P buffer
-            // (in order, nothing dropped) and is polled on subsequent frames so
-            // bursts degrade smoothly instead of hitching one frame.
-            int processed = 0;
-            while (processed < MaxPacketsPerChannelPerUpdate
-                   && SteamNetworking.IsP2PPacketAvailable(channel))
+            if (_lobbyTask?.IsCompleted == true)
             {
-                var packet = SteamNetworking.ReadP2PPacket(channel);
-                if (packet == null) break;
-                processed++;
-
-                P2Packet p = packet.Value;
-                ulong senderSteamId = p.SteamId.Value;
-
-                // Map SteamId → peerId
-                ulong peerId;
+                var task = _lobbyTask; _lobbyTask = null;
+                var lobby = task.GetAwaiter().GetResult();
+                if (!lobby.HasValue) { Fail(IsHost ? "Steam could not create the lobby." : "The Steam lobby is no longer available."); return; }
                 if (IsHost)
                 {
-                    if (!_steamIdToPeerId.TryGetValue(senderSteamId, out peerId))
-                    {
-                        // Unknown sender — could be initial connection packet.
-                        // The OnP2PSessionRequest handler should have accepted
-                        // them first. If we get data from an unknown peer,
-                        // accept them now as a fallback.
-                        Log.Debug(Tag, $"Host received data from unknown peer {senderSteamId}, accepting...");
-                        AcceptNewPeer(p.SteamId);
-                        if (!_steamIdToPeerId.TryGetValue(senderSteamId, out peerId))
-                            continue; // Still unknown — skip
-                    }
+                    _lobby = lobby;
+                    OwnLobby(lobby.Value);
+                    _network.PublishLobby(lobby.Value, Version, ModConfig.HostServerName?.Value ?? "TCA Server", _map,
+                        string.Equals(ModConfig.HostSteamLobbyType?.Value, "FriendsOnly", StringComparison.OrdinalIgnoreCase));
+                    SetStatus("Steam lobby ready");
                 }
                 else
                 {
-                    // Client: only expect data from host
-                    if (senderSteamId == _hostSteamId.Value)
-                    {
-                        peerId = 1;
-
-                        // Complete connection if we haven't yet
-                        if (!IsConnected)
-                        {
-                            Log.Info(Tag, "Client received data from host — marking connected");
-                            IsConnected = true;
-                            AddPeer(1, _hostSteamId);
-                            _eventQueue.Enqueue(TransportEvent.PeerConnected(1));
-                        }
-                    }
-                    else
-                    {
-                        continue; // Ignore data from non-host
-                    }
+                    ValidateLobby(lobby.Value, false);
+                    _requestedLobby = lobby;
+                    OwnLobby(lobby.Value);
+                    _joinTask = _network.JoinLobby(lobby.Value);
                 }
-
-                // Update last-received timestamp for timeout detection
-                if (_lastReceivedMs.ContainsKey(peerId))
-                    _lastReceivedMs[peerId] = _clock.ElapsedMilliseconds;
-
-                // Explicit disconnect signal (e.g. host kicking a client). Tear
-                // the peer down now instead of waiting for the keepalive timeout.
-                if (p.Data != null && p.Data.Length == 1 && p.Data[0] == MARKER_DISCONNECT)
+            }
+            if (_joinTask?.IsCompleted == true)
+            {
+                var task = _joinTask; _joinTask = null;
+                var result = task.GetAwaiter().GetResult();
+                if (result != RoomEnter.Success)
                 {
-                    Log.Info(Tag, $"Received disconnect marker from {senderSteamId} (peer {peerId})");
-                    if (_peerSteamIds.TryGetValue(peerId, out SteamId dcSteamId))
-                        SteamNetworking.CloseP2PSessionWithUser(dcSteamId);
-                    RemovePeer(peerId);
-                    if (!IsHost && peerId == 1)
-                        IsConnected = false;
-                    _eventQueue.Enqueue(TransportEvent.PeerDisconnected(peerId));
-                    continue;
+                    if (IsConnected) { SetStatus("Steam is retrying lobby membership..."); return; }
+                    Fail("Could not join Steam lobby: " + result); return;
                 }
-
-                // Skip protocol markers — they're not application data.
-                // MARKER_HANDSHAKE (0x01): initial connection trigger
-                // MARKER_KEEPALIVE (0x02): keepalive ping
-                if (p.Data != null && p.Data.Length == 1
-                    && (p.Data[0] == MARKER_HANDSHAKE || p.Data[0] == MARKER_KEEPALIVE))
-                {
-                    Log.Debug(Tag, $"Received marker 0x{p.Data[0]:X2} from {senderSteamId} (peer {peerId})");
-                    continue;
-                }
-
-                // Deliver payload to the reliability layer / packet router
-                if (p.Data != null && p.Data.Length > 0)
-                {
-                    _eventQueue.Enqueue(TransportEvent.DataReceived(peerId, p.Data));
-                }
+                _lobby = _requestedLobby;
+                ValidateLobby(_lobby.Value, true);
+                SetStatus("Connecting through Steam...");
+                OpenClientConnection();
             }
         }
 
-        // ═══════════════════════════════════════════════════════════════
-        // Steam event handlers
-        // ═══════════════════════════════════════════════════════════════
-
-        private void SubscribeSteamEvents()
+        private void ValidateLobby(Lobby lobby, bool joined)
         {
-            _onP2PSessionRequest = OnSteamP2PSessionRequest;
-            _onP2PConnectionFailed = OnSteamP2PConnectionFailed;
-            _onLobbyMemberJoined = OnSteamLobbyMemberJoined;
-            _onLobbyMemberLeave = OnSteamLobbyMemberLeave;
-            _onLobbyMemberDisconnected = OnSteamLobbyMemberLeave;
-
-            SteamNetworking.OnP2PSessionRequest = _onP2PSessionRequest;
-            SteamNetworking.OnP2PConnectionFailed = _onP2PConnectionFailed;
-            SteamMatchmaking.OnLobbyMemberJoined += _onLobbyMemberJoined;
-            SteamMatchmaking.OnLobbyMemberLeave += _onLobbyMemberLeave;
-            SteamMatchmaking.OnLobbyMemberDisconnected += _onLobbyMemberDisconnected;
+            var data = _network.Describe(lobby);
+            if (data.Owner != _hostSteamId || data.Host != _hostSteamId)
+                throw new InvalidOperationException("The lobby host changed. Refresh the lobby list.");
+            if (data.Version != Version) throw new InvalidOperationException("Host and client need the same mod version.");
+            if (!joined && data.Capacity > 0 && data.Members >= data.Capacity
+                && !_network.HasMember(lobby, _localSteamId))
+                throw new InvalidOperationException("The lobby is full.");
         }
 
-        private void UnsubscribeSteamEvents()
+        private void OpenClientConnection()
         {
-            if (SteamNetworking.OnP2PSessionRequest == _onP2PSessionRequest)
-                SteamNetworking.OnP2PSessionRequest = null;
-            if (SteamNetworking.OnP2PConnectionFailed == _onP2PConnectionFailed)
-                SteamNetworking.OnP2PConnectionFailed = null;
-
-            SteamMatchmaking.OnLobbyMemberJoined -= _onLobbyMemberJoined;
-            SteamMatchmaking.OnLobbyMemberLeave -= _onLobbyMemberLeave;
-            SteamMatchmaking.OnLobbyMemberDisconnected -= _onLobbyMemberDisconnected;
+            _nextConnect = _now() + 1000;
+            _nativeConnected = false;
+            if (IsConnected && _lobby.HasValue && !_network.HasMember(_lobby.Value, _localSteamId))
+            {
+                _requestedLobby = _lobby;
+                _joinTask = _network.JoinLobby(_lobby.Value);
+                SetStatus("Rejoining Steam lobby...");
+                return;
+            }
+            try { _clientConnection = _network.Connect(_hostSteamId); }
+            catch (Exception ex)
+            {
+                _clientConnection = 0;
+                Log.Warning(Tag, "Steam connection attempt failed: " + ex.Message);
+                SetStatus("Steam is retrying the connection...");
+            }
         }
 
-        /// <summary>
-        /// Called by Steam when a remote peer wants to establish a P2P session.
-        /// The host accepts all peers (up to MaxConnections); clients only
-        /// accept sessions from the known host.
-        /// </summary>
-        private void OnSteamP2PSessionRequest(SteamId remoteSteamId)
+        private void Handle(SteamSocketEvent message)
         {
-            if (!_isRunning) return;
-
+            if (message == null || message.Connection == 0) return;
             if (IsHost)
             {
-                // Enforce max connections
-                if (_config.MaxConnections > 0 && _connectedPeerIds.Count >= _config.MaxConnections)
+                if (message.Kind == SteamSocketEventKind.Incoming)
                 {
-                    Log.Warning(Tag, $"Rejecting P2P session from {remoteSteamId}: " +
-                        $"max connections ({_config.MaxConnections}) reached");
-                    SteamNetworking.CloseP2PSessionWithUser(remoteSteamId);
+                    bool known = _steamPeers.ContainsKey(message.SteamId);
+                    bool alreadyPending = _pending.Values.Any(p => p.SteamId == message.SteamId);
+                    int reserved = _peers.Count + _pending.Values.Select(p => p.SteamId).Distinct().Count(id => !_steamPeers.ContainsKey(id));
+                    if (!_lobby.HasValue || message.SteamId == 0 || message.SteamId == _localSteamId
+                        || (!known && !alreadyPending && _config.MaxConnections >= 0 && reserved >= _config.MaxConnections)
+                        || (!alreadyPending && _pending.Count >= MaxPendingConnections))
+                    { _network.Close(message.Connection, "Lobby unavailable or full"); return; }
+                    // At most one pending handshake socket per SteamId so a remote user
+                    // cannot accumulate unbounded unauthenticated connections.
+                    foreach (var stale in _pending.Where(p => p.Value.SteamId == message.SteamId).Select(p => p.Key).ToArray())
+                    { _pending.Remove(stale); _network.Close(stale, "Replaced pending Steam connection"); }
+                    _pending[message.Connection] = new Pending { SteamId = message.SteamId, Started = _now() };
+                    if (!_network.Accept(message.Connection))
+                    { _pending.Remove(message.Connection); _network.Close(message.Connection, "Could not accept connection"); }
                     return;
                 }
-
-                bool accepted = SteamNetworking.AcceptP2PSessionWithUser(remoteSteamId);
-                Log.Info(Tag, $"Host AcceptP2PSessionWithUser({remoteSteamId}) = {accepted}");
-                if (!accepted)
-                {
-                    Log.Error(Tag, $"Failed to accept P2P session from {remoteSteamId}");
-                    return;
-                }
-
-                // Register peer if not already known
-                if (!_steamIdToPeerId.ContainsKey(remoteSteamId.Value))
-                {
-                    AcceptNewPeer(remoteSteamId);
-                }
             }
-            else
+            else if (message.Connection != _clientConnection || message.SteamId != _hostSteamId) return;
+
+            if (message.Kind == SteamSocketEventKind.Connected)
             {
-                // Client: only accept sessions from our host
-                if (remoteSteamId.Value == _hostSteamId.Value)
-                {
-                    bool accepted = SteamNetworking.AcceptP2PSessionWithUser(remoteSteamId);
-                    Log.Info(Tag, $"Client AcceptP2PSessionWithUser({remoteSteamId}) = {accepted}");
-                    if (!accepted)
-                    {
-                        Log.Error(Tag, $"Failed to accept P2P session from host {remoteSteamId}");
-                        return;
-                    }
-                }
-                else
-                {
-                    Log.Debug(Tag, $"Rejected P2P session from unknown {remoteSteamId}");
-                    SteamNetworking.CloseP2PSessionWithUser(remoteSteamId);
-                }
+                if (!IsHost) { _nativeConnected = true; SendHello(); }
+                return;
             }
+            if (message.Kind == SteamSocketEventKind.Closed)
+            {
+                _pending.Remove(message.Connection);
+                var peer = _peers.Values.FirstOrDefault(p => p.Connection == message.Connection);
+                _network.Close(message.Connection, "Release ended Steam connection");
+                if (!IsHost) { _clientConnection = 0; _nativeConnected = false; }
+                if (peer != null)
+                {
+                    peer.Connection = 0;
+                    if (CanRetry(message.EndReason)) MarkRecovering(peer);
+                    else EndPeer(peer, "Player disconnected (" + message.EndReason + ")");
+                }
+                else if (!IsHost && !CanRetry(message.EndReason)) Fail("Steam connection ended: " + message.EndReason);
+                return;
+            }
+            if (message.Kind != SteamSocketEventKind.Data || message.Data == null || message.Data.Length == 0) return;
+            if (message.Data[0] == Control)
+            {
+                if (message.Data.Length <= MaxPendingControlBytes) HandleControl(message);
+                return;
+            }
+            var sender = _peers.Values.FirstOrDefault(p => p.Connection == message.Connection && p.SteamId == message.SteamId);
+            if (sender == null) return;
+            Received(sender);
+            OnDataReceived?.Invoke(sender.Id, message.Data);
         }
 
-        private void OnSteamP2PConnectionFailed(SteamId remoteSteamId, P2PSessionError error)
+        private void HandleControl(SteamSocketEvent message)
         {
-            Log.Warning(Tag, $"P2P connection failed with {remoteSteamId}: {error}");
-
-            ulong steamIdValue = remoteSteamId.Value;
-            if (_steamIdToPeerId.TryGetValue(steamIdValue, out ulong peerId))
+            var data = message.Data;
+            if (data.Length < 2) return;
+            if (IsHost && data[1] == Hello)
             {
-                RemovePeer(peerId);
-                _eventQueue.Enqueue(TransportEvent.PeerDisconnected(peerId));
-
-                if (!IsHost && peerId == 1)
-                    IsConnected = false;
-            }
-        }
-
-        private void OnSteamLobbyMemberJoined(Lobby lobby, Friend friend)
-        {
-            if (!_isRunning) return;
-            if (_currentLobby == null || lobby.Id != _currentLobby.Value.Id) return;
-
-            Log.Info(Tag, $"Lobby member joined: {friend.Name} ({friend.Id})");
-        }
-
-        private void OnSteamLobbyMemberLeave(Lobby lobby, Friend friend)
-        {
-            if (!_isRunning) return;
-            if (_currentLobby == null || lobby.Id != _currentLobby.Value.Id) return;
-
-            ulong steamIdValue = friend.Id.Value;
-            if (_steamIdToPeerId.TryGetValue(steamIdValue, out ulong peerId))
-            {
-                Log.Info(Tag, $"Lobby member left: {friend.Name} ({friend.Id}), peer {peerId}");
-                SteamNetworking.CloseP2PSessionWithUser(friend.Id);
-                RemovePeer(peerId);
-                _eventQueue.Enqueue(TransportEvent.PeerDisconnected(peerId));
-
-                if (!IsHost && peerId == 1)
-                    IsConnected = false;
-            }
-        }
-
-        // ═══════════════════════════════════════════════════════════════
-        // Peer management (main thread only)
-        // ═══════════════════════════════════════════════════════════════
-
-        private void AcceptNewPeer(SteamId remoteSteamId)
-        {
-            if (_steamIdToPeerId.ContainsKey(remoteSteamId.Value)) return;
-
-            ulong peerId = _nextPeerId++;
-            AddPeer(peerId, remoteSteamId);
-
-            Log.Info(Tag, $"Peer {peerId} connected (SteamId: {remoteSteamId})");
-            _eventQueue.Enqueue(TransportEvent.PeerConnected(peerId));
-
-            // Send connection ACK so the client knows it's connected
-            SteamNetworking.SendP2PPacket(
-                remoteSteamId, new byte[] { MARKER_HANDSHAKE }, 1, CH_RELIABLE, P2PSend.Reliable);
-        }
-
-        private void AddPeer(ulong peerId, SteamId steamId)
-        {
-            _peerSteamIds[peerId] = steamId;
-            _steamIdToPeerId[steamId.Value] = peerId;
-            _connectedPeerIds.Add(peerId);
-            _lastReceivedMs[peerId] = _clock.ElapsedMilliseconds;
-        }
-
-        private void RemovePeer(ulong peerId)
-        {
-            if (_peerSteamIds.TryGetValue(peerId, out SteamId steamId))
-            {
-                _steamIdToPeerId.Remove(steamId.Value);
-            }
-            _peerSteamIds.Remove(peerId);
-            _connectedPeerIds.Remove(peerId);
-            _lastReceivedMs.Remove(peerId);
-        }
-
-        // ═══════════════════════════════════════════════════════════════
-        // Keepalive & timeout (main thread)
-        // ═══════════════════════════════════════════════════════════════
-
-        private void ProcessKeepalive()
-        {
-            if (_connectedPeerIds.Count == 0) return;
-
-            long nowMs = _clock.ElapsedMilliseconds;
-            long timeoutMs = (long)(_config.TimeoutSeconds * 1000f);
-            long keepaliveIntervalMs = (long)(_config.KeepaliveInterval * 1000f);
-
-            // 1. Send keepalive pings if interval elapsed
-            if (nowMs - _lastKeepaliveMs > keepaliveIntervalMs)
-            {
-                _lastKeepaliveMs = nowMs;
-                byte[] keepalive = new byte[] { MARKER_KEEPALIVE };
-                foreach (var peerId in _connectedPeerIds)
+                if (!_pending.TryGetValue(message.Connection, out var pending)
+                    && !_peers.Values.Any(p => p.Connection == message.Connection && p.SteamId == message.SteamId)) return;
+                if (pending != null && pending.SteamId != message.SteamId) return;
+                // The host's lobby-member callback can arrive after the native connection.
+                // Accept the socket promptly, but publish no game state until membership is visible.
+                if (!_lobby.HasValue || !_network.HasMember(_lobby.Value, message.SteamId)) return;
+                if (data.Length < 11 || data[10] != data.Length - 11) return;
+                ulong nonce = BitConverter.ToUInt64(data, 2);
+                if (nonce == 0 || Encoding.UTF8.GetString(data, 11, data[10]) != Version)
+                { _pending.Remove(message.Connection); _network.Close(message.Connection, "Incompatible mod version"); return; }
+                if (_steamPeers.TryGetValue(message.SteamId, out var peer) && peer.Nonce != nonce)
+                { EndPeer(peer, "Player started a new session"); peer = null; }
+                bool added = peer == null;
+                if (added)
                 {
-                    if (IsHost)
-                    {
-                        if (_peerSteamIds.TryGetValue(peerId, out SteamId steamId))
-                        {
-                            SteamNetworking.SendP2PPacket(
-                                steamId, keepalive, keepalive.Length,
-                                CH_UNRELIABLE, P2PSend.UnreliableNoDelay);
-                        }
-                    }
-                    else if (peerId == 1)
-                    {
-                        SteamNetworking.SendP2PPacket(
-                            _hostSteamId, keepalive, keepalive.Length,
-                            CH_UNRELIABLE, P2PSend.UnreliableNoDelay);
-                    }
+                    if (_config.MaxConnections >= 0 && _peers.Count >= _config.MaxConnections)
+                    { _pending.Remove(message.Connection); _network.Close(message.Connection, "Lobby full"); return; }
+                    peer = new Peer { Id = _nextPeerId++, SteamId = message.SteamId, Nonce = nonce };
+                    _peers.TryAdd(peer.Id, peer); _steamPeers.Add(peer.SteamId, peer); _connectedPeerIds.Add(peer.Id);
                 }
+                if (peer.Connection != 0 && peer.Connection != message.Connection) _network.Close(peer.Connection, "Connection replaced");
+                peer.Connection = message.Connection;
+                _pending.Remove(message.Connection);
+                Received(peer);
+                var welcome = new byte[26]; welcome[0] = Control; welcome[1] = Welcome;
+                Buffer.BlockCopy(BitConverter.GetBytes(nonce), 0, welcome, 2, 8);
+                Buffer.BlockCopy(BitConverter.GetBytes(_hostNonce), 0, welcome, 10, 8);
+                Buffer.BlockCopy(BitConverter.GetBytes(peer.Id), 0, welcome, 18, 8);
+                _network.Send(peer.Connection, welcome, true);
+                if (added) OnPeerConnected?.Invoke(peer.Id);
             }
-
-            // 2. Check for timed-out peers
-            List<ulong> timedOut = null;
-            foreach (var kvp in _lastReceivedMs)
+            else if (!IsHost && data[1] == Welcome && data.Length == 26 && _nativeConnected)
             {
-                if (nowMs - kvp.Value > timeoutMs)
+                ulong nonce = BitConverter.ToUInt64(data, 2), hostNonce = BitConverter.ToUInt64(data, 10), id = BitConverter.ToUInt64(data, 18);
+                if (nonce != _nonce || hostNonce == 0 || id <= 1) return;
+                if (IsConnected && (_hostNonce != hostNonce || LocalPeerId != id))
+                { Fail("The host session changed. Join the lobby again."); return; }
+                bool added = !IsConnected;
+                _hostNonce = hostNonce; LocalPeerId = id; IsConnected = true;
+                if (!_peers.TryGetValue(1, out var peer))
                 {
-                    if (timedOut == null) timedOut = new List<ulong>();
-                    timedOut.Add(kvp.Key);
+                    peer = new Peer { Id = 1, SteamId = _hostSteamId };
+                    _peers.TryAdd(1, peer); _steamPeers.Add(_hostSteamId, peer); _connectedPeerIds.Add(1);
                 }
+                peer.Connection = message.Connection; Received(peer);
+                SetStatus("Steam connection established");
+                if (added) OnPeerConnected?.Invoke(1);
             }
-
-            if (timedOut != null)
+            else if (data[1] == Keepalive && data.Length == 2)
             {
-                foreach (ulong peerId in timedOut)
-                {
-                    Log.Warning(Tag, $"Peer {peerId} timed out ({_config.TimeoutSeconds}s no data)");
-
-                    if (_peerSteamIds.TryGetValue(peerId, out SteamId steamId))
-                    {
-                        SteamNetworking.CloseP2PSessionWithUser(steamId);
-                    }
-
-                    RemovePeer(peerId);
-
-                    if (!IsHost && peerId == 1)
-                        IsConnected = false;
-
-                    OnPeerDisconnected?.Invoke(peerId);
-                }
+                var peer = _peers.Values.FirstOrDefault(p => p.Connection == message.Connection && p.SteamId == message.SteamId);
+                if (peer != null) Received(peer);
             }
         }
 
-        // ═══════════════════════════════════════════════════════════════
-        // Lobby management
-        // ═══════════════════════════════════════════════════════════════
-
-        /// <summary>
-        /// Create a Steam lobby for game discovery. The lobby is created
-        /// asynchronously; metadata is set before making it visible so
-        /// it's fully searchable the moment it appears in the listing.
-        /// </summary>
-        private async void CreateLobbyAsync()
+        private void SendHello()
         {
-            try
-            {
-                // Check if transport was disposed/switched while awaiting
-                if (!_isRunning)
-                {
-                    Log.Debug(Tag, "CreateLobbyAsync cancelled — transport no longer running");
-                    return;
-                }
-
-                int maxMembers = _config.MaxConnections > 0 ? _config.MaxConnections + 1 : 8;
-                Log.Info(Tag, $"Requesting Steam lobby creation with maxMembers={maxMembers}...");
-                var lobby = await SteamMatchmaking.CreateLobbyAsync(maxMembers);
-
-                // Check again after await
-                if (!_isRunning)
-                {
-                    Log.Debug(Tag, "CreateLobbyAsync cancelled after await — transport no longer running");
-                    if (lobby.HasValue)
-                    {
-                        try { lobby.Value.Leave(); } catch { }
-                    }
-                    return;
-                }
-
-                if (!lobby.HasValue)
-                {
-                    Log.Error(Tag, "SteamMatchmaking.CreateLobbyAsync returned null — lobby creation failed");
-                    return;
-                }
-
-                _currentLobby = lobby.Value;
-                Log.Info(Tag, $"Lobby created: id={_currentLobby.Value.Id}, " +
-                    $"owner={_currentLobby.Value.Owner.Name} (SteamId={_currentLobby.Value.Owner.Id})");
-
-                SetLobbyMetadata();
-            }
-            catch (Exception ex)
-            {
-                Log.Error(Tag, $"Failed to create Steam lobby: {ex.GetType().Name}: {ex.Message}");
-            }
+            byte[] version = Encoding.UTF8.GetBytes(Version);
+            if (version.Length > 128) throw new InvalidOperationException("Mod version is too long.");
+            var data = new byte[11 + version.Length]; data[0] = Control; data[1] = Hello; data[10] = (byte)version.Length;
+            Buffer.BlockCopy(BitConverter.GetBytes(_nonce), 0, data, 2, 8);
+            Buffer.BlockCopy(version, 0, data, 11, version.Length);
+            _network.Send(_clientConnection, data, true); _lastHello = _now();
         }
 
-        /// <summary>
-        /// Set all lobby metadata keys. Called after lobby creation and
-        /// whenever settings change so the lobby browser always shows
-        /// current information.
-        /// </summary>
-        private void SetLobbyMetadata()
+        private void Tick()
         {
-            if (!_currentLobby.HasValue) return;
-
-            string serverName = ModConfig.HostServerName?.Value ?? "TCA Server";
-            string hostSteamId = SteamClient.SteamId.Value.ToString();
-            string hostName = SteamClient.Name ?? "Host";
-            string version = TCAMultiplayer.Core.PluginMetadata.Version;
-
-            _currentLobby.Value.SetData("game", "TCAMP");
-            _currentLobby.Value.SetData("name", serverName);
-            _currentLobby.Value.SetData("host_name", hostName);
-            _currentLobby.Value.SetData("version", version);
-            _currentLobby.Value.SetData("host_steamid", hostSteamId);
-
-            // Set map if known (the lobby browser displays this)
-            if (!string.IsNullOrEmpty(_currentMapName))
-                _currentLobby.Value.SetData("map", _currentMapName);
-
-            // Apply lobby visibility from config
-            string lobbyType = ModConfig.HostSteamLobbyType?.Value?.Trim() ?? "Public";
-            if (string.Equals(lobbyType, "FriendsOnly", StringComparison.OrdinalIgnoreCase))
+            long now = _now(), timeout = (long)(Math.Max(.1f, _config.TimeoutSeconds) * 1000);
+            long deadline = timeout + (long)(Math.Max(0, _config.ReconnectGraceSeconds) * 1000);
+            if (IsHost && !_lobby.HasValue && now - _started > Math.Max(15000, deadline))
+            { Fail("Steam lobby creation timed out. Check your internet connection and try again."); return; }
+            if (!IsHost && !IsConnected && now - _started > Math.Max(15000, deadline))
+            { Fail("Steam could not reach the host. Check that Steam and your internet connection are online."); return; }
+            long pendingTimeout = Math.Min(Math.Max(10000, deadline), PendingHandshakeTimeoutMs);
+            foreach (var pending in _pending.ToArray())
+                if (now - pending.Value.Started > pendingTimeout)
+                { _pending.Remove(pending.Key); _network.Close(pending.Key, "Join handshake timed out"); }
+            foreach (var peer in _peers.Values.ToArray())
             {
-                _currentLobby.Value.SetFriendsOnly();
-                Log.Info(Tag, $"Lobby {_currentLobby.Value.Id} set to FriendsOnly");
+                long silence = now - peer.LastReceived;
+                if (silence > deadline) { EndPeer(peer, "Connection timed out after retrying"); if (!_running) return; }
+                else if (silence > timeout) MarkRecovering(peer);
             }
-            else
-            {
-                _currentLobby.Value.SetPublic();
-                Log.Info(Tag, $"Lobby {_currentLobby.Value.Id} set to Public");
-            }
-
-            _currentLobby.Value.SetJoinable(true);
-
-            Log.Info(Tag, $"Lobby metadata set: game=TCAMP, name={serverName}, " +
-                $"map={_currentMapName ?? "<not set>"}, host_steamid={hostSteamId}, " +
-                $"type={lobbyType}, joinable=true, " +
-                $"members={_currentLobby.Value.MemberCount}/{_currentLobby.Value.MaxMembers}");
+            if (!IsHost && _lobby.HasValue && _joinTask == null && _clientConnection == 0 && now >= _nextConnect) OpenClientConnection();
+            if (!IsHost && _nativeConnected && (!IsConnected || _peers[1].Connection == 0) && now - _lastHello >= 1000) SendHello();
+            if (now - _lastKeepalive < Math.Max(.05f, _config.KeepaliveInterval) * 1000) return;
+            _lastKeepalive = now;
+            foreach (var peer in _peers.Values) if (peer.Connection != 0) _network.Send(peer.Connection, new byte[] { Control, Keepalive }, false);
         }
 
-        /// <summary>
-        /// Update the lobby's <c>map</c> metadata when the host changes maps.
-        /// This ensures the lobby browser always shows the current map.
-        /// </summary>
+        private void Received(Peer peer)
+        {
+            peer.LastReceived = _now();
+            if (peer.Recovering) SetStatus("Connection recovered");
+            peer.Recovering = false;
+        }
+        private void MarkRecovering(Peer peer)
+        {
+            if (!peer.Recovering) SetStatus("Connection interrupted; waiting for the network to recover...");
+            peer.Recovering = true;
+        }
+        internal static bool CanRetry(NetConnectionEnd reason) => reason == NetConnectionEnd.Remote_Timeout
+            || reason == NetConnectionEnd.Misc_Timeout || reason == NetConnectionEnd.Misc_SteamConnectivity
+            || reason == NetConnectionEnd.Local_OfflineMode || reason == NetConnectionEnd.Local_ManyRelayConnectivity
+            || reason == NetConnectionEnd.Local_NetworkConfig || reason == NetConnectionEnd.Local_P2P_ICE_NoPublicAddresses
+            || reason == NetConnectionEnd.Remote_P2P_ICE_NoPublicAddresses
+            || reason == NetConnectionEnd.Misc_NoRelaySessionsToClient || reason == NetConnectionEnd.Misc_P2P_Rendezvous
+            || reason == NetConnectionEnd.Misc_P2P_NAT_Firewall || reason == NetConnectionEnd.Misc_PeerSentNoConnection;
+
+        private void EndPeer(Peer peer, string reason)
+        {
+            _peers.TryRemove(peer.Id, out _); _steamPeers.Remove(peer.SteamId); _connectedPeerIds.Remove(peer.Id);
+            if (peer.Connection != 0) _network.Close(peer.Connection, reason);
+            if (!IsHost) { Fail(reason); return; }
+            SetStatus(reason); OnPeerDisconnected?.Invoke(peer.Id);
+        }
+        private void Fail(string reason)
+        {
+            bool notifyClient = _running && !IsHost;
+            Disconnect(); SetStatus(reason);
+            if (notifyClient) OnPeerDisconnected?.Invoke(1);
+        }
+
+        public void Send(ulong peerId, byte[] data, bool reliable)
+        {
+            if (!_running || data == null || data.Length == 0 || !_peers.TryGetValue(peerId, out var peer) || peer.Connection == 0) return;
+            if (data.Length > SteamSocketsNetwork.MaxMessageBytes) throw new ArgumentException("Steam message exceeds its size limit.", nameof(data));
+            _network.Send(peer.Connection, data, reliable || data.Length > MaxUnreliableFrameBytes);
+        }
+        public void Broadcast(byte[] data, bool reliable, ulong? except = null)
+        { foreach (ulong peer in _peers.Keys) if (peer != except) Send(peer, data, reliable); }
+        public void DisconnectPeer(ulong peerId)
+        { if (_peers.TryGetValue(peerId, out var peer)) EndPeer(peer, "Disconnected by host"); }
         public void UpdateLobbyMap(string mapName)
-        {
-            _currentMapName = mapName;
-            if (!_currentLobby.HasValue) return;
+        { _map = mapName; if (IsHost && _lobby.HasValue) _network.UpdateMap(_lobby.Value, mapName); }
+        public void UpdateLobbyCapacity(int maxPlayersTotal)
+        { if (IsHost && _lobby.HasValue) _network.UpdateCapacity(_lobby.Value, Math.Max(1, maxPlayersTotal)); }
 
-            try
+        public NetworkQualitySnapshot GetNetworkQuality()
+        {
+            var result = NetworkQualitySnapshot.Empty(StatusMessage);
+            result.ConnectedPeerCount = _peers.Count;
+            result.RouteDescription = "SteamNetworkingSockets / Steam Datagram Relay";
+            foreach (var peer in _peers.Values)
             {
-                _currentLobby.Value.SetData("map", mapName ?? "");
-                Log.Debug(Tag, $"Lobby map metadata updated: {mapName}");
+                if (peer.Connection == 0) continue;
+                var status = _network.Status(peer.Connection);
+                if (!status.HasValue) continue;
+                result.HasData = true;
+                result.SmoothedRttMs = result.LastRttMs = Math.Max(result.SmoothedRttMs, status.Value.Ping);
+                result.RecentIncomingKbps += status.Value.InBytesPerSec * .008f;
+                result.RecentOutgoingKbps += status.Value.OutBytesPerSec * .008f;
+                result.SecondsSinceLastReceive = Math.Min(result.SecondsSinceLastReceive, (_now() - peer.LastReceived) / 1000f);
             }
-            catch (Exception ex)
-            {
-                Log.Warning(Tag, $"Failed to update lobby map metadata: {ex.Message}");
-            }
+            return result;
         }
 
-        // ═══════════════════════════════════════════════════════════════
-        // Shutdown
-        // ═══════════════════════════════════════════════════════════════
-
-        private void Shutdown()
+        public void Disconnect()
         {
-            _isRunning = false;
-            IsConnected = false;
-
-            UnsubscribeSteamEvents();
-
-            // Close all P2P sessions
-            foreach (var kvp in _peerSteamIds)
-            {
-                try { SteamNetworking.CloseP2PSessionWithUser(kvp.Value); }
-                catch (Exception ex) { Log.Debug(Tag, $"CloseP2PSessionWithUser error: {ex.Message}"); }
-            }
-
-            // Leave lobby
-            if (_currentLobby.HasValue)
-            {
-                try { _currentLobby.Value.Leave(); }
-                catch (Exception ex) { Log.Debug(Tag, $"Lobby leave error: {ex.Message}"); }
-                _currentLobby = null;
-            }
-
-            // Clear all peer state
-            _peerSteamIds.Clear();
-            _steamIdToPeerId.Clear();
-            _connectedPeerIds.Clear();
-            _lastReceivedMs.Clear();
-            _nextPeerId = 2;
-            LocalPeerId = 0;
-
-            // Drain any remaining queued events
-            while (_eventQueue.TryDequeue(out _)) { }
+            _running = false; IsConnected = false; _nativeConnected = false;
+            ulong localSteamId = _localSteamId; _localSteamId = 0;
+            ReleaseLobbyOwnership(localSteamId);
+            var lobbyTask = _lobbyTask; _lobbyTask = null;
+            if (_creatingLobby && lobbyTask != null) _ = LeaveCreatedLater(lobbyTask, localSteamId);
+            _creatingLobby = false;
+            var joinTask = _joinTask; _joinTask = null;
+            if (joinTask != null && _requestedLobby.HasValue) _ = LeaveJoinedLater(joinTask, _requestedLobby.Value, localSteamId);
+            if (_lobby.HasValue) LeaveIfUnowned(_lobby.Value, localSteamId);
+            _lobby = _requestedLobby = null;
+            foreach (var peer in _peers.Values) if (peer.Connection != 0) _network.Close(peer.Connection, "Left session");
+            foreach (uint connection in _pending.Keys) _network.Close(connection, "Left session");
+            if (_clientConnection != 0) _network.Close(_clientConnection, "Left session");
+            _network.Stop();
+            _peers.Clear(); _steamPeers.Clear(); _connectedPeerIds.Clear(); _pending.Clear();
+            _clientConnection = 0; _hostSteamId = 0; LocalPeerId = 0; _nextPeerId = 2;
         }
-
-        // ═══════════════════════════════════════════════════════════════
-        // Helpers
-        // ═══════════════════════════════════════════════════════════════
-
-        private static void ThrowIfSteamNotReady()
+        private void OwnLobby(Lobby lobby)
+        { lock (LobbyOwners) LobbyOwners[_localSteamId] = (this, lobby.Id.Value); }
+        private void ReleaseLobbyOwnership(ulong localSteamId)
         {
-            if (!SteamClient.IsValid)
+            lock (LobbyOwners)
+                if (localSteamId != 0 && LobbyOwners.TryGetValue(localSteamId, out var owner) && ReferenceEquals(owner.Owner, this)) LobbyOwners.Remove(localSteamId);
+        }
+        private void LeaveIfUnowned(Lobby lobby, ulong localSteamId)
+        {
+            lock (LobbyOwners)
             {
-                throw new InvalidOperationException(
-                    "Steam is not initialized. Ensure SteamClient.Init() has been called " +
-                    "before using SteamP2PTransport. The game must be launched through Steam.");
+                if (localSteamId == 0 || (LobbyOwners.TryGetValue(localSteamId, out var owner) && owner.Lobby == lobby.Id.Value)) return;
+                if (_network.IsReady) _network.LeaveLobby(lobby);
             }
+        }
+        // Capture the cancelled attempt's identity: this transport may start again before completion.
+        private async Task LeaveCreatedLater(Task<Lobby?> task, ulong localSteamId)
+        { try { var result = await task; if (result.HasValue) LeaveIfUnowned(result.Value, localSteamId); } catch (Exception ex) { Log.Debug(Tag, "Cancelled lobby creation: " + ex.Message); } }
+        private async Task LeaveJoinedLater(Task<RoomEnter> task, Lobby lobby, ulong localSteamId)
+        { try { if (await task == RoomEnter.Success) LeaveIfUnowned(lobby, localSteamId); } catch (Exception ex) { Log.Debug(Tag, "Cancelled lobby join: " + ex.Message); } }
+        public void Dispose() { if (_disposed) return; Disconnect(); _disposed = true; }
+        private void SetStatus(string message)
+        { if (StatusMessage == message) return; StatusMessage = message; Log.Info(Tag, message); OnStatusChanged?.Invoke(message); }
+        private static ulong NewNonce()
+        {
+            var bytes = new byte[8];
+            using (var rng = RandomNumberGenerator.Create()) do { rng.GetBytes(bytes); } while (BitConverter.ToUInt64(bytes, 0) == 0);
+            return BitConverter.ToUInt64(bytes, 0);
         }
     }
 }

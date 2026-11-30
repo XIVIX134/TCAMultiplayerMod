@@ -41,7 +41,8 @@ namespace TCAMultiplayer.Sync
         // REFLECTION REQUIRED: FlightControls/FlightInput are internal fields on UniAircraft/UniPilot
         private FieldInfo _flightControlsField;
         private FieldInfo _flightInputField;
-        private PropertyInfo _isAfterburningProp;
+        private Func<object, bool> _getIsAfterburning;
+        private object _frameFlightInput;
 
         // REFLECTION REQUIRED: StickAndRudder sub-object for raw input fallback
         private FieldInfo _stickAndRudderField;
@@ -72,8 +73,8 @@ namespace TCAMultiplayer.Sync
         // REFLECTION REQUIRED: LandingGear is not in the verified public API
         private FieldInfo _landingGearField;
         private PropertyInfo _landingGearProp;
-        private PropertyInfo _gearIsDownProp;
-        private PropertyInfo _weightOnWheelsProp;
+        private Func<object, bool> _getGearIsDown;
+        private Func<object, bool> _getWeightOnWheels;
 
         // REFLECTION REQUIRED: FlightStats not compile-time verified
         private PropertyInfo _flightStatsProp;
@@ -81,17 +82,12 @@ namespace TCAMultiplayer.Sync
 
         // REFLECTION REQUIRED: WeaponControls for flare/chaff firing state
         private FieldInfo _weaponControlsField;
-        private FieldInfo _isFlareFiringField;
-        private FieldInfo _isChaffFiringField;
+        private Func<object, bool> _getIsFlareFiring;
+        private Func<object, bool> _getIsChaffFiring;
 
         // REFLECTION REQUIRED: FireControl.IsNavMode not compile-time verified
         private FieldInfo _fireControlField;
-        private PropertyInfo _isNavModeProp;
-
-        // REFLECTION REQUIRED: Nozzle angle on engine is not verified public
-        private MethodInfo _getTrueNozzleAngleMethod;
-        private FieldInfo _vtolNozzleAngleField;
-        private PropertyInfo _nozzleAnalogProp;
+        private Func<object, bool> _getIsNavMode;
 
         // Cached sub-object references (refreshed when the aircraft instance changes)
         private object _cachedFlightInput;
@@ -121,15 +117,6 @@ namespace TCAMultiplayer.Sync
             _readSpeedAndBrake = ReadSpeedAndBrake;
             _readNozzleAngle = ReadNozzleAngle;
             _readFlags = ReadFlags;
-        }
-
-        /// <summary>
-        /// Read the current state of the local aircraft and produce a packet.
-        /// Called at send rate (e.g., 128Hz).
-        /// </summary>
-        public AircraftStatePacket ReadState(UniAircraft aircraft, ulong localPeerId)
-        {
-            return ReadState(aircraft, localPeerId, Time.time);
         }
 
         public AircraftStatePacket ReadState(UniAircraft aircraft, ulong localPeerId, float timestamp)
@@ -196,8 +183,11 @@ namespace TCAMultiplayer.Sync
             // out the others. (A shared try/catch here once caused remote landing gear to
             // oscillate: any throw before ReadFlags left the flags byte at its default 0
             // = "gear up", so packets alternated between real and default flag values.)
+            // Read live FlightInput once per tick (avoids double boxing the FlightInput struct).
+            _frameFlightInput = null;
             TryRead(_readThrottleAndAfterburner, aircraft, ref packet, "throttle");
             TryRead(_readControlInputs, aircraft, ref packet, "controls");
+            _frameFlightInput = null;
             TryRead(_readSpeedAndBrake, aircraft, ref packet, "speed");
             TryRead(_readNozzleAngle, aircraft, ref packet, "nozzle");
             TryRead(_readFlags, aircraft, ref packet, "flags");
@@ -210,6 +200,7 @@ namespace TCAMultiplayer.Sync
         {
             _reflectionInitialized = false;
             _cachedFlightInput = null;
+            _frameFlightInput = null;
             _cachedLandingGear = null;
             _cachedFlightStats = null;
             _cachedGun = null;
@@ -253,7 +244,7 @@ namespace TCAMultiplayer.Sync
             bool hasAfterburner = HasAfterburner(aircraft);
 
             // Try FlightInput first — primary source for player input
-            var flightInput = GetLiveFlightInput(aircraft);
+            var flightInput = _frameFlightInput ?? (_frameFlightInput = GetLiveFlightInput(aircraft));
             if (flightInput != null)
             {
                 // REFLECTION REQUIRED: FlightInput.Throttle is not compile-time accessible
@@ -263,9 +254,8 @@ namespace TCAMultiplayer.Sync
 
                 if (hasAfterburner)
                 {
-                    // REFLECTION REQUIRED: FlightInput.IsAfterburning is not compile-time accessible
-                    if (_isAfterburningProp != null)
-                        packet.Afterburner = Convert.ToBoolean(_isAfterburningProp.GetValue(flightInput));
+                    if (_getIsAfterburning != null)
+                        packet.Afterburner = _getIsAfterburning(flightInput);
 
                     if (!packet.Afterburner && _getInputAfterburner != null)
                         packet.Afterburner = _getInputAfterburner(flightInput) > 0f;
@@ -301,7 +291,7 @@ namespace TCAMultiplayer.Sync
         {
             // REFLECTION REQUIRED: FlightInput.Pitch/Roll/Yaw are private
             // (compiled getters — no boxing; prop-over-field priority baked in at init)
-            var flightInput = GetLiveFlightInput(aircraft);
+            var flightInput = _frameFlightInput ?? (_frameFlightInput = GetLiveFlightInput(aircraft));
             if (flightInput == null) return;
 
             if (_getPitch != null)
@@ -395,10 +385,9 @@ namespace TCAMultiplayer.Sync
                 packet.IsFiring = _cachedGun.IsFiring;
 
             // ── Gear down ──
-            // REFLECTION REQUIRED: LandingGear.IsGearLowered not compile-time verified
-            if (_cachedLandingGear != null && _gearIsDownProp != null)
+            if (_cachedLandingGear != null && _getGearIsDown != null)
             {
-                try { packet.GearDown = Convert.ToBoolean(_gearIsDownProp.GetValue(_cachedLandingGear)); }
+                try { packet.GearDown = _getGearIsDown(_cachedLandingGear); }
                 catch { packet.GearDown = true; }
             }
             else
@@ -407,10 +396,9 @@ namespace TCAMultiplayer.Sync
             }
 
             // ── Weight on wheels ──
-            // REFLECTION REQUIRED: LandingGear.IsWeightOnWheels not compile-time verified
-            if (_cachedLandingGear != null && _weightOnWheelsProp != null)
+            if (_cachedLandingGear != null && _getWeightOnWheels != null)
             {
-                try { packet.IsWeightOnWheels = Convert.ToBoolean(_weightOnWheelsProp.GetValue(_cachedLandingGear)); }
+                try { packet.IsWeightOnWheels = _getWeightOnWheels(_cachedLandingGear); }
                 catch { packet.IsWeightOnWheels = true; }
             }
             else
@@ -427,7 +415,6 @@ namespace TCAMultiplayer.Sync
 
         private void ReadCountermeasureState(UniAircraft aircraft, ref AircraftStatePacket packet)
         {
-            // REFLECTION REQUIRED: WeaponControls.IsFlareFiring/IsChaffFiring not compile-time verified
             if (_weaponControlsField == null) return;
 
             try
@@ -435,18 +422,17 @@ namespace TCAMultiplayer.Sync
                 var weaponInput = _weaponControlsField.GetValue(aircraft);
                 if (weaponInput == null) return;
 
-                if (_isFlareFiringField != null)
-                    packet.IsFlareFiring = Convert.ToBoolean(_isFlareFiringField.GetValue(weaponInput));
+                if (_getIsFlareFiring != null)
+                    packet.IsFlareFiring = _getIsFlareFiring(weaponInput);
 
-                if (_isChaffFiringField != null)
-                    packet.IsChaffFiring = Convert.ToBoolean(_isChaffFiringField.GetValue(weaponInput));
+                if (_getIsChaffFiring != null)
+                    packet.IsChaffFiring = _getIsChaffFiring(weaponInput);
             }
             catch { /* Countermeasure state non-critical */ }
         }
 
         private void ReadNavMode(UniAircraft aircraft, ref AircraftStatePacket packet)
         {
-            // REFLECTION REQUIRED: FireControl field and IsNavMode not compile-time verified
             packet.IsNavMode = true; // Default to safe (gun safety on)
 
             if (_fireControlField == null) return;
@@ -454,8 +440,8 @@ namespace TCAMultiplayer.Sync
             try
             {
                 var fc = _fireControlField.GetValue(aircraft);
-                if (fc != null && _isNavModeProp != null)
-                    packet.IsNavMode = Convert.ToBoolean(_isNavModeProp.GetValue(fc));
+                if (fc != null && _getIsNavMode != null)
+                    packet.IsNavMode = _getIsNavMode(fc);
             }
             catch { /* NavMode non-critical — default to safe */ }
         }
@@ -576,8 +562,8 @@ namespace TCAMultiplayer.Sync
                 initFlightInput, "FlightInput.Throttle");
             _getInputAfterburner = CreateFloatGetter(null, inputType.GetField("Afterburner", flags),
                 initFlightInput, "FlightInput.Afterburner");
-            _isAfterburningProp = inputType.GetProperty("IsAfterburning", flags);
-            _nozzleAnalogProp = inputType.GetProperty("NozzleAnalog", flags);
+            _getIsAfterburning = CreateBoolGetter(inputType.GetProperty("IsAfterburning", flags), null,
+                initFlightInput, "FlightInput.IsAfterburning");
 
             // REFLECTION REQUIRED: StickAndRudder sub-object for raw input fallback
             _stickAndRudderField = inputType.GetField("StickAndRudder", flags);
@@ -624,11 +610,6 @@ namespace TCAMultiplayer.Sync
             _getEngineAfterburner = CreateFloatGetter(null, engineType.GetField("Afterburner", flags),
                 engine, "UniEngine.Afterburner");
 
-            // REFLECTION REQUIRED: Nozzle angle methods/fields on engine
-            _getTrueNozzleAngleMethod = engineType.GetMethod("GetTrueNozzleAngle",
-                BindingFlags.Public | BindingFlags.Instance);
-            _vtolNozzleAngleField = engineType.GetField("VTOLNozzleAngle",
-                BindingFlags.Public | BindingFlags.Instance);
         }
 
         private void InitLandingGear(UniAircraft aircraft, Type acType, BindingFlags flags)
@@ -653,8 +634,10 @@ namespace TCAMultiplayer.Sync
             if (_cachedLandingGear == null) return;
 
             var gearType = _cachedLandingGear.GetType();
-            _gearIsDownProp = gearType.GetProperty("IsGearLowered", flags);
-            _weightOnWheelsProp = gearType.GetProperty("IsWeightOnWheels", flags);
+            _getGearIsDown = CreateBoolGetter(gearType.GetProperty("IsGearLowered", flags), null,
+                _cachedLandingGear, "LandingGear.IsGearLowered");
+            _getWeightOnWheels = CreateBoolGetter(gearType.GetProperty("IsWeightOnWheels", flags), null,
+                _cachedLandingGear, "LandingGear.IsWeightOnWheels");
         }
 
         private void InitFlightStats(UniAircraft aircraft, Type acType, BindingFlags flags)
@@ -696,8 +679,8 @@ namespace TCAMultiplayer.Sync
             if (wi == null) return;
 
             var wiType = wi.GetType();
-            _isFlareFiringField = wiType.GetField("IsFlareFiring", flags);
-            _isChaffFiringField = wiType.GetField("IsChaffFiring", flags);
+            _getIsFlareFiring = CreateBoolGetter(null, wiType.GetField("IsFlareFiring", flags), wi, "WeaponControls.IsFlareFiring");
+            _getIsChaffFiring = CreateBoolGetter(null, wiType.GetField("IsChaffFiring", flags), wi, "WeaponControls.IsChaffFiring");
         }
 
         private void InitFireControl(UniAircraft aircraft, Type acType, BindingFlags flags)
@@ -709,7 +692,7 @@ namespace TCAMultiplayer.Sync
             var fc = _fireControlField.GetValue(aircraft);
             if (fc == null) return;
 
-            _isNavModeProp = fc.GetType().GetProperty("IsNavMode", flags);
+            _getIsNavMode = CreateBoolGetter(fc.GetType().GetProperty("IsNavMode", flags), null, fc, "FireControl.IsNavMode");
         }
 
         // ════════════════════════════════════════════════════════════════
@@ -784,6 +767,39 @@ namespace TCAMultiplayer.Sync
             return Expression.Call(
                 typeof(Convert).GetMethod(nameof(Convert.ToSingle), new[] { typeof(object) }),
                 Expression.Convert(value, typeof(object)));
+        }
+
+        private static Func<object, bool> CreateBoolGetter(
+            PropertyInfo prop, FieldInfo field, object probeInstance, string debugName)
+        {
+            MemberInfo member = prop != null ? (MemberInfo)prop : field;
+            if (member == null) return null;
+
+            try
+            {
+                var obj = Expression.Parameter(typeof(object), "o");
+                var typed = Expression.Convert(obj, member.DeclaringType);
+                Expression access = prop != null
+                    ? Expression.Property(typed, prop)
+                    : (Expression)Expression.Field(typed, field);
+                Expression coerced = access.Type == typeof(bool)
+                    ? access
+                    : Expression.Call(
+                        typeof(Convert).GetMethod(nameof(Convert.ToBoolean), new[] { typeof(object) }),
+                        Expression.Convert(access, typeof(object)));
+                var getter = Expression.Lambda<Func<object, bool>>(coerced, obj).Compile();
+                if (probeInstance != null)
+                    getter(probeInstance);
+                return getter;
+            }
+            catch (Exception ex)
+            {
+                Log.Warning("STATE-READ",
+                    $"Compiled bool getter for '{debugName}' unavailable ({ex.GetType().Name}) — using reflection fallback");
+                if (prop != null)
+                    return o => Convert.ToBoolean(prop.GetValue(o));
+                return o => Convert.ToBoolean(field.GetValue(o));
+            }
         }
     }
 }

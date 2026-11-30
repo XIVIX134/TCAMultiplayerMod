@@ -24,6 +24,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 . (Join-Path $PSScriptRoot "ReleaseCommon.ps1")
+. (Join-Path $PSScriptRoot "ReleaseSourceSnapshot.ps1")
 
 function Test-LastCommand {
     param([string]$Description)
@@ -48,6 +49,7 @@ function Get-IssueReference {
 }
 
 $root = Get-TcampRepositoryRoot
+$sourceSnapshot = $null
 Push-Location $root
 try {
     $versionInfo = ConvertTo-TcampReleaseVersion -Version $Version
@@ -76,8 +78,9 @@ try {
         Invoke-TcampCheckedCommand -FilePath "gh" -Arguments @("auth", "status")
     }
 
-    $projectPath = Resolve-TcampRepositoryPath -Path "src\TCAMP.csproj" -Root $root
-    $pluginMetadataPath = Resolve-TcampRepositoryPath -Path "src\Core\PluginMetadata.cs" -Root $root
+    $definitionPath = Resolve-TcampRepositoryPath -Path "src/Release.props" -Root $root
+    $definition = Get-TcampReleaseDefinition
+    if ($versionInfo.Branch -cne $definition.Version.Branch) { throw "Update the verified game target before releasing another branch." }
     $readmePath = Resolve-TcampRepositoryPath -Path "README.md" -Root $root
     $changelogPath = Resolve-TcampRepositoryPath -Path "CHANGELOG.md" -Root $root
 
@@ -103,18 +106,13 @@ try {
         throw "CHANGELOG.md already has a section for $tag."
     }
 
-    $projectText = [System.IO.File]::ReadAllText($projectPath)
-    $projectText = $projectText -replace '<Version>[^<]+</Version>', "<Version>$packageVersion</Version>"
-    $projectText = $projectText -replace '<AssemblyVersion>[^<]+</AssemblyVersion>', "<AssemblyVersion>$assemblyVersion</AssemblyVersion>"
-    $projectText = $projectText -replace '<FileVersion>[^<]+</FileVersion>', "<FileVersion>$assemblyVersion</FileVersion>"
-    $projectText = $projectText -replace '<InformationalVersion>[^<]+</InformationalVersion>', "<InformationalVersion>$packageVersion</InformationalVersion>"
-    Write-TcampUtf8NoBom -Path $projectPath -Content $projectText
-
-    $pluginMetadataText = [System.IO.File]::ReadAllText($pluginMetadataPath)
-    $pluginMetadataText = $pluginMetadataText -replace 'public const string Version = "[^"]+";', "public const string Version = `"$packageVersion`";"
-    Write-TcampUtf8NoBom -Path $pluginMetadataPath -Content $pluginMetadataText
+    $definitionText = [System.IO.File]::ReadAllText($definitionPath)
+    $definitionText = $definitionText -replace '<TcampVersion>[^<]+</TcampVersion>', "<TcampVersion>$packageVersion</TcampVersion>"
+    Write-TcampUtf8NoBom -Path $definitionPath -Content $definitionText
 
     $readmeText = [System.IO.File]::ReadAllText($readmePath)
+    $readmeText = [regex]::Replace($readmeText, '(?m)^(Current development build: \*\*)[^*]+(\*\*)',
+        { param($m) $m.Groups[1].Value + $packageVersion + $m.Groups[2].Value })
     $readmeText = [regex]::Replace(
         $readmeText,
         '(current public source release is `)v[^`]+(`)',
@@ -133,7 +131,7 @@ try {
         1)
     Write-TcampUtf8NoBom -Path $changelogPath -Content $changelogText
 
-    Invoke-TcampCheckedCommand -FilePath "git" -Arguments @("add", "CHANGELOG.md", "README.md", "src/TCAMP.csproj", "src/Core/PluginMetadata.cs")
+    Invoke-TcampCheckedCommand -FilePath "git" -Arguments @("add", "CHANGELOG.md", "README.md", "src/Release.props")
     if (!$StagedOnly) {
         Invoke-TcampCheckedCommand -FilePath "git" -Arguments @("add", "-A")
     }
@@ -148,16 +146,25 @@ try {
 
     Invoke-TcampCheckedCommand -FilePath (Join-Path $PSScriptRoot "AssertPublishable.ps1")
 
+    $sourceTree = (& git write-tree).Trim()
+    Test-LastCommand "Recording the staged release source tree"
+    $sourceSnapshot = New-TcampReleaseSourceSnapshot -Tree $sourceTree -Root $root
     $packageMetadataPath = Join-Path ([System.IO.Path]::GetTempPath()) "tcamp-release-$([System.Guid]::NewGuid()).json"
-    & (Join-Path $PSScriptRoot "PackageRelease.ps1") -Version $tag -MetadataPath $packageMetadataPath
-    if (!(Test-Path -LiteralPath $packageMetadataPath)) {
-        throw "Release package metadata was not written by PackageRelease.ps1."
-    }
-    $package = Get-Content -LiteralPath $packageMetadataPath -Raw | ConvertFrom-Json
-    Remove-Item -LiteralPath $packageMetadataPath -Force -ErrorAction SilentlyContinue
+    Push-Location $sourceSnapshot.Root
+    try {
+        & (Join-Path $sourceSnapshot.Root "scripts/PackageRelease.ps1") -Version $tag -MetadataPath $packageMetadataPath -OutputRoot (Join-Path $root 'release')
+        if (!(Test-Path -LiteralPath $packageMetadataPath)) {
+            throw "Release package metadata was not written by PackageRelease.ps1."
+        }
+        $package = Get-Content -LiteralPath $packageMetadataPath -Raw | ConvertFrom-Json
 
-    if ($RunTests) {
-        Invoke-TcampCheckedCommand -FilePath "dotnet" -Arguments @("test", ".\TCAMP.sln", "-c", "Release")
+        if ($RunTests) {
+            Invoke-TcampCheckedCommand -FilePath "dotnet" -Arguments @("test", ".\TCAMP.sln", "-c", "Release")
+        }
+    }
+    finally {
+        Pop-Location
+        Remove-Item -LiteralPath $packageMetadataPath -Force -ErrorAction SilentlyContinue
     }
 
     if ([string]::IsNullOrWhiteSpace($Message)) {
@@ -171,9 +178,17 @@ try {
             $commitArgs += @("-m", "Fixes $issueRef")
         }
     }
+    $treeBeforeCommit = (& git write-tree).Trim()
+    Test-LastCommand "Checking the release index before committing"
+    if ($treeBeforeCommit -cne $sourceTree) { throw 'The staged source changed during packaging. No release commit or tag was created; rerun the release.' }
     Invoke-TcampCheckedCommand -FilePath "git" -Arguments $commitArgs
 
-    Invoke-TcampCheckedCommand -FilePath "git" -Arguments @("tag", "-a", $tag, "-m", $tag)
+    $releaseCommit = (& git rev-parse HEAD).Trim()
+    Test-LastCommand "Reading the release commit"
+    $committedTree = (& git rev-parse "$releaseCommit`^{tree}").Trim()
+    Test-LastCommand "Checking the committed release source tree"
+    if ($committedTree -cne $sourceTree) { throw 'The release commit differs from the packaged source (for example, a commit hook changed it). No release tag was created.' }
+    Invoke-TcampCheckedCommand -FilePath "git" -Arguments @("tag", "-a", $tag, $releaseCommit, "-m", $tag)
 
     if ($NoPush) {
         Write-Host "Created local commit, tag, and package for $tag. -NoPush was set, so nothing was pushed or uploaded."
@@ -183,32 +198,29 @@ try {
     Invoke-TcampCheckedCommand -FilePath "git" -Arguments @("push", "origin", $branch)
     Invoke-TcampCheckedCommand -FilePath "git" -Arguments @("push", "origin", $tag)
 
+    # Keep old /releases/latest clients on their existing compatible Stable release.
+    $legacyLatest = (& gh api repos/XIVIX134/TCAMultiplayerMod/releases/latest --jq .tag_name).Trim()
+    Test-LastCommand "Reading the legacy latest release"
     & gh release view $tag *> $null
-    $releaseExists = $LASTEXITCODE -eq 0
-
-    if ($releaseExists) {
-        Invoke-TcampCheckedCommand -FilePath "gh" -Arguments @(
-            "release", "upload", $tag, $package.ZipPath, $package.DllSha256Path, "--clobber")
-        Invoke-TcampCheckedCommand -FilePath "gh" -Arguments @(
-            "release", "edit", $tag, "--notes", $releaseNotes)
-    }
-    else {
-        $releaseArgs = @(
-            "release", "create", $tag,
-            $package.ZipPath,
-            $package.DllSha256Path,
-            "--title", $tag,
-            "--notes", $releaseNotes,
-            "--verify-tag")
-
+    if ($LASTEXITCODE -eq 0) { throw "Release $tag already exists; published assets are immutable." }
+    $notesPath = Join-Path ([IO.Path]::GetTempPath()) ("tcamp-notes-" + [Guid]::NewGuid() + ".md")
+    try {
+        Write-TcampUtf8NoBom $notesPath $releaseNotes
+        $releaseArgs = @("release", "create", $tag, $package.ZipPath, $package.DllSha256Path,
+            $package.ZipSha256Path, $package.CatalogEntryPath, "--title", $tag, "--notes-file", $notesPath,
+            "--verify-tag", "--latest=false")
         if ($Draft) { $releaseArgs += "--draft" }
-        if ($Prerelease) { $releaseArgs += "--prerelease" }
-
+        if ($Prerelease -or $versionInfo.Branch -eq 'T') { $releaseArgs += "--prerelease" }
         Invoke-TcampCheckedCommand -FilePath "gh" -Arguments $releaseArgs
-    }
+    } finally { Remove-Item -LiteralPath $notesPath -ErrorAction SilentlyContinue }
+    $latestAfter = (& gh api repos/XIVIX134/TCAMultiplayerMod/releases/latest --jq .tag_name).Trim()
+    Test-LastCommand "Verifying the legacy latest release"
+    if ($latestAfter -ne $legacyLatest) { throw "Legacy latest changed unexpectedly. Restore $legacyLatest before distributing this release." }
+    Write-Host "Release assets uploaded. The catalog entry remains unapproved until verified and added to updates.json."
 
     gh release view $tag --json tagName,url,assets
 }
 finally {
     Pop-Location
+    if ($null -ne $sourceSnapshot) { Remove-TcampReleaseSourceSnapshot $sourceSnapshot }
 }

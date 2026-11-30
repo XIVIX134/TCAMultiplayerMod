@@ -63,6 +63,16 @@ namespace TCAMultiplayer.Combat
         private readonly List<ulong> _scratchLockerIds = new List<ulong>();
 
         private Target _lastLockedTarget;
+        private uint _lockSequence;
+        // Each lock is scoped to the locker's current world aircraft stream.
+        private Func<ulong, uint?> _aircraftInputStream;
+        internal void UseWorldAuthority(Func<ulong, uint?> aircraftInputStream)
+            => _aircraftInputStream = aircraftInputStream ?? throw new ArgumentNullException(nameof(aircraftInputStream));
+        private readonly Dictionary<ulong, (WorldScope Scope, uint Life, uint Stream, uint Sequence)> _lockVersions
+            = new Dictionary<ulong, (WorldScope, uint, uint, uint)>();
+        private WorldScope _localLockScope;
+        private uint _localLockLife, _localLockStream;
+        private bool _hasLocalLockStream;
         private ulong _lastLockedPeerId;
         private bool _lastRadarActive;
         private Radar _localRadar;
@@ -141,9 +151,21 @@ namespace TCAMultiplayer.Combat
                 _lastLockedPeerId = 0;
                 if (_localRadar == null) return;
                 _lastRadarActive = _localRadar.IsActive;
+                SendRadarLockPacket(0, false);
                 Log.Info(Tag, "Local radar (re)acquired — monitoring for locks");
             }
             if (_localRadar == null) return;
+
+            // The host advances the existing aircraft stream only after verified
+            // entry and a successfully published new pose. A lock may have changed
+            // before that marker reached us, so republish even if its target stayed
+            // unchanged. Merely resetting a receive counter on disconnect would
+            // allow delayed reliable requests to revive the old stream's lock.
+            if (!_session.IsHost && NeedsStreamPublication())
+            {
+                ulong target = _localRadar.IsActive ? ResolveNetworkTargetId(_localRadar.LockedTarget) : 0;
+                SendRadarLockPacket(target, target != 0);
+            }
 
             CheckRadarActiveState();
             if (!_lastRadarActive) return;
@@ -158,10 +180,11 @@ namespace TCAMultiplayer.Combat
             _lastRadarActive = currentActive;
             if (!currentActive && _lastLockedTarget != null)
             {
-                SendRadarLockPacket(0, false);
                 _lastLockedTarget = null;
                 Log.Info(Tag, "Radar deactivated, sent unlock");
             }
+            ulong target = currentActive ? ResolveNetworkTargetId(_localRadar.LockedTarget) : 0;
+            SendRadarLockPacket(target, target != 0);
         }
 
         private void CheckLockedTargetState()
@@ -203,24 +226,57 @@ namespace TCAMultiplayer.Combat
 
         private void SendRadarLockPacket(ulong targetId, bool isLocked)
         {
-            var packet = new RadarLockPacket
+            if (!TryCreateRadarLockPacket(targetId, isLocked, _localRadar?.IsActive == true, out var packet)) return;
+            var payload = PacketSerializer.SerializeRadarLock(packet);
+            var frame = PacketSerializer.Serialize(PacketType.RadarLock, payload);
+            _connection.BroadcastReliable(frame);
+        }
+
+        private bool NeedsStreamPublication()
+        {
+            uint? stream = _aircraftInputStream?.Invoke(_session.LocalPeerId);
+            return stream.HasValue && (!_hasLocalLockStream || _localLockStream != stream.Value
+                || _localLockLife != _session.GetLocalPlayer()?.LifeId
+                || !_localLockScope.Equals(new WorldScope(_session.SessionId, _session.MatchId)));
+        }
+
+        internal bool TryCreateRadarLockPacket(ulong targetId, bool isLocked, bool radarActive, out RadarLockPacket packet)
+        {
+            packet = default;
+            if (_disposed || _session.IsHost || _session.RestoreAircraftOnJoin) return false;
+            var local = _session.GetLocalPlayer();
+            if (_session.SessionId == 0 || _session.MatchId == 0 || local == null || local.LifeId == 0) return false;
+            uint? stream = _aircraftInputStream?.Invoke(_session.LocalPeerId);
+            if (!stream.HasValue) return false;
+            var scope = new WorldScope(_session.SessionId, _session.MatchId);
+            if (!_hasLocalLockStream || !_localLockScope.Equals(scope) || _localLockLife != local.LifeId
+                || _localLockStream != stream.Value)
             {
+                _lockSequence = 0;
+                _localLockScope = scope; _localLockLife = local.LifeId; _localLockStream = stream.Value;
+                _hasLocalLockStream = true;
+            }
+            if (++_lockSequence == 0) _lockSequence = 1;
+            packet = new RadarLockPacket
+            {
+                SessionId = _session.SessionId, MatchId = _session.MatchId, LifeId = local.LifeId,
+                TargetLifeId = _session.GetPlayer(targetId)?.LifeId ?? 0, Sequence = _lockSequence,
+                AircraftStream = stream.Value, RadarActive = local.IsAlive && radarActive,
                 LockerId = _session.LocalPeerId,
                 TargetId = targetId,
                 IsLocked = isLocked,
                 LockType = 0 // radar
             };
 
-            var payload = PacketSerializer.SerializeRadarLock(packet);
-            var frame = PacketSerializer.Serialize(PacketType.RadarLock, payload);
-            _connection.BroadcastReliable(frame);
+            return true;
         }
 
         // ── Inbound: handle radar lock/unlock from remote peers ──────
 
         private void HandleRadarLockRaw(ulong fromPeerId, byte[] data)
         {
-            if (_disposed) return;
+            // Only the host admits lock intent; clients receive radar state through world records.
+            if (_disposed || !_session.IsHost) return;
 
             var (_, payload) = PacketSerializer.Deserialize(data);
             if (payload == null)
@@ -230,12 +286,154 @@ namespace TCAMultiplayer.Combat
             }
 
             var packet = PacketSerializer.DeserializeRadarLock(payload);
+            if (TryAcceptRadarLock(fromPeerId, packet)) HandleRadarLockPacket(packet);
+        }
+
+        internal bool TryAcceptRadarLock(ulong fromPeerId, RadarLockPacket packet)
+        {
+            if (_disposed || !_session.IsHost || !IsCurrentLock(packet)) return false;
             if (_session.IsHost && fromPeerId != _session.LocalPeerId && packet.LockerId != fromPeerId)
             {
                 Log.Warning(Tag, $"Rejected RadarLock from peer {fromPeerId} for locker {packet.LockerId}");
-                return;
+                return false;
             }
-            HandleRadarLockPacket(packet);
+            var scope = new WorldScope(packet.SessionId, packet.MatchId);
+            if (_lockVersions.TryGetValue(packet.LockerId, out var last) && last.Scope.Equals(scope)
+                && last.Life == packet.LifeId && last.Stream == packet.AircraftStream
+                && !ReplicatedWorld.Newer(packet.Sequence, last.Sequence)) return false;
+            _lockVersions[packet.LockerId] = (scope, packet.LifeId, packet.AircraftStream, packet.Sequence);
+            // A newly admitted intent supersedes queued work even when it can
+            // apply immediately. Otherwise an older missing target can win later.
+            _pendingLocks.Remove(packet.LockerId);
+            return true;
+        }
+
+        private bool IsCurrentLock(RadarLockPacket packet)
+        {
+            var owner = _session.GetPlayer(packet.LockerId);
+            if (packet.SessionId == 0 || packet.SessionId != _session.SessionId
+                || packet.MatchId == 0 || packet.MatchId != _session.MatchId || packet.Sequence == 0 || packet.LifeId == 0
+                || owner == null || packet.LifeId != owner.LifeId || !owner.IsConnected || owner.IsJoiningMission
+                || !owner.IsAlive || owner.IsAwaitingRespawn
+                || (packet.IsLocked && packet.TargetLifeId != (_session.GetPlayer(packet.TargetId)?.LifeId ?? 0))) return false;
+            uint? stream = _aircraftInputStream?.Invoke(packet.LockerId);
+            return stream.HasValue && packet.AircraftStream == stream.Value;
+        }
+
+        // Only the caller's scoped local reconstruction proof invokes this.
+        // Ordinary owner polling must never replay canonical radar intent over
+        // the pilot's current controls. Resolve the provider again: reconstruction
+        // can replace the aircraft after this frame's lookup was already cached.
+        internal bool RestoreLocalWorldRadar(Target target, bool active)
+        {
+            if (_disposed) return false;
+            var aircraft = _localAircraftProvider?.Invoke();
+            if (aircraft == null || !aircraft.IsInitialized || aircraft.Target == null) return false;
+            var radar = aircraft.Radar;
+            // The supported native UniAircraft always constructs Radar, including
+            // for default RadarData; there is no verified no-radar Data flag.
+            // Missing Radar therefore cannot prove even an inactive/no-lock state.
+            if (radar == null || !ReferenceEquals(radar.OwnTarget, aircraft.Target)) return false;
+
+            if (radar.IsActive != active) radar.SetActive(active);
+            int registrations = Radar.ActiveRadars.FindAll(r => ReferenceEquals(r, radar)).Count;
+            if (registrations != (active ? 1 : 0))
+            {
+                Radar.ActiveRadars.RemoveAll(r => ReferenceEquals(r, radar));
+                if (active) Radar.ActiveRadars.Add(radar);
+            }
+            if (target == null)
+            {
+                if (!ReferenceEquals(radar.LockedTarget, null)) radar.UnlockTarget();
+            }
+            else
+            {
+                // Preserve a matching native lock's time. A replacement Radar
+                // legitimately reacquires; no time is copied across lives/epochs
+                // or targets, and no second authority ledger is introduced.
+                if (!ApplyRemoteLock(radar, target)) return false;
+                if (!Radar.RadarLocked.TryGetValue(target, out var locked))
+                    Radar.RadarLocked[target] = locked = new HashSet<Radar>();
+                locked.Add(radar);
+            }
+            if (!ReferenceEquals(_localAircraftProvider?.Invoke(), aircraft)
+                || !ReferenceEquals(aircraft.Radar, radar)
+                || !NativeRadarMatches(radar, aircraft.Target, target, active)) return false;
+
+            _cachedLocalAircraft = aircraft;
+            _localAircraftCacheFrame = Time.frameCount;
+            _peerTargetCache.Clear();
+            _peerTargetCacheFrame = -1;
+            _localRadar = radar;
+            _lastLockedTarget = target;
+            _lastLockedPeerId = ResolveNetworkTargetId(target);
+            _lastRadarActive = active;
+            ResetFallbackRadarWarnState();
+            // Do not stamp _localLockScope/Life/Stream here. Reconnect still has
+            // to publish the restored state in its newly admitted input stream.
+            return true;
+        }
+
+        internal bool ApplyWorldRadar(ulong peer, Target target, bool active)
+        {
+            if (_disposed || peer == _session.LocalPeerId) return false;
+            if (!TryGetRemoteRadar(peer, out var radar)) radar = SetupRemoteRadar(peer, active);
+            if (radar == null) return false;
+            if (radar.IsActive != active) radar.SetActive(active);
+            // Registration can drift independently of IsActive. Mutate only this
+            // radar's membership; repeated checks never reactivate healthy radars.
+            int registrations = Radar.ActiveRadars.FindAll(r => ReferenceEquals(r, radar)).Count;
+            if (registrations != (active ? 1 : 0))
+            {
+                Radar.ActiveRadars.RemoveAll(r => ReferenceEquals(r, radar));
+                if (active) Radar.ActiveRadars.Add(radar);
+            }
+            if (target == null)
+            {
+                if (!ReferenceEquals(radar.LockedTarget, null)) radar.UnlockTarget();
+                if (_forcedLocalThreatTargets.ContainsKey(peer)) ClearForcedLocalThreat(peer, radar, refreshThreatWarning: true);
+            }
+            else
+            {
+                if (!IsLocalTarget(target) || !active) ClearForcedLocalThreat(peer, radar, refreshThreatWarning: false);
+                if (!ApplyRemoteLock(radar, target)) return false;
+                // Repair the managed registration without LockTarget: its native
+                // implementation resets lastLockTime even for the same target.
+                if (!Radar.RadarLocked.TryGetValue(target, out var locked))
+                    Radar.RadarLocked[target] = locked = new HashSet<Radar>();
+                locked.Add(radar);
+                if (active && IsLocalTarget(target))
+                {
+                    _forcedLocalThreatTargets[peer] = target;
+                    EnsureLocalThreatState(radar, target);
+                }
+            }
+            return WorldRadarMatches(peer, radar, target, active);
+        }
+
+        private bool WorldRadarMatches(ulong peer, Radar radar, Target target, bool active)
+        {
+            if (!IsRemoteRadarCurrent(peer, radar) || !NativeRadarMatches(radar, GetPeerTarget(peer), target, active)) return false;
+            if (target == null) return !_forcedLocalThreatTargets.ContainsKey(peer);
+            if (!active || !IsLocalTarget(target)) return !_forcedLocalThreatTargets.ContainsKey(peer);
+            var warning = FindLocalPlayerAircraft()?.ThreatWarning;
+            return radar.DetectedTargets.Contains(target) && Radar.RadarTracking.TryGetValue(target, out var tracking)
+                && tracking.Contains(radar) && (warning == null || (warning.IsActive && warning.Threats.Contains(radar)
+                    && warning.OwnRadar != null && ReferenceEquals(warning.OwnRadar.OwnTarget, target)));
+        }
+
+        internal static bool NativeRadarMatches(Radar radar, Target owner, Target target, bool active)
+            => radar != null && owner != null && ReferenceEquals(radar.OwnTarget, owner) && radar.IsActive == active
+                && ReferenceEquals(radar.LockedTarget, target)
+                && Radar.ActiveRadars.FindAll(r => ReferenceEquals(r, radar)).Count == (active ? 1 : 0)
+                && (target == null || (Radar.RadarLocked.TryGetValue(target, out var locked) && locked.Contains(radar)));
+
+        internal bool IsLatestAcceptedLock(RadarLockPacket packet)
+        {
+            return IsCurrentLock(packet) && _lockVersions.TryGetValue(packet.LockerId, out var latest)
+                && latest.Scope.Equals(new WorldScope(packet.SessionId, packet.MatchId))
+                && latest.Life == packet.LifeId && latest.Stream == packet.AircraftStream
+                && latest.Sequence == packet.Sequence;
         }
 
         private void HandleRadarLockPacket(RadarLockPacket packet)
@@ -245,8 +443,8 @@ namespace TCAMultiplayer.Combat
             // now (dead / no aircraft), returning early would leave the stale
             // pending lock behind — and ApplyPendingLocks would resurrect it
             // after the unlock was already received.
-            if (!packet.IsLocked)
-                _pendingLocks.Remove(packet.LockerId);
+            if (!IsLatestAcceptedLock(packet)) return;
+            _pendingLocks.Remove(packet.LockerId);
 
             if (!TryGetRemoteRadar(packet.LockerId, out var remoteRadar))
             {
@@ -262,6 +460,7 @@ namespace TCAMultiplayer.Combat
 
             if (packet.IsLocked)
             {
+                if (remoteRadar.IsActive != packet.RadarActive) remoteRadar.SetActive(packet.RadarActive);
                 Target lockTarget = ResolveTarget(packet.TargetId);
                 if (lockTarget != null)
                 {
@@ -271,8 +470,8 @@ namespace TCAMultiplayer.Combat
                     if (!IsLocalTarget(lockTarget))
                         ClearForcedLocalThreat(packet.LockerId, remoteRadar, refreshThreatWarning: false);
 
-                    ApplyRemoteLock(remoteRadar, lockTarget);
-                    ForceLocalThreatIfNeeded(packet.LockerId, remoteRadar, lockTarget);
+                    if (!ApplyRemoteLock(remoteRadar, lockTarget)) { _pendingLocks[packet.LockerId] = packet; return; }
+                    if (packet.RadarActive) ForceLocalThreatIfNeeded(packet.LockerId, remoteRadar, lockTarget);
                     Log.Info(Tag, $"Peer {packet.LockerId} locked target {packet.TargetId}");
                 }
                 else
@@ -286,6 +485,7 @@ namespace TCAMultiplayer.Combat
             }
             else
             {
+                if (remoteRadar.IsActive != packet.RadarActive) remoteRadar.SetActive(packet.RadarActive);
                 // Pending lock already removed above, before the setup attempt.
                 remoteRadar.UnlockTarget();
                 ClearForcedLocalThreat(packet.LockerId, remoteRadar, refreshThreatWarning: false);
@@ -305,6 +505,7 @@ namespace TCAMultiplayer.Combat
             foreach (var lockerId in _scratchLockerIds)
             {
                 if (!_pendingLocks.TryGetValue(lockerId, out var packet)) continue;
+                if (!IsLatestAcceptedLock(packet)) { _pendingLocks.Remove(lockerId); continue; }
                 if (!packet.IsLocked)
                 {
                     _pendingLocks.Remove(lockerId);
@@ -323,22 +524,22 @@ namespace TCAMultiplayer.Combat
                 if (!IsLocalTarget(target))
                     ClearForcedLocalThreat(packet.LockerId, remoteRadar, refreshThreatWarning: false);
 
-                ApplyRemoteLock(remoteRadar, target);
-                ForceLocalThreatIfNeeded(packet.LockerId, remoteRadar, target);
+                if (remoteRadar.IsActive != packet.RadarActive) remoteRadar.SetActive(packet.RadarActive);
+                if (!ApplyRemoteLock(remoteRadar, target)) continue;
+                if (packet.RadarActive) ForceLocalThreatIfNeeded(packet.LockerId, remoteRadar, target);
                 _pendingLocks.Remove(lockerId);
                 Log.Info(Tag, $"Applied queued lock: peer {packet.LockerId} -> {packet.TargetId}");
             }
         }
 
-        private static void ApplyRemoteLock(Radar radar, Target target)
+        private static bool ApplyRemoteLock(Radar radar, Target target)
         {
             if (radar == null || target == null)
-                return;
+                return false;
 
-            if (!ReferenceEquals(radar.LockedTarget, target))
-                radar.UnlockTarget();
-
-            radar.LockTarget(target, false);
+            if (ReferenceEquals(radar.LockedTarget, target)) return true;
+            radar.UnlockTarget();
+            return radar.LockTarget(target, false) && ReferenceEquals(radar.LockedTarget, target);
         }
 
         // ── Remote radar lifecycle ───────────────────────────────────
@@ -347,7 +548,7 @@ namespace TCAMultiplayer.Combat
         /// Resolve and activate the native Radar for a remote peer's aircraft.
         /// Adds to Radar.ActiveRadars so ThreatWarning can detect its locks.
         /// </summary>
-        private Radar SetupRemoteRadar(ulong peerId)
+        private Radar SetupRemoteRadar(ulong peerId, bool active = true)
         {
             var remoteAircraft = _remoteManager.GetAircraft(peerId);
             if (remoteAircraft == null)
@@ -372,19 +573,16 @@ namespace TCAMultiplayer.Combat
                     _peerTargetCache[peerId] = target;
 
                 var radar = remoteAircraft.Radar;
-                if (radar == null || radar.OwnTarget == null)
-                {
-                    radar = new Radar(target, target.transform);
-                    if (remoteAircraft.Data?.Radar != null)
-                        radar.Initialize(remoteAircraft.Data.Radar);
-                    Log.Warning(Tag, $"Created fallback radar for peer {peerId}; native radar missing");
-                }
+                // A detached fallback Radar is not the aircraft's native Radar:
+                // host capture would still see null and overwrite a saved lock.
+                // Wait for the exact native instance/owner binding to initialize.
+                if (radar == null || !ReferenceEquals(radar.OwnTarget, target)) return null;
 
                 // Native aircraft spawns already activate their Radar. Calling SetActive(true)
                 // on an active Radar adds duplicates to Radar.ActiveRadars, so only activate
                 // when the native lifecycle has not already done it.
-                if (!radar.IsActive)
-                    radar.SetActive(true);
+                if (radar.IsActive != active)
+                    radar.SetActive(active);
 
                 _remoteRadars[peerId] = radar;
                 Log.Info(Tag, $"Using native remote radar for peer {peerId}");
@@ -542,6 +740,8 @@ namespace TCAMultiplayer.Combat
             InvalidateLookupCaches(peerId);
             _pendingLocks.Remove(peerId);
             _noAircraftWarnState.Remove(peerId);
+            // Keep the receive barrier. Only a different canonical aircraft stream
+            // may restart its sequence, after the host's verified entry seam.
 
             if (!_remoteRadars.TryGetValue(peerId, out var radar))
             {
@@ -588,7 +788,16 @@ namespace TCAMultiplayer.Combat
                 return localAircraft.Radar;
             }
 
-            // Fallback only if the aircraft's own radar is unavailable.
+            // When SpawnManager owns the local aircraft, its absence (briefing,
+            // death, repair) must not fall back to Radar.ActiveRadars and adopt
+            // a campaign AI aircraft or SAM radar.
+            if (_localAircraftProvider != null)
+            {
+                ResetFallbackRadarWarnState();
+                return null;
+            }
+
+            // Fallback only when no local aircraft provider is wired.
             var activeRadars = Radar.ActiveRadars;
             if (activeRadars == null || activeRadars.Count == 0)
             {
@@ -667,18 +876,12 @@ namespace TCAMultiplayer.Combat
         {
             if (!IsRadarAlive(radar))
                 return false;
-            if (!radar.IsActive)
-                return false;
-
             var aircraft = _remoteManager.GetAircraft(peerId);
             if (aircraft == null)
                 return false;
 
-            if (ReferenceEquals(radar, aircraft.Radar))
-                return true;
-
             var target = GetPeerTarget(peerId);
-            return target != null && ReferenceEquals(radar.OwnTarget, target);
+            return target != null && ReferenceEquals(radar, aircraft.Radar) && ReferenceEquals(radar.OwnTarget, target);
         }
 
         /// <summary>
@@ -806,7 +1009,7 @@ namespace TCAMultiplayer.Combat
                     continue;
                 }
 
-                if (!ReferenceEquals(radar.LockedTarget, target))
+                if (!radar.IsActive || !ReferenceEquals(radar.LockedTarget, target))
                 {
                     ClearForcedLocalThreat(lockerId, radar, refreshThreatWarning: true);
                     continue;
@@ -830,6 +1033,8 @@ namespace TCAMultiplayer.Combat
             if (localAircraft?.ThreatWarning == null)
                 return;
 
+            if (localAircraft.Radar != null && ReferenceEquals(localAircraft.Radar.OwnTarget, target))
+                localAircraft.ThreatWarning.OwnRadar = localAircraft.Radar;
             localAircraft.ThreatWarning.IsActive = true;
             localAircraft.ThreatWarning.Threats.Add(radar);
 
@@ -1086,6 +1291,11 @@ namespace TCAMultiplayer.Combat
             if (UniAircraft.Player != null && !IsRemoteCloneTarget(UniAircraft.Player.Target))
                 return UniAircraft.Player;
 
+            // The spawn manager owns the local aircraft. Without one (briefing,
+            // death, repair) a scene scan would adopt a campaign AI aircraft.
+            if (_localAircraftProvider != null)
+                return null;
+
             // Expensive scene scan runs at most once per cooldown window while it
             // keeps coming up empty (death / briefing windows).
             if (Time.time < _nextFallbackScanTime)
@@ -1104,14 +1314,38 @@ namespace TCAMultiplayer.Combat
             return null;
         }
 
-        // ── Dispose ──────────────────────────────────────────────────
+        // ── Lobby Return & Dispose ────────────────────────────────────
 
-        public void Dispose()
+        /// <summary>
+        /// Clears all match-scoped remote radars, forced native RWR threats,
+        /// pending locks and target caches when returning to the lobby so
+        /// Match 1 locks/radars never bleed into Match 2 while keeping the
+        /// session router subscription active.
+        /// </summary>
+        public void ResetForLobbyReturn()
         {
             if (_disposed) return;
-            _disposed = true;
+            ClearActiveRadarState();
+            Log.Info(Tag, "Reset radar state for lobby return");
+        }
 
-            _router.Unregister(PacketType.RadarLock, HandleRadarLockRaw);
+        private void ClearActiveRadarState()
+        {
+            // Remove forced local threats from native static Radar.RadarTracking
+            // before clearing _remoteRadars so dead radars do not leak across matches/sessions.
+            foreach (var kvp in _forcedLocalThreatTargets)
+            {
+                try
+                {
+                    if (_remoteRadars.TryGetValue(kvp.Key, out var threatRadar))
+                        RemoveForcedDetectedTarget(threatRadar, kvp.Value);
+                }
+                catch (Exception ex)
+                {
+                    Log.Warning(Tag, $"Error clearing forced threat for peer {kvp.Key}: {ex.Message}");
+                }
+            }
+            _forcedLocalThreatTargets.Clear();
 
             foreach (var kvp in _remoteRadars)
             {
@@ -1127,8 +1361,8 @@ namespace TCAMultiplayer.Combat
             }
             _remoteRadars.Clear();
             _pendingLocks.Clear();
+            _lockVersions.Clear();
             _noAircraftWarnState.Clear();
-            _forcedLocalThreatTargets.Clear();
 
             _peerTargetCache.Clear();
             _peerTargetCacheFrame = -1;
@@ -1142,6 +1376,15 @@ namespace TCAMultiplayer.Combat
             _localRadar = null;
             _lastLockedTarget = null;
             _lastLockedPeerId = 0;
+        }
+
+        public void Dispose()
+        {
+            if (_disposed) return;
+            _disposed = true;
+
+            _router.Unregister(PacketType.RadarLock, HandleRadarLockRaw);
+            ClearActiveRadarState();
             Log.Info(Tag, "Disposed");
         }
     }

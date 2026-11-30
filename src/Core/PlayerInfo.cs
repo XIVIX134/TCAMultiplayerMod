@@ -18,11 +18,19 @@ namespace TCAMultiplayer.Core
         public bool IsAlive { get; set; }
         public bool IsAwaitingRespawn { get; set; }
         public uint LifeId { get; set; }
+        public uint LoadoutEpoch { get; set; }
+        public bool IsConnected { get; internal set; } = true;
+        public bool IsJoiningMission { get; internal set; }
+        public uint ParticipatedMatch { get; internal set; }
+        internal bool AwaitingFirstAircraft { get; set; }
+        internal string ResumeToken { get; set; }
+        internal double DisconnectedAt { get; set; }
         public MultiplayerTeam Team { get; set; } = MultiplayerTeam.None;
 
         // Score
         public int Kills { get; set; }
         public int Deaths { get; set; }
         public int Assists { get; set; }
+        public int Points { get; set; }
     }
 }

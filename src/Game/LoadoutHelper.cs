@@ -17,20 +17,14 @@ namespace TCAMultiplayer.Game
         // Cached types
         private static Type _gameDataLoadoutsType;
         private static Type _gameDataAircraftType;
-        private static Type _loadoutType;
         
         // Cached methods
         private static MethodInfo _getLoadoutNamesMethod;
-        private static MethodInfo _getLoadoutMethod;
-        private static MethodInfo _isLoadoutOnAircraftMethod;
         private static MethodInfo _getAircraftNamesMethod;
         private static MethodInfo _getAircraftDataMethod;
         
         // Aircraft data fields (DisplayName and Name are public fields, not properties)
         private static FieldInfo _aircraftDisplayNameField;
-        private static FieldInfo _aircraftNameField;
-        
-        public static bool IsInitialized => _initialized;
         
         /// <summary>
         /// Initialize reflection caches. Call this once when the mod loads.
@@ -57,15 +51,8 @@ namespace TCAMultiplayer.Game
                     return;
                 }
                 
-                // Find Loadout type
-                _loadoutType = Type.GetType("Falcon.Loadout, Assembly-CSharp");
-                
                 // Cache GameDataLoadouts methods
                 _getLoadoutNamesMethod = _gameDataLoadoutsType.GetMethod("GetLoadoutNamesByAircraft", 
-                    BindingFlags.Public | BindingFlags.Static);
-                _getLoadoutMethod = _gameDataLoadoutsType.GetMethod("GetByAircraftAndName", 
-                    BindingFlags.Public | BindingFlags.Static);
-                _isLoadoutOnAircraftMethod = _gameDataLoadoutsType.GetMethod("IsLoadoutOnAircraft", 
                     BindingFlags.Public | BindingFlags.Static);
                 
                 // Cache GameDataAircraft methods
@@ -82,8 +69,6 @@ namespace TCAMultiplayer.Game
                     var returnType = _getAircraftDataMethod.ReturnType;
                     _aircraftDisplayNameField = returnType.GetField("DisplayName", 
                         BindingFlags.Public | BindingFlags.Instance);
-                    _aircraftNameField = returnType.GetField("Name", 
-                        BindingFlags.Public | BindingFlags.Instance | BindingFlags.FlattenHierarchy);
                 }
                 
                 _initialized = true;
@@ -213,22 +198,6 @@ namespace TCAMultiplayer.Game
                 Log.Warning(Tag, $"[LoadoutHelper] GetLoadoutNamesForAircraft failed: {ex.Message}");
                 return new List<string>();
             }
-        }
-        
-        /// <summary>
-        /// Check if a loadout exists for an aircraft.
-        /// </summary>
-        public static bool IsLoadoutOnAircraft(string aircraftName, string loadoutName)
-        {
-            if (!_initialized) Initialize();
-            if (_isLoadoutOnAircraftMethod == null) return false;
-            
-            try
-            {
-                var result = _isLoadoutOnAircraftMethod.Invoke(null, new object[] { aircraftName, loadoutName });
-                return result is bool b && b;
-            }
-            catch { return false; }
         }
         
         /// <summary>

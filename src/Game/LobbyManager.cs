@@ -10,7 +10,7 @@ using WireTeam = TCAMultiplayer.Protocol.MultiplayerTeam;
 
 namespace TCAMultiplayer.Game
 {
-    public class LobbyManager : IDisposable
+    public partial class LobbyManager : IDisposable
     {
         private const string Tag = "LOBBY";
         private const float LobbyBroadcastInterval = 1.0f;
@@ -22,12 +22,13 @@ namespace TCAMultiplayer.Game
         private int _lastStateHash;
         private uint _stateRevision;
         private uint _lastAppliedStateRevision;
-        private bool _campaignRetryRequested;
         private bool _disposed;
+        public uint MatchId => _session.MatchId;
+        private LobbyStartGamePacket? _pendingStart;
         // Peers that were in the lobby when StartGame fired — the set whose
         // loading completion gates the spawn trigger (mid-load joiners excluded).
         private readonly HashSet<ulong> _loadingParticipants = new HashSet<ulong>();
-        internal static Func<float> TimeProvider = () => Time.time;
+        internal static Func<float> TimeProvider = () => Time.realtimeSinceStartup;
 
         public event Action OnLobbyStateChanged;
         public event Action<string> OnGameStarting;
@@ -47,6 +48,7 @@ namespace TCAMultiplayer.Game
             _router = router ?? throw new ArgumentNullException(nameof(router));
             _campaignCatalog = new CampaignMissionCatalog();
             _router.Register(PacketType.LobbyState, HandleLobbyStateRaw);
+            _router.Register(PacketType.SessionControl, HandleSessionControl);
             _router.Register(PacketType.LobbyPlayerJoined, HandlePlayerJoinedRaw);
             _router.Register(PacketType.LobbyPlayerLeft, HandlePlayerLeftRaw);
             _router.Register(PacketType.LobbyPlayerReady, HandlePlayerReadyRaw);
@@ -63,20 +65,23 @@ namespace TCAMultiplayer.Game
             _router.Register(PacketType.AircraftSelect, HandleAircraftSelectRaw);
             _router.Register(PacketType.LoadoutSelect, HandleLoadoutSelectRaw);
             _session.OnPlayerLeft += HandleSessionPlayerLeft;
+            _connection.OnPeerLeft += HandleConnectionPeerLeft;
             Log.Info(Tag, "Initialized");
         }
 
         public void Update()
         {
-            if (_disposed || !_session.IsHost) return;
-            // Only broadcast lobby state while actually in lobby
+            if (_disposed) return;
+            UpdateSessionFlow();
+            if (!_session.IsHost) return;
+            // Publish roster and progress to waiting and active players.
             var state = _session.StateMachine.CurrentState;
-            if (state != GameState.HostingLobby && state != GameState.ClientLobby) return;
+            if (state == GameState.Disconnected) return;
             float now = GetTime();
             if (now - _lastBroadcastTime < LobbyBroadcastInterval) return;
             _lastBroadcastTime = now;
             int hash = ComputeStateHash();
-            if (hash == _lastStateHash) return;
+            if (hash == _lastStateHash && state == GameState.HostingLobby) return;
             _lastStateHash = hash;
             BroadcastLobbyState();
         }
@@ -100,17 +105,8 @@ namespace TCAMultiplayer.Game
             if (string.Equals(_session.MapName, mapName, StringComparison.Ordinal)) return;
             _session.MapName = mapName;
             ClearNonHostReadyForSettingsChange();
-            var defaultAirfield = MapHelper.GetDefaultAirfieldName(mapName);
-            foreach (var player in _session.Players.Values)
-            {
-                if (string.IsNullOrEmpty(player.SelectedAirfield)
-                    || !MapHelper.IsAirfieldOnMap(mapName, player.SelectedAirfield))
-                {
-                    player.SelectedAirfield = defaultAirfield;
-                    if (player.PeerId == _session.LocalPeerId)
-                        PersistAirfield(defaultAirfield);
-                }
-            }
+            AirfieldHelper.ClearCache();
+            NormalizeDogfightAirfields();
             SendSpawnSettings();
             BroadcastLobbyState();
             OnLobbyStateChanged?.Invoke();
@@ -148,6 +144,7 @@ namespace TCAMultiplayer.Game
             if (!CanHostChangeLobby(nameof(SetMaxPlayersTotal))) return;
             _session.MaxPlayersTotal = GameSession.ClampMaxPlayersTotal(maxPlayersTotal);
             _connection.Config.MaxConnections = Math.Max(0, _session.MaxPlayersTotal - 1);
+            (_connection.Transport as Transport.SteamP2PTransport)?.UpdateLobbyCapacity(_session.MaxPlayersTotal);
             ClampTeamStateForCurrentPlayers();
             BroadcastLobbyState();
             OnLobbyStateChanged?.Invoke();
@@ -176,6 +173,7 @@ namespace TCAMultiplayer.Game
                 if (_session.SpawnType == Core.LobbySpawnType.InAir)
                     _session.SpawnType = Core.LobbySpawnType.Runway;
             }
+            NormalizeDogfightAirfields();
             ClearNonHostReadyForSettingsChange();
             if (mode == Core.MultiplayerGameMode.FreeForAllDogfight)
             {
@@ -240,6 +238,7 @@ namespace TCAMultiplayer.Game
 
         public void SetLocalTeam(Core.MultiplayerTeam team)
         {
+            if (RestoringExistingAircraft) return;
             SetTeam(_session.LocalPeerId, team);
         }
 
@@ -263,8 +262,9 @@ namespace TCAMultiplayer.Game
             if (changed)
                 ClearReadyForSelectionChange(player, notifyIfLocal: true);
             player.Team = team;
-            Send(PacketType.LobbyTeamSelect, PacketSerializer.SerializeLobbyTeamSelect(
-                new LobbyTeamSelectPacket { PeerId = peerId, Team = ToWire(team) }));
+            if (CanSendClientLobbySelection())
+                Send(PacketType.LobbyTeamSelect, PacketSerializer.SerializeLobbyTeamSelect(
+                    new LobbyTeamSelectPacket { PeerId = peerId, Team = ToWire(team) }));
             if (_session.IsHost) BroadcastLobbyState();
             OnLobbyStateChanged?.Invoke();
             Log.Info(Tag, $"Team: peer={peerId} team={team}");
@@ -273,22 +273,18 @@ namespace TCAMultiplayer.Game
         public void StartGame()
         {
             if (!CanHostChangeLobby(nameof(StartGame))) return;
-            bool bypassReadyChecks = _session.GameMode == Core.MultiplayerGameMode.CampaignPvE
-                && _campaignRetryRequested;
-            _campaignRetryRequested = false;
+            // Restored lobbies/mode changes can bypass SetMap. Publish corrections before loading.
+            if (NormalizeDogfightAirfields()) BroadcastLobbyState();
             foreach (var p in _session.Players.Values)
-                if (!p.IsHost && !p.IsModsVerified)
+                if (p.IsConnected && !p.IsModsVerified)
                 { Log.Warning(Tag, $"Cannot start: {p.PlayerName} is still verifying mods"); return; }
-            if (!bypassReadyChecks)
-            {
-                foreach (var p in _session.Players.Values)
-                    if (!p.IsReady && !p.IsHost)
-                    { Log.Warning(Tag, $"Cannot start: {p.PlayerName} not ready"); return; }
-            }
+            foreach (var p in _session.Players.Values)
+                if (p.IsConnected && !p.IsReady && !p.IsHost)
+                { Log.Warning(Tag, $"Cannot start: {p.PlayerName} not ready"); return; }
             if (_session.GameMode == Core.MultiplayerGameMode.TeamDogfight)
             {
                 foreach (var p in _session.Players.Values)
-                    if (p.Team == Core.MultiplayerTeam.None)
+                    if (p.IsConnected && p.Team == Core.MultiplayerTeam.None)
                     { Log.Warning(Tag, $"Cannot start: {p.PlayerName} has no team"); return; }
             }
             if (_session.GameMode == Core.MultiplayerGameMode.CampaignPvE)
@@ -300,11 +296,21 @@ namespace TCAMultiplayer.Game
                 ApplyCampaignDescriptor(descriptor);
                 ApplyCampaignSelectionToPlayers();
             }
+            _session.MatchId = MatchId == uint.MaxValue ? 1u : MatchId + 1u;
             if (!_session.StateMachine.TryTransition(GameState.Loading))
             { Log.Warning(Tag, "Cannot transition to Loading"); return; }
+            _loadingParticipants.Clear();
+            _loadStarted = GetTime(); _joins.Clear();
+            foreach (var player in _session.Players.Values)
+            {
+                player.IsLoaded = false;
+                if (!player.IsConnected) continue;
+                _loadingParticipants.Add(player.PeerId);
+            }
             Send(PacketType.LobbyStartGame, PacketSerializer.SerializeLobbyStartGame(new LobbyStartGamePacket
             {
-                MapName = _session.MapName ?? "ActionIsland",
+                MatchId = MatchId,
+                MapName = _session.MapName ?? "ActionIsland2",
                 SpawnType = ToWire(_session.SpawnType),
                 TimeOfDay = ToWire(_session.TimeOfDay),
                 GameMode = ToWire(_session.GameMode),
@@ -314,12 +320,6 @@ namespace TCAMultiplayer.Game
             }));
             if (_session.GameMode == Core.MultiplayerGameMode.CampaignPvE)
                 SendCampaignMissionStart();
-            _loadingParticipants.Clear();
-            foreach (var p in _session.Players.Values)
-            {
-                p.IsLoaded = false;
-                _loadingParticipants.Add(p.PeerId);
-            }
             OnGameStarting?.Invoke(_session.MapName);
             Log.Info(Tag, $"Game starting: {_session.MapName}");
         }
@@ -334,17 +334,15 @@ namespace TCAMultiplayer.Game
                 return;
             }
 
-            _campaignRetryRequested = true;
-            ReturnToLobby();
-            if (IsCurrentState(GameState.HostingLobby))
-                StartGame();
+            PrepareReplay();
         }
 
         public void ReturnToLobby()
         {
             if (!_session.IsHost) return;
             if (!CanReturnToLobby(nameof(ReturnToLobby))) return;
-            _connection.BroadcastReliable(PacketSerializer.Serialize(PacketType.LobbyReturnToLobby, null));
+            _connection.BroadcastReliable(PacketSerializer.Serialize(PacketType.LobbyReturnToLobby,
+                PacketSerializer.SerializeLobbyReturnToLobby(MatchId)));
             ResetPlayersForLobby();
             if (!IsInLobbyState())
                 _session.StateMachine.TryTransition(GameState.ReturningToLobby);
@@ -358,13 +356,14 @@ namespace TCAMultiplayer.Game
         public void PublishLobbyState()
         {
             if (_disposed) return;
-            if (_session.IsHost && IsInLobbyState())
+            if (_session.IsHost)
                 BroadcastLobbyState();
             OnLobbyStateChanged?.Invoke();
         }
 
         public void SetAircraft(string name)
         {
+            if (RestoringExistingAircraft) return;
             // Allowed in lobby and during gameplay (the respawn screen lets a
             // dead player pick a different aircraft for their next life)
             if (!CanChangeAircraftSelection(nameof(SetAircraft))) return;
@@ -389,18 +388,22 @@ namespace TCAMultiplayer.Game
                 local.SelectedLoadout = resolvedLoadout;
                 PersistLoadout(resolvedLoadout);
             }
-            Send(PacketType.AircraftSelect, PacketSerializer.SerializeLobbyAircraftSelect(
-                new LobbyAircraftSelectPacket { PeerId = _session.LocalPeerId, AircraftName = name }));
-            if (loadoutChanged)
+            if (CanSendClientLobbySelection())
             {
-                Send(PacketType.LoadoutSelect, PacketSerializer.SerializeLobbyLoadoutSelect(
-                    new LobbyLoadoutSelectPacket { PeerId = _session.LocalPeerId, LoadoutName = resolvedLoadout }));
+                Send(PacketType.AircraftSelect, PacketSerializer.SerializeLobbyAircraftSelect(
+                    new LobbyAircraftSelectPacket { PeerId = _session.LocalPeerId, AircraftName = name }));
+                if (loadoutChanged)
+                {
+                    Send(PacketType.LoadoutSelect, PacketSerializer.SerializeLobbyLoadoutSelect(
+                        new LobbyLoadoutSelectPacket { PeerId = _session.LocalPeerId, LoadoutName = resolvedLoadout }));
+                }
             }
             OnLobbyStateChanged?.Invoke();
         }
 
         public void SetAirfield(string name)
         {
+            if (RestoringExistingAircraft) return;
             if (!CanChangeLobbySelection(nameof(SetAirfield))) return;
             var local = _session.GetLocalPlayer(); if (local == null) return;
             if (_session.GameMode == Core.MultiplayerGameMode.CampaignPvE)
@@ -409,18 +412,26 @@ namespace TCAMultiplayer.Game
                 if (descriptor != null)
                     name = descriptor.HomeBase;
             }
+            else
+            {
+                name = MapHelper.ResolveAirfieldSelection(_session.MapName, name);
+            }
             bool changed = !string.Equals(local.SelectedAirfield, name, StringComparison.Ordinal);
             if (changed)
                 ClearReadyForSelectionChange(local, notifyIfLocal: true);
             local.SelectedAirfield = name;
             PersistAirfield(name);
-            Send(PacketType.LobbyAirfieldSelect, PacketSerializer.SerializeLobbyAirfieldSelect(
-                new LobbyAirfieldSelectPacket { PeerId = _session.LocalPeerId, AirfieldName = name }));
+            if (CanSendClientLobbySelection())
+            {
+                Send(PacketType.LobbyAirfieldSelect, PacketSerializer.SerializeLobbyAirfieldSelect(
+                    new LobbyAirfieldSelectPacket { PeerId = _session.LocalPeerId, AirfieldName = name }));
+            }
             OnLobbyStateChanged?.Invoke();
         }
 
         public void SetLoadout(string name)
         {
+            if (RestoringExistingAircraft) return;
             if (!CanChangeAircraftSelection(nameof(SetLoadout))) return;
             var local = _session.GetLocalPlayer(); if (local == null) return;
             if (_session.GameMode == Core.MultiplayerGameMode.CampaignPvE
@@ -436,8 +447,11 @@ namespace TCAMultiplayer.Game
                 ClearReadyForSelectionChange(local, notifyIfLocal: true);
             local.SelectedLoadout = name;
             PersistLoadout(name);
-            Send(PacketType.LoadoutSelect, PacketSerializer.SerializeLobbyLoadoutSelect(
-                new LobbyLoadoutSelectPacket { PeerId = _session.LocalPeerId, LoadoutName = name }));
+            if (CanSendClientLobbySelection())
+            {
+                Send(PacketType.LoadoutSelect, PacketSerializer.SerializeLobbyLoadoutSelect(
+                    new LobbyLoadoutSelectPacket { PeerId = _session.LocalPeerId, LoadoutName = name }));
+            }
             OnLobbyStateChanged?.Invoke();
         }
 
@@ -445,6 +459,11 @@ namespace TCAMultiplayer.Game
         {
             if (!CanChangeLobbySelection(nameof(ToggleReady))) return;
             var local = _session.GetLocalPlayer(); if (local == null) return;
+            if (!CanSendClientLobbySelection())
+            {
+                Log.Info(Tag, "Ignoring Ready toggle while local mod verification is still pending");
+                return;
+            }
             local.IsReady = !local.IsReady;
             Send(PacketType.LobbyPlayerReady, PacketSerializer.SerializeLobbyPlayerReady(
                 new LobbyPlayerReadyPacket { PeerId = _session.LocalPeerId, IsReady = local.IsReady }));
@@ -452,21 +471,24 @@ namespace TCAMultiplayer.Game
             Log.Info(Tag, $"Ready: {local.IsReady}");
         }
 
-        public void SendLoadingComplete()
+        public void SendLoadingComplete(uint expectedMatchId = 0)
         {
+            if (MatchId == 0 || (expectedMatchId != 0 && expectedMatchId != MatchId)) return;
             if (!IsCurrentState(GameState.Loading))
             {
                 Log.Warning(Tag, $"Ignored {nameof(SendLoadingComplete)} while state={_session.StateMachine.CurrentState}");
                 return;
             }
 
+            if (CompleteMidSessionLoad()) return;
             var local = _session.GetLocalPlayer();
             if (local != null) local.IsLoaded = true;
             Send(PacketType.LobbyLoadingComplete, PacketSerializer.SerializeLobbyLoadingComplete(
-                new LobbyLoadingCompletePacket { PeerId = _session.LocalPeerId }));
+                new LobbyLoadingCompletePacket { PeerId = _session.LocalPeerId, MatchId = MatchId }));
             if (_session.IsHost) CheckAllLoaded();
         }
 
+        [Obsolete("Use RespawnManager.RequestRespawn; lobby requests do not grant aircraft lives.")]
         public void RequestRespawn()
         {
             if (!IsGameplayState())
@@ -476,7 +498,8 @@ namespace TCAMultiplayer.Game
             }
 
             Send(PacketType.LobbyRespawnRequest, PacketSerializer.SerializeLobbyRespawnRequest(
-                new LobbyRespawnRequestPacket { PeerId = _session.LocalPeerId }));
+                new LobbyRespawnRequestPacket { PeerId = _session.LocalPeerId, SessionId = _session.SessionId,
+                    MatchId = _session.MatchId, LifeId = _session.GetLocalPlayer()?.LifeId ?? 0 }));
         }
 
         public void AnnounceLocalPlayer()
@@ -496,30 +519,50 @@ namespace TCAMultiplayer.Game
                 PlayerName = playerName
             };
             Send(PacketType.LobbyPlayerJoined, PacketSerializer.SerializeLobbyPlayerJoined(joinPkt));
-            Send(PacketType.AircraftSelect, PacketSerializer.SerializeLobbyAircraftSelect(
-                new LobbyAircraftSelectPacket { PeerId = local.PeerId, AircraftName = local.SelectedAircraft ?? "" }));
-            Send(PacketType.LoadoutSelect, PacketSerializer.SerializeLobbyLoadoutSelect(
-                new LobbyLoadoutSelectPacket { PeerId = local.PeerId, LoadoutName = local.SelectedLoadout ?? "" }));
-            Send(PacketType.LobbyAirfieldSelect, PacketSerializer.SerializeLobbyAirfieldSelect(
-                new LobbyAirfieldSelectPacket { PeerId = local.PeerId, AirfieldName = local.SelectedAirfield ?? "" }));
+            if (!RestoringExistingAircraft)
+            {
+                Send(PacketType.AircraftSelect, PacketSerializer.SerializeLobbyAircraftSelect(
+                    new LobbyAircraftSelectPacket { PeerId = local.PeerId, AircraftName = local.SelectedAircraft ?? "" }));
+                Send(PacketType.LoadoutSelect, PacketSerializer.SerializeLobbyLoadoutSelect(
+                    new LobbyLoadoutSelectPacket { PeerId = local.PeerId, LoadoutName = local.SelectedLoadout ?? "" }));
+                Send(PacketType.LobbyAirfieldSelect, PacketSerializer.SerializeLobbyAirfieldSelect(
+                    new LobbyAirfieldSelectPacket { PeerId = local.PeerId, AirfieldName = local.SelectedAirfield ?? "" }));
+            }
 
             Log.Info(Tag, $"Announced verified local player {joinPkt.PlayerName} ({local.PeerId})");
         }
+
+        private LobbyStatePacket _pendingLobbyState;
 
         private void HandleLobbyStateRaw(ulong from, byte[] data)
         {
             if (_disposed || _session.IsHost) return;
             if (!IsFromHost(from, "LobbyState")) return;
-            if (!IsCurrentState(GameState.ClientLobby))
-            {
-                Log.Warning(Tag, $"Ignored LobbyState from peer {from} while state={_session.StateMachine.CurrentState}");
-                return;
-            }
+
 
             var (_, payload) = PacketSerializer.Deserialize(data);
             if (payload == null) return;
             var pkt = PacketSerializer.DeserializeLobbyState(payload);
             if (pkt == null) return;
+            if (!IsCurrentState(GameState.ClientLobby) && (pkt.ActiveMatch == 0 || pkt.ActiveMatch != MatchId))
+            {
+                // Reliable delivery is unordered across frames: a post-match lobby
+                // snapshot can arrive just ahead of LobbyReturnToLobby. Buffer the
+                // latest such snapshot without consuming _lastAppliedStateRevision so
+                // HandleReturnToLobbyRaw can apply it immediately on lobby entry.
+                if (pkt.ActiveMatch == 0 && !pkt.GameStarted && !pkt.GameLoading
+                    && (pkt.Revision == 0 || pkt.Revision > _lastAppliedStateRevision)
+                    && (_pendingLobbyState == null || pkt.Revision == 0 || pkt.Revision >= _pendingLobbyState.Revision))
+                {
+                    _pendingLobbyState = pkt;
+                }
+                return;
+            }
+            ApplyLobbyStatePacket(pkt);
+        }
+
+        private void ApplyLobbyStatePacket(LobbyStatePacket pkt)
+        {
             if (!ShouldApplyLobbyRevision(pkt.Revision))
             {
                 Log.Debug(Tag, $"Ignored stale LobbyState revision {pkt.Revision} (current {_lastAppliedStateRevision})");
@@ -529,6 +572,13 @@ namespace TCAMultiplayer.Game
             // Late join: the host's game may already be running — surface that
             // to the lobby UI so the waiting client knows why nothing happens.
             HostGameInProgress = pkt.GameStarted || pkt.GameLoading;
+            _hostMatch = pkt.ActiveMatch;
+            _session.AllowMidSessionJoin = pkt.AllowMidSessionJoin;
+            if (!IsCurrentState(GameState.ClientLobby))
+            {
+                ApplyActiveRoster(pkt);
+                OnLobbyStateChanged?.Invoke(); return;
+            }
 
             _session.HostName = pkt.HostName;
             _session.MapName = pkt.MapName;
@@ -561,7 +611,7 @@ namespace TCAMultiplayer.Game
                     }
 
                     var pi = _session.AddPlayer(wp.PeerId, playerName);
-                    bool preserveLocalSelections = wp.PeerId == _session.LocalPeerId
+                    bool preserveLocalSelections = !RestoringExistingAircraft && !_session.IsReturningPlayer && wp.PeerId == _session.LocalPeerId
                         && (_session.GameMode != Core.MultiplayerGameMode.CampaignPvE
                             || _session.CampaignAllowCustomLoadouts)
                         && HasLocalSelectionChanged(
@@ -570,13 +620,16 @@ namespace TCAMultiplayer.Game
                     if (!preserveLocalSelections)
                     {
                         pi.SelectedAircraft = wp.SelectedAircraft;
-                        pi.SelectedAirfield = wp.SelectedAirfield;
                         pi.SelectedLoadout = string.IsNullOrEmpty(wp.SelectedLoadout)
                             ? null
                             : wp.SelectedLoadout;
                     }
 
+                    // Airfields are host-accepted roster choices. A pending aircraft/loadout
+                    // edit must never preserve a stale map/mission airfield alongside it.
+                    pi.SelectedAirfield = wp.SelectedAirfield;
                     pi.IsReady = wp.IsReady; pi.IsLoaded = wp.IsLoaded; pi.IsHost = wp.IsHost;
+                    CopySessionPlayer(pi, wp);
                     pi.Team = GameSession.ClampTeam(FromWire(wp.Team), _session.TeamCount);
                     if (wp.IsHost)
                     {
@@ -590,7 +643,7 @@ namespace TCAMultiplayer.Game
             foreach (var id in _session.Players.Keys)
                 if (!receivedIds.Contains(id)) _session.RemovePlayer(id);
             _session.TeamCount = GameSession.ClampTeamCountForPlayers(_session.TeamCount, _session.PlayerCount);
-            ClampTeamStateForCurrentPlayers();
+            if (!HostGameInProgress) ClampTeamStateForCurrentPlayers();
             if (_session.GameMode == Core.MultiplayerGameMode.CampaignPvE)
                 ApplyCampaignSelectionToPlayers();
             OnLobbyStateChanged?.Invoke();
@@ -602,14 +655,14 @@ namespace TCAMultiplayer.Game
             // joiner is registered in the roster and waits in the lobby until
             // the host returns to it (no mid-game spawn yet).
             bool lateJoinAsHost = _session.IsHost && IsGameplayState();
-            if (!lateJoinAsHost && !CanApplyLobbyMutation(from, "LobbyPlayerJoined")) return;
+            if (!lateJoinAsHost && !(_session.IsHost && IsCurrentState(GameState.Loading)) && !CanApplyLobbyMutation(from, "LobbyPlayerJoined")) return;
             var (_, p) = PacketSerializer.Deserialize(data); if (p == null) return;
             var pkt = PacketSerializer.DeserializeLobbyPlayerJoined(p);
             if (!CanPeerMutatePlayer(from, pkt.PeerId, "LobbyPlayerJoined")) return;
             var joined = _session.AddPlayer(pkt.PeerId, pkt.PlayerName);
             if (_session.GameMode == Core.MultiplayerGameMode.CampaignPvE)
                 ApplyCampaignSelectionToPlayer(joined);
-            ClampTeamStateForCurrentPlayers();
+            if (IsInLobbyState()) ClampTeamStateForCurrentPlayers();
             OnLobbyStateChanged?.Invoke();
             if (_session.IsHost) BroadcastLobbyState();
             Log.Info(Tag, $"Player joined: {pkt.PlayerName} ({pkt.PeerId}){(lateJoinAsHost ? " (waiting in lobby — game in progress)" : "")}");
@@ -704,7 +757,12 @@ namespace TCAMultiplayer.Game
                 }
                 else
                 {
-                    pi.SelectedAirfield = pkt.AirfieldName;
+                    string resolved = MapHelper.ResolveAirfieldSelection(_session.MapName, pkt.AirfieldName);
+                    if (!string.Equals(pi.SelectedAirfield, resolved, StringComparison.Ordinal))
+                        ClearReadyForSelectionChange(pi, notifyIfLocal: false);
+                    pi.SelectedAirfield = resolved;
+                    if (!string.Equals(resolved, pkt.AirfieldName, StringComparison.Ordinal))
+                        Log.Warning(Tag, $"Airfield '{pkt.AirfieldName}' for peer {pi.PeerId} resolved to '{resolved}' on map '{_session.MapName}'");
                 }
             }
             OnLobbyStateChanged?.Invoke();
@@ -786,14 +844,27 @@ namespace TCAMultiplayer.Game
         {
             if (_disposed || _session.IsHost) return;
             if (!IsFromHost(from, "LobbyStartGame")) return;
+            var (_, payload) = PacketSerializer.Deserialize(data);
+            if (payload == null) return;
+            var packet = PacketSerializer.DeserializeLobbyStartGame(payload);
+            if (packet.MatchId == 0 || (MatchId != 0 && !IsNewerMatch(packet.MatchId, MatchId))) return;
             if (!IsCurrentState(GameState.ClientLobby))
             {
-                Log.Warning(Tag, $"Ignored LobbyStartGame from peer {from} while state={_session.StateMachine.CurrentState}");
+                if (!_pendingStart.HasValue || IsNewerMatch(packet.MatchId, _pendingStart.Value.MatchId))
+                    _pendingStart = packet;
                 return;
             }
+            ApplyStartGame(packet);
+        }
 
-            var (_, p) = PacketSerializer.Deserialize(data); if (p == null) return;
-            var pkt = PacketSerializer.DeserializeLobbyStartGame(p);
+        private static bool IsNewerMatch(uint incoming, uint current)
+            => incoming != current && unchecked(incoming - current) < 0x80000000u;
+
+        private void ApplyStartGame(LobbyStartGamePacket pkt)
+        {
+            _session.MatchId = pkt.MatchId;
+            _loadStarted = GetTime();
+            _pendingStart = null;
             _session.MapName = pkt.MapName;
             _session.SpawnType = FromWire(pkt.SpawnType);
             _session.TimeOfDay = FromWire(pkt.TimeOfDay);
@@ -825,6 +896,8 @@ namespace TCAMultiplayer.Game
 
             var (_, p) = PacketSerializer.Deserialize(data); if (p == null) return;
             var pkt = PacketSerializer.DeserializeLobbyLoadingComplete(p);
+            if (pkt.MatchId == 0 || pkt.MatchId != MatchId) return;
+            if (_session.IsHost && _loadingParticipants.Count > 0 && !_loadingParticipants.Contains(from)) return;
             if (!CanPeerMutatePlayer(from, pkt.PeerId, "LobbyLoadingComplete")) return;
             var pi = _session.GetPlayer(pkt.PeerId);
             if (pi != null) pi.IsLoaded = true;
@@ -839,17 +912,43 @@ namespace TCAMultiplayer.Game
                 return;
             }
             if (!_session.IsHost && !IsFromHost(from, "LobbySpawnPlayers")) return;
+            var (_, payload) = PacketSerializer.Deserialize(data);
+            if (payload == null) return;
+            var packet = PacketSerializer.DeserializeLobbySpawnPlayers(payload);
+            if (packet.MatchId == 0 || packet.MatchId != MatchId || _session.GetLocalPlayer()?.IsLoaded != true) return;
             if (!IsCurrentState(GameState.Loading))
             {
                 Log.Warning(Tag, $"Ignored LobbySpawnPlayers from peer {from} while state={_session.StateMachine.CurrentState}");
                 return;
             }
+            if (!ApplySpawnLives(packet.Lives)) return;
             if (!_session.StateMachine.TryTransition(GameState.Spawning))
             {
                 Log.Warning(Tag, $"Cannot transition to Spawning from {_session.StateMachine.CurrentState}");
                 return;
             }
             OnAllPlayersLoaded?.Invoke();
+        }
+
+        private bool ApplySpawnLives(PlayerLifeAssignment[] lives)
+        {
+            if (lives == null || lives.Length == 0) return false;
+            var peers = new HashSet<ulong>();
+            foreach (var life in lives)
+            {
+                if (life.PeerId == 0 || life.LifeId == 0 || !peers.Add(life.PeerId)) return false;
+                var existing = _session.GetPlayer(life.PeerId);
+                if (existing?.LifeId > 0 && life.LifeId != existing.LifeId && !IsNewerMatch(life.LifeId, existing.LifeId))
+                    return false;
+                if (existing?.LifeId == life.LifeId && existing.IsAwaitingRespawn) return false;
+            }
+            if (!peers.Contains(_session.LocalPeerId)) return false;
+            foreach (var life in lives)
+            {
+                if (_session.GetPlayer(life.PeerId) == null) _session.AddPlayer(life.PeerId, $"Peer_{life.PeerId}");
+                _session.ApplyHostLife(life.PeerId, life.LifeId);
+            }
+            return true;
         }
         private void HandleRespawnRequestRaw(ulong from, byte[] data)
         {
@@ -877,13 +976,14 @@ namespace TCAMultiplayer.Game
 
             var (_, p) = PacketSerializer.Deserialize(data); if (p == null) return;
             var pkt = PacketSerializer.DeserializeLobbyWelcome(p);
+            if (!_connection.AcceptAdmissionWelcome(pkt)) return;
             _session.LocalPeerId = pkt.AssignedPeerId;
             _session.HostName = pkt.HostName;
 
             // Add self to local roster with real username
             var username = GetConfiguredPlayerName(_session.GetLocalPlayer()?.PlayerName);
             _session.AddPlayer(pkt.AssignedPeerId, username);
-            InitializeLocalSelectionDefaults();
+            if (!pkt.Returning) InitializeLocalSelectionDefaults();
 
             // Tell the host our real name (otherwise host only knows us as "Peer_N")
             var joinPkt = new LobbyPlayerJoinedPacket
@@ -901,12 +1001,25 @@ namespace TCAMultiplayer.Game
             if (_disposed || _session.IsHost) return;
             if (!IsFromHost(from, "LobbyReturnToLobby")) return;
             if (!CanReturnToLobby("LobbyReturnToLobby")) return;
+            var (_, payload) = PacketSerializer.Deserialize(data);
+            if (payload == null) return;
+            uint endedMatch = PacketSerializer.DeserializeLobbyReturnToLobby(payload);
+            if (endedMatch == 0 || (MatchId != 0 && endedMatch != MatchId && !IsNewerMatch(endedMatch, MatchId))) return;
+            _session.MatchId = endedMatch;
             ResetPlayersForLobby();
             if (!IsInLobbyState())
                 _session.StateMachine.TryTransition(GameState.ReturningToLobby);
             if (_session.StateMachine.CurrentState != GameState.ClientLobby)
                 _session.StateMachine.TryTransition(GameState.ClientLobby);
-            OnLobbyStateChanged?.Invoke();
+            var deferredLobbyState = _pendingLobbyState;
+            _pendingLobbyState = null;
+            if (deferredLobbyState != null && IsCurrentState(GameState.ClientLobby))
+                ApplyLobbyStatePacket(deferredLobbyState);
+            else
+                OnLobbyStateChanged?.Invoke();
+            if (_pendingStart.HasValue && IsNewerMatch(_pendingStart.Value.MatchId, MatchId))
+                ApplyStartGame(_pendingStart.Value);
+            else _pendingStart = null;
         }
         private void Send(PacketType type, byte[] payload)
         {
@@ -981,6 +1094,7 @@ namespace TCAMultiplayer.Game
         /// </summary>
         private bool CanApplySelectionMutation(ulong fromPeerId, string packetName)
         {
+            if (_session.IsHost && IsReturningToAircraft(_session.GetPlayer(fromPeerId))) return false;
             if (_session.IsHost)
             {
                 if (IsCurrentState(GameState.HostingLobby) || IsGameplayState())
@@ -1001,9 +1115,11 @@ namespace TCAMultiplayer.Game
 
         private bool CanApplyLobbyMutation(ulong fromPeerId, string packetName)
         {
+            if (_session.IsHost && IsReturningToAircraft(_session.GetPlayer(fromPeerId))) return false;
             if (_session.IsHost)
             {
-                if (IsCurrentState(GameState.HostingLobby))
+                if (IsCurrentState(GameState.HostingLobby) || (IsGameplayState()
+                    && _session.GetPlayer(fromPeerId)?.IsLoaded != true))
                     return true;
 
                 Log.Warning(Tag, $"Ignored {packetName} from peer {fromPeerId} while state={_session.StateMachine.CurrentState}");
@@ -1025,11 +1141,18 @@ namespace TCAMultiplayer.Game
                 return true;
             if (IsInLobbyState())
                 return true;
-            if (IsCurrentState(GameState.Loading) || IsGameplayState())
+            if (IsCurrentState(GameState.Loading) || IsCurrentState(GameState.CatchingUp) || IsGameplayState())
                 return true;
 
             Log.Warning(Tag, $"Ignored {packetName} while state={_session.StateMachine.CurrentState}");
             return false;
+        }
+
+        private void HandleConnectionPeerLeft(ulong peer)
+        {
+            _joins.Remove(peer); _loadingParticipants.Remove(peer);
+            OnLobbyStateChanged?.Invoke();
+            if (_session.IsHost) { BroadcastLobbyState(); CheckAllLoaded(); }
         }
 
         private void HandleSessionPlayerLeft(PlayerInfo player)
@@ -1037,10 +1160,10 @@ namespace TCAMultiplayer.Game
             if (_disposed || player == null)
                 return;
 
-            ClampTeamStateForCurrentPlayers();
+            if (IsInLobbyState()) ClampTeamStateForCurrentPlayers();
             OnLobbyStateChanged?.Invoke();
 
-            if (_session.IsHost && IsInLobbyState())
+            if (_session.IsHost)
                 BroadcastLobbyState();
             if (_session.IsHost && IsCurrentState(GameState.Loading))
                 CheckAllLoaded();
@@ -1075,7 +1198,7 @@ namespace TCAMultiplayer.Game
                 return;
 
             player.IsReady = false;
-            if (notifyIfLocal && player.PeerId == _session.LocalPeerId)
+            if (notifyIfLocal && player.PeerId == _session.LocalPeerId && CanSendClientLobbySelection())
             {
                 Send(PacketType.LobbyPlayerReady, PacketSerializer.SerializeLobbyPlayerReady(
                     new LobbyPlayerReadyPacket { PeerId = player.PeerId, IsReady = false }));
@@ -1145,7 +1268,7 @@ namespace TCAMultiplayer.Game
                 changed = true;
             }
 
-            if (!changed)
+            if (!changed || !CanSendClientLobbySelection())
                 return;
 
             Send(PacketType.AircraftSelect, PacketSerializer.SerializeLobbyAircraftSelect(
@@ -1154,6 +1277,16 @@ namespace TCAMultiplayer.Game
                 new LobbyLoadoutSelectPacket { PeerId = _session.LocalPeerId, LoadoutName = local.SelectedLoadout }));
             Send(PacketType.LobbyAirfieldSelect, PacketSerializer.SerializeLobbyAirfieldSelect(
                 new LobbyAirfieldSelectPacket { PeerId = _session.LocalPeerId, AirfieldName = local.SelectedAirfield }));
+        }
+
+        private bool CanSendClientLobbySelection()
+        {
+            if (_session.IsHost)
+                return true;
+            if (!IsCurrentState(GameState.ClientLobby))
+                return true;
+            var local = _session.GetLocalPlayer();
+            return local != null && local.IsModsVerified;
         }
 
         private bool CanPeerMutatePlayer(ulong fromPeerId, ulong targetPeerId, string packetName)
@@ -1404,6 +1537,29 @@ namespace TCAMultiplayer.Game
                 }));
         }
 
+        private bool NormalizeDogfightAirfields()
+        {
+            if (_session.GameMode == Core.MultiplayerGameMode.CampaignPvE) return false;
+            string defaultAirfield = MapHelper.GetDefaultAirfieldName(_session.MapName);
+            // Data may still be loading. Native resolution will verify again before spawning.
+            if (string.IsNullOrWhiteSpace(defaultAirfield)) return false;
+            bool changed = false;
+            foreach (var player in _session.Players.Values)
+            {
+                string resolved = MapHelper.ResolveAirfieldSelection(_session.MapName, player.SelectedAirfield);
+                if (string.Equals(resolved, player.SelectedAirfield, StringComparison.Ordinal)) continue;
+                if (string.IsNullOrWhiteSpace(player.SelectedAirfield))
+                    Log.Info(Tag, $"Assigned default airfield '{resolved}' for peer {player.PeerId} on map '{_session.MapName}'");
+                else
+                    Log.Warning(Tag, $"Airfield '{player.SelectedAirfield}' for peer {player.PeerId} replaced by '{resolved}' on map '{_session.MapName}'");
+                player.SelectedAirfield = resolved;
+                ClearReadyForSelectionChange(player, notifyIfLocal: false);
+                if (player.PeerId == _session.LocalPeerId) PersistAirfield(resolved);
+                changed = true;
+            }
+            return changed;
+        }
+
         private void EnsureLocalAirfieldForCurrentMap()
         {
             var local = _session.GetLocalPlayer();
@@ -1414,16 +1570,17 @@ namespace TCAMultiplayer.Game
                 return;
             }
             string mapName = _session.MapName ?? MapHelper.GetDefaultMapName();
-            if (!string.IsNullOrEmpty(local.SelectedAirfield)
-                && MapHelper.IsAirfieldOnMap(mapName, local.SelectedAirfield))
-                return;
-
-            local.SelectedAirfield = MapHelper.GetDefaultAirfieldName(mapName);
+            string resolved = MapHelper.ResolveAirfieldSelection(mapName, local.SelectedAirfield);
+            if (string.Equals(local.SelectedAirfield, resolved, StringComparison.Ordinal)) return;
+            local.SelectedAirfield = resolved;
             if (!string.IsNullOrEmpty(local.SelectedAirfield))
             {
                 PersistAirfield(local.SelectedAirfield);
-                Send(PacketType.LobbyAirfieldSelect, PacketSerializer.SerializeLobbyAirfieldSelect(
-                    new LobbyAirfieldSelectPacket { PeerId = _session.LocalPeerId, AirfieldName = local.SelectedAirfield }));
+                if (CanSendClientLobbySelection())
+                {
+                    Send(PacketType.LobbyAirfieldSelect, PacketSerializer.SerializeLobbyAirfieldSelect(
+                        new LobbyAirfieldSelectPacket { PeerId = _session.LocalPeerId, AirfieldName = local.SelectedAirfield }));
+                }
             }
         }
 
@@ -1484,6 +1641,7 @@ namespace TCAMultiplayer.Game
         private void BroadcastLobbyState()
         {
             if (!_session.IsHost) return;
+            if (IsCurrentState(GameState.HostingLobby)) NormalizeDogfightAirfields();
 
             var players = _session.Players;
             var wire = new LobbyPlayerInfo[players.Count];
@@ -1498,7 +1656,11 @@ namespace TCAMultiplayer.Game
                     Team = ToWire(p.Team),
                     IsModsVerified = p.IsModsVerified,
                     IsModSyncing = p.IsModSyncing,
-                    HasModCompatibilityState = true
+                    HasModCompatibilityState = true,
+                    HasSessionState = true, IsConnected = p.IsConnected, IsJoiningMission = p.IsJoiningMission,
+                    LifeId = p.LifeId, LoadoutEpoch = p.LoadoutEpoch, ParticipatedMatch = p.ParticipatedMatch,
+                    IsAlive = p.IsAlive, IsAwaitingRespawn = p.IsAwaitingRespawn,
+                    Kills = p.Kills, Deaths = p.Deaths, Assists = p.Assists, Points = p.Points
                 };
             // The host's respawn policy lives in its config; mirror it into the
             // session so local logic and the broadcast read the same value.
@@ -1506,9 +1668,10 @@ namespace TCAMultiplayer.Game
             var state = _session.StateMachine.CurrentState;
             var pkt = new LobbyStatePacket
             {
-                HostName = _session.HostName ?? "Host", MapName = _session.MapName ?? "ActionIsland",
+                HostName = _session.HostName ?? "Host", MapName = _session.MapName ?? "ActionIsland2",
                 SpawnType = ToWire(_session.SpawnType),
-                GameStarted = state == GameState.InGame || state == GameState.Spawning,
+                GameStarted = state == GameState.InGame || state == GameState.Spawning || state == GameState.Respawning,
+                AllowMidSessionJoin = _session.AllowMidSessionJoin, ActiveMatch = MatchId,
                 GameLoading = state == GameState.Loading,
                 AircraftCollisionsEnabled = _session.AircraftCollisionsEnabled,
                 CampaignAllowCustomLoadouts = _session.CampaignAllowCustomLoadouts,
@@ -1567,16 +1730,25 @@ namespace TCAMultiplayer.Game
 
         private void CheckAllLoaded()
         {
+            if (!IsCurrentState(GameState.Loading)) return;
             foreach (var p in _session.Players.Values)
             {
                 // Only the players that were in the lobby when StartGame fired are
                 // part of this match. A peer that connects mid-load (IsLoaded=false,
                 // never got StartGame) must not block everyone else from spawning.
                 if (_loadingParticipants.Count > 0 && !_loadingParticipants.Contains(p.PeerId)) continue;
-                if (!p.IsLoaded) return;
+                if (p.IsConnected && !p.IsLoaded) return;
+            }
+            var lives = new List<PlayerLifeAssignment>();
+            foreach (var player in _session.Players.Values)
+            {
+                if (_loadingParticipants.Count > 0 && !_loadingParticipants.Contains(player.PeerId)) continue;
+                if (!player.IsConnected) continue;
+                player.ParticipatedMatch = MatchId; player.IsJoiningMission = false;
+                lives.Add(new PlayerLifeAssignment { PeerId = player.PeerId, LifeId = _session.BeginPlayerLife(player.PeerId) });
             }
             Send(PacketType.LobbySpawnPlayers, PacketSerializer.SerializeLobbySpawnPlayers(
-                new LobbySpawnPlayersPacket { Timestamp = GetTime() }));
+                new LobbySpawnPlayersPacket { Timestamp = GetTime(), MatchId = MatchId, Lives = lives.ToArray() }));
             _session.StateMachine.TryTransition(GameState.Spawning);
             OnAllPlayersLoaded?.Invoke();
             Log.Info(Tag, "All loaded — triggering spawn");
@@ -1596,8 +1768,10 @@ namespace TCAMultiplayer.Game
 
         private void ResetPlayersForLobby()
         {
+            _joins.Clear(); _joinOperation = 0; _joinReadySent = false;
+            _session.RestoreAircraftOnJoin = false; _session.JoinProgress = "";
             foreach (var p in _session.Players.Values)
-            { p.IsReady = false; p.IsLoaded = false; }
+            { p.IsReady = false; p.IsLoaded = false; p.IsJoiningMission = false; }
         }
 
         private int ComputeStateHash()
@@ -1642,7 +1816,10 @@ namespace TCAMultiplayer.Game
             if (_disposed) return;
             _disposed = true;
             _session.OnPlayerLeft -= HandleSessionPlayerLeft;
+            _connection.OnPeerLeft -= HandleConnectionPeerLeft;
             _router.Unregister(PacketType.LobbyState, HandleLobbyStateRaw);
+            _router.Unregister(PacketType.SessionControl, HandleSessionControl);
+            _joins.Clear();
             _router.Unregister(PacketType.LobbyPlayerJoined, HandlePlayerJoinedRaw);
             _router.Unregister(PacketType.LobbyPlayerLeft, HandlePlayerLeftRaw);
             _router.Unregister(PacketType.LobbyPlayerReady, HandlePlayerReadyRaw);
@@ -1658,6 +1835,7 @@ namespace TCAMultiplayer.Game
             _router.Unregister(PacketType.CampaignMissionSelect, HandleCampaignMissionSelectRaw);
             _router.Unregister(PacketType.AircraftSelect, HandleAircraftSelectRaw);
             _router.Unregister(PacketType.LoadoutSelect, HandleLoadoutSelectRaw);
+            _pendingLobbyState = null;
             OnLobbyStateChanged = null;
             OnGameStarting = null;
             OnAllPlayersLoaded = null;
