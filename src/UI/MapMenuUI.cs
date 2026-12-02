@@ -43,9 +43,16 @@ namespace TCAMultiplayer.UI
         {
             try
             {
+                Patches.CameraLifecyclePatch.EnsurePhotoModeStopped();
+                var flightGame = FlightGame.Instance;
+                if (flightGame?.PlayerInput != null)
+                {
+                    flightGame.PlayerInput.IsInputBlockedFromCamera = false;
+                    flightGame.PlayerInput.IsInputBlockedFromGame = true;
+                }
                 // Direct call — the parameter is a Rewired input event the
                 // method ignores, and Rewired_Core is already referenced.
-                FlightGame.Instance?.Cameras?.SwitchToMapCamera(default(Rewired.InputActionEventData));
+                flightGame?.Cameras?.SwitchToMapCamera(default(Rewired.InputActionEventData));
             }
             catch { }
         }

@@ -43,6 +43,10 @@ namespace TCAMP.RuntimeProbe
         private Texture2D _videoTex;
         private Texture2D _videoUiTex;
         private bool _videoCaptureUi;
+        private bool _videoPovMode;
+        private bool _videoCaptureAllUi;
+        private readonly Dictionary<int, (Canvas canvas, RenderMode mode, Camera cam, float planeDist)> _videoPovBoundCanvases =
+            new Dictionary<int, (Canvas, RenderMode, Camera, float)>();
         private GameObject _videoUiCamGo;
         private Camera _videoUiCam;
         private Canvas _videoUiBoundCanvas;
@@ -81,7 +85,9 @@ namespace TCAMP.RuntimeProbe
                     _videoLookAhead = (float?)command["lookAhead"] ?? -12f;
                     _videoFov = (float?)command["fov"] ?? 48f;
                     _videoLookAtPeer = (ulong?)command["lookAtPeer"] ?? 0UL;
+                    _videoPovMode = (bool?)command["pov"] ?? false;
                     _videoCaptureUi = (bool?)command["captureUi"] ?? false;
+                    _videoCaptureAllUi = (bool?)command["captureAllUi"] ?? _videoPovMode;
                     _videoUiLoggedDiag = false;
                     TCAMultiplayer.UI.ScoreboardHUD.ForceOverlayCompact = _videoCaptureUi ? (Func<bool>)(() => true) : null;
                     _videoFrameCount = 0;
@@ -132,7 +138,7 @@ namespace TCAMP.RuntimeProbe
                         _videoRtAfter.Create();
                     }
                     _videoTex = new Texture2D(_videoW, _videoH, TextureFormat.RGB24, false);
-                    if (_videoCaptureUi)
+                    if (_videoCaptureUi || _videoCaptureAllUi)
                     {
                         _videoUiRt = new RenderTexture(_videoW, _videoH, 24, RenderTextureFormat.ARGB32, RenderTextureReadWrite.sRGB);
                         _videoUiRt.antiAliasing = 1;
@@ -192,7 +198,7 @@ namespace TCAMP.RuntimeProbe
             var flight = FlightGame.Instance;
             var cameras = flight?.Cameras;
             var localAc = UniAircraft.Player;
-            if (cameras == null || localAc == null)
+            if (cameras == null || (!_videoPovMode && localAc == null))
             {
                 _videoCameraSwitched = false;
                 _videoLastAircraft = null;
@@ -210,55 +216,62 @@ namespace TCAMP.RuntimeProbe
                     }
                     _videoRt.Create();
                 }
-                if (!_videoCameraSwitched || localAc != _videoLastAircraft)
-                {
-                    cameras.SwitchToFreeCamera(default(Rewired.InputActionEventData));
-                    HarmonyLib.AccessTools.Method(typeof(FalconCameraController), "HideCameraText")?.Invoke(cameras, null);
-                    HarmonyLib.AccessTools.Method(typeof(FalconCameraController), "HideStatsText")?.Invoke(cameras, null);
-                    _videoCameraSwitched = true;
-                    _videoLastAircraft = localAc;
-                }
 
-                // Anchor camera on local aircraft's level flight basis shifted to formation center
-                // so Host (left) and Client (right) are framed symmetrically with zero camera shake.
-                Transform tf = localAc.transform;
-                Vector3 fwd = Vector3.ProjectOnPlane(tf.forward, Vector3.up);
-                if (fwd.sqrMagnitude < 1e-4f) fwd = Vector3.forward;
-                else fwd.Normalize();
-                Vector3 right = Vector3.Cross(Vector3.up, fwd).normalized;
-
-                Vector3 center = tf.position + right * _videoSlotOffsetRight;
-                Vector3 camPos = center - fwd * _videoBackDist + Vector3.up * _videoUpDist;
-                Vector3 lookAt = center + fwd * _videoLookAhead;
-                if (_videoLookAtPeer != 0 && _runner != null)
+                Camera activeCam = cameras.ActiveCamera;
+                if (!_videoPovMode)
                 {
-                    var sess = Read(_runner, "_activeSession") as GameSession;
-                    var peerAc = sess != null ? Aircraft(sess, _videoLookAtPeer) : null;
-                    if (peerAc != null && peerAc != localAc)
+                    if (!_videoCameraSwitched || localAc != _videoLastAircraft)
                     {
-                        Vector3 toPeer = peerAc.transform.position - tf.position;
-                        if (toPeer.sqrMagnitude > 1f)
+                        cameras.SwitchToFreeCamera(default(Rewired.InputActionEventData));
+                        HarmonyLib.AccessTools.Method(typeof(FalconCameraController), "HideCameraText")?.Invoke(cameras, null);
+                        HarmonyLib.AccessTools.Method(typeof(FalconCameraController), "HideStatsText")?.Invoke(cameras, null);
+                        _videoCameraSwitched = true;
+                        _videoLastAircraft = localAc;
+                    }
+
+                    // Anchor camera on local aircraft's level flight basis shifted to formation center
+                    // so Host (left) and Client (right) are framed symmetrically with zero camera shake.
+                    Transform tf = localAc.transform;
+                    Vector3 fwd = Vector3.ProjectOnPlane(tf.forward, Vector3.up);
+                    if (fwd.sqrMagnitude < 1e-4f) fwd = Vector3.forward;
+                    else fwd.Normalize();
+                    Vector3 right = Vector3.Cross(Vector3.up, fwd).normalized;
+
+                    Vector3 center = tf.position + right * _videoSlotOffsetRight;
+                    Vector3 camPos = center - fwd * _videoBackDist + Vector3.up * _videoUpDist;
+                    Vector3 lookAt = center + fwd * _videoLookAhead;
+                    if (_videoLookAtPeer != 0 && _runner != null)
+                    {
+                        var sess = Read(_runner, "_activeSession") as GameSession;
+                        var peerAc = sess != null ? Aircraft(sess, _videoLookAtPeer) : null;
+                        if (peerAc != null && peerAc != localAc)
                         {
-                            Vector3 aimDir = toPeer.normalized;
-                            Vector3 side = Vector3.Cross(Vector3.up, aimDir);
-                            if (side.sqrMagnitude > 1e-4f) side.Normalize();
-                            camPos = tf.position - aimDir * _videoBackDist + Vector3.up * _videoUpDist + side * _videoSlotOffsetRight;
-                            lookAt = peerAc.transform.position;
+                            Vector3 toPeer = peerAc.transform.position - tf.position;
+                            if (toPeer.sqrMagnitude > 1f)
+                            {
+                                Vector3 aimDir = toPeer.normalized;
+                                Vector3 side = Vector3.Cross(Vector3.up, aimDir);
+                                if (side.sqrMagnitude > 1e-4f) side.Normalize();
+                                camPos = tf.position - aimDir * _videoBackDist + Vector3.up * _videoUpDist + side * _videoSlotOffsetRight;
+                                lookAt = peerAc.transform.position;
+                            }
                         }
                     }
-                }
-                Quaternion camRot = Quaternion.LookRotation((lookAt - camPos).normalized, Vector3.up);
+                    Quaternion camRot = Quaternion.LookRotation((lookAt - camPos).normalized, Vector3.up);
 
-                cameras.SetFreeCameraPosition(camPos, camRot);
-                var freeCam = Read(cameras, "FreeCam") as FalconFreeCamera;
-                Camera activeCam = (freeCam != null ? Read(freeCam, "Camera") as Camera : null) ?? cameras.ActiveCamera;
-                if (activeCam != null)
-                {
-                    activeCam.transform.SetPositionAndRotation(camPos, camRot);
-                    activeCam.fieldOfView = _videoFov;
+                    cameras.SetFreeCameraPosition(camPos, camRot);
+                    var freeCam = Read(cameras, "FreeCam") as FalconFreeCamera;
+                    activeCam = (freeCam != null ? Read(freeCam, "Camera") as Camera : null) ?? cameras.ActiveCamera;
+                    if (activeCam != null)
+                    {
+                        activeCam.transform.SetPositionAndRotation(camPos, camRot);
+                        activeCam.fieldOfView = _videoFov;
+                    }
                 }
 
-                if (_videoCaptureUi)
+                if (_videoCaptureAllUi)
+                    EnsureAllOverlayUiBoundToOverlayCam();
+                else if (_videoCaptureUi)
                     EnsureScoreboardHudBoundToOverlayCam();
 
                 float now = Time.realtimeSinceStartup;
@@ -267,34 +280,50 @@ namespace TCAMP.RuntimeProbe
 
                 // Collect enabled screen-bound Game cameras sorted by depth (preserves sky/distant/main camera stacks).
                 var toRender = Camera.allCameras
-                    .Where(c => c != null && c != _videoUiCam && c.enabled && c.gameObject.activeInHierarchy
+                    .Where(c => c != null && c != _videoUiCam && c != _shotUiCam && c.enabled && c.gameObject.activeInHierarchy
                         && c.targetTexture == null
                         && c.cameraType == CameraType.Game
-                        && (c.name == null || (!c.name.Contains("Map") && !c.name.Contains("Cockpit"))))
+                        && (_videoPovMode || c.name == null || (!c.name.Contains("Map") && !c.name.Contains("Cockpit"))))
                     .OrderBy(c => c.depth)
                     .ToArray();
-                if (toRender.Length == 0 && activeCam != null)
+                if (toRender.Length == 0 && activeCam != null && activeCam.enabled && activeCam.gameObject.activeInHierarchy)
                     toRender = new[] { activeCam };
-                if (toRender.Length == 0) return;
 
                 _videoLastCameras = toRender.Select(c => c.name + "@d" + c.depth).ToArray();
 
-                for (int i = 0; i < toRender.Length; i++)
+                if (toRender.Length == 0)
                 {
-                    var cam = toRender[i];
-                    var prevTarget = cam.targetTexture;
-                    int prevMask = cam.cullingMask;
+                    if (!_videoPovMode) return;
+                    var prevClear = RenderTexture.active;
                     try
                     {
-                        if (_videoCaptureUi)
-                            cam.cullingMask = prevMask & ~(1 << VideoUiLayer);
-                        cam.targetTexture = _videoRt;
-                        cam.Render();
+                        RenderTexture.active = _videoRt;
+                        GL.Clear(true, true, Color.black);
                     }
                     finally
                     {
-                        cam.cullingMask = prevMask;
-                        cam.targetTexture = prevTarget;
+                        RenderTexture.active = prevClear;
+                    }
+                }
+                else
+                {
+                    for (int i = 0; i < toRender.Length; i++)
+                    {
+                        var cam = toRender[i];
+                        var prevTarget = cam.targetTexture;
+                        int prevMask = cam.cullingMask;
+                        try
+                        {
+                            if (_videoCaptureUi || _videoCaptureAllUi)
+                                cam.cullingMask = prevMask & ~(1 << VideoUiLayer);
+                            cam.targetTexture = _videoRt;
+                            cam.Render();
+                        }
+                        finally
+                        {
+                            cam.cullingMask = prevMask;
+                            cam.targetTexture = prevTarget;
+                        }
                     }
                 }
 
@@ -306,7 +335,7 @@ namespace TCAMP.RuntimeProbe
                 }
 
                 var vizCam = activeCam ?? (toRender.Length > 0 ? toRender[toRender.Length - 1] : null);
-                if (!string.IsNullOrEmpty(_vizMode) && vizCam != null)
+                if (!string.IsNullOrEmpty(_vizMode) && vizCam != null && localAc != null)
                     Render3DVizOverlay(vizCam, _videoRt, localAc, baAfter: false);
 
                 var prevActive = RenderTexture.active;
@@ -321,23 +350,26 @@ namespace TCAMP.RuntimeProbe
                 }
 
                 byte[] raw = _videoTex.GetRawTextureData();
-                if (_videoCaptureUi)
+                if (_videoCaptureAllUi)
+                    CompositeAllOverlayUiOntoRgb(raw);
+                else if (_videoCaptureUi)
                     CompositeScoreboardUiOntoRgb(raw);
                 _videoRgbStream.Write(raw, 0, raw.Length);
 
                 double hostTime = 0;
                 string sessionState = null;
                 uint matchId = 0;
+                GameSession activeSess = null;
                 if (_runner != null)
                 {
                     var world = Read(_runner, "_world");
                     var inputs = Read(world, "_inputs");
                     if (inputs != null) hostTime = ConsistencyHostTime(inputs);
-                    var session = Read(_runner, "_activeSession") as GameSession;
-                    if (session != null)
+                    activeSess = Read(_runner, "_activeSession") as GameSession;
+                    if (activeSess != null)
                     {
-                        sessionState = session.StateMachine.CurrentState.ToString();
-                        matchId = session.MatchId;
+                        sessionState = activeSess.StateMachine.CurrentState.ToString();
+                        matchId = activeSess.MatchId;
                     }
                 }
 
@@ -355,6 +387,7 @@ namespace TCAMP.RuntimeProbe
                     match = matchId,
                     originShifts = _atOriginShiftCount,
                     cameras = _videoLastCameras,
+                    camState = _videoPovMode ? BuildCameraDemoState(activeSess) : null,
                     vizMode = string.IsNullOrEmpty(_vizMode) ? null : _vizMode,
                     vizLabels = _vizLabels.Count > 0 ? _vizLabels : null
                 };
@@ -416,6 +449,127 @@ namespace TCAMP.RuntimeProbe
             return lut;
         }
 
+        private void EnsureVideoUiCam()
+        {
+            if (_videoUiCam != null) return;
+            _videoUiCamGo = new GameObject("TCAMP_VideoUiCam") { hideFlags = HideFlags.HideAndDontSave };
+            Object.DontDestroyOnLoad(_videoUiCamGo);
+            _videoUiCam = _videoUiCamGo.AddComponent<Camera>();
+            _videoUiCam.clearFlags = CameraClearFlags.SolidColor;
+            _videoUiCam.backgroundColor = new Color(0f, 0f, 0f, 0f);
+            _videoUiCam.orthographic = true;
+            _videoUiCam.orthographicSize = 5f;
+            _videoUiCam.nearClipPlane = 0.1f;
+            _videoUiCam.farClipPlane = 10f;
+            _videoUiCam.cullingMask = 1 << VideoUiLayer;
+            _videoUiCam.depth = -100f;
+            _videoUiCam.allowHDR = false;
+            _videoUiCam.allowMSAA = false;
+            _videoUiCam.targetTexture = _videoUiRt;
+            _videoUiCam.enabled = false;
+            ConfigureUrpUiBaseCamera(_videoUiCamGo);
+        }
+
+        private void EnsureAllOverlayUiBoundToOverlayCam()
+        {
+            EnsureVideoUiCam();
+            var canvases = Resources.FindObjectsOfTypeAll<Canvas>();
+            for (int i = 0; i < canvases.Length; i++)
+            {
+                var c = canvases[i];
+                if (c == null || !c.isRootCanvas || !c.enabled || !c.gameObject.activeInHierarchy) continue;
+                if (c.name == "SplashScreen" || !c.gameObject.scene.IsValid()) continue;
+                int id = c.GetInstanceID();
+                if (c.renderMode == RenderMode.ScreenSpaceOverlay)
+                {
+                    if (!_videoPovBoundCanvases.ContainsKey(id))
+                        _videoPovBoundCanvases[id] = (c, c.renderMode, c.worldCamera, c.planeDistance);
+                    c.renderMode = RenderMode.ScreenSpaceCamera;
+                    c.worldCamera = _videoUiCam;
+                    c.planeDistance = 1f;
+                    c.enabled = false;
+                    c.enabled = true;
+                    StampLayerRecursive(c.gameObject, VideoUiLayer);
+                }
+                else if (_videoPovBoundCanvases.ContainsKey(id) && c.worldCamera == _videoUiCam)
+                {
+                    StampLayerRecursive(c.gameObject, VideoUiLayer);
+                }
+            }
+        }
+
+        private void CompositeAllOverlayUiOntoRgb(byte[] dstRgb)
+        {
+            if (_videoUiCam == null || _videoUiRt == null || _videoUiTex == null || dstRgb == null) return;
+            if (_videoPovBoundCanvases.Count == 0) return;
+
+            if (!_videoUiRt.IsCreated()) _videoUiRt.Create();
+            _videoUiCam.targetTexture = _videoUiRt;
+            _videoUiCam.aspect = _videoW / (float)_videoH;
+            Canvas.ForceUpdateCanvases();
+            _videoUiCam.Render();
+
+            var prevActive = RenderTexture.active;
+            try
+            {
+                RenderTexture.active = _videoUiRt;
+                _videoUiTex.ReadPixels(new Rect(0, 0, _videoW, _videoH), 0, 0, false);
+            }
+            finally
+            {
+                RenderTexture.active = prevActive;
+            }
+
+            byte[] uiRgba = _videoUiTex.GetRawTextureData();
+            int pixels = _videoW * _videoH;
+            if (uiRgba.Length < pixels * 4 || dstRgb.Length < pixels * 3) return;
+
+            bool alphaKeyed = uiRgba[3] < 8;
+            if (alphaKeyed)
+            {
+                for (int p = 0, s = 0, d = 0; p < pixels; p++, s += 4, d += 3)
+                {
+                    byte a = uiRgba[s + 3];
+                    if (a == 0) continue;
+                    int inv = VideoUiInvAlphaLut[a];
+                    int r = uiRgba[s] + ((dstRgb[d] * inv) >> 8);
+                    int g = uiRgba[s + 1] + ((dstRgb[d + 1] * inv) >> 8);
+                    int b = uiRgba[s + 2] + ((dstRgb[d + 2] * inv) >> 8);
+                    dstRgb[d] = (byte)(r > 255 ? 255 : r);
+                    dstRgb[d + 1] = (byte)(g > 255 ? 255 : g);
+                    dstRgb[d + 2] = (byte)(b > 255 ? 255 : b);
+                }
+            }
+            else
+            {
+                for (int p = 0, s = 0, d = 0; p < pixels; p++, s += 4, d += 3)
+                {
+                    byte ur = uiRgba[s], ug = uiRgba[s + 1], ub = uiRgba[s + 2];
+                    if (ur == 0 && ug == 0 && ub == 0) continue;
+                    dstRgb[d] = ur;
+                    dstRgb[d + 1] = ug;
+                    dstRgb[d + 2] = ub;
+                }
+            }
+        }
+
+        private void RestoreAllBoundPovCanvases()
+        {
+            foreach (var kvp in _videoPovBoundCanvases)
+            {
+                var entry = kvp.Value;
+                if (entry.canvas == null) continue;
+                try
+                {
+                    entry.canvas.renderMode = entry.mode;
+                    entry.canvas.worldCamera = entry.cam;
+                    entry.canvas.planeDistance = entry.planeDist;
+                }
+                catch { }
+            }
+            _videoPovBoundCanvases.Clear();
+        }
+
         private void EnsureScoreboardHudBoundToOverlayCam()
         {
             if (_runner == null) return;
@@ -425,25 +579,7 @@ namespace TCAMP.RuntimeProbe
             var canvas = canvasGo != null ? canvasGo.GetComponent<Canvas>() : null;
             if (canvas == null) return;
 
-            if (_videoUiCam == null)
-            {
-                _videoUiCamGo = new GameObject("TCAMP_VideoUiCam") { hideFlags = HideFlags.HideAndDontSave };
-                Object.DontDestroyOnLoad(_videoUiCamGo);
-                _videoUiCam = _videoUiCamGo.AddComponent<Camera>();
-                _videoUiCam.clearFlags = CameraClearFlags.SolidColor;
-                _videoUiCam.backgroundColor = new Color(0f, 0f, 0f, 0f);
-                _videoUiCam.orthographic = true;
-                _videoUiCam.orthographicSize = 5f;
-                _videoUiCam.nearClipPlane = 0.1f;
-                _videoUiCam.farClipPlane = 10f;
-                _videoUiCam.cullingMask = 1 << VideoUiLayer;
-                _videoUiCam.depth = -100f;
-                _videoUiCam.allowHDR = false;
-                _videoUiCam.allowMSAA = false;
-                _videoUiCam.targetTexture = _videoUiRt;
-                _videoUiCam.enabled = false;
-                ConfigureUrpUiBaseCamera(_videoUiCamGo);
-            }
+            EnsureVideoUiCam();
 
             if (_videoUiBoundCanvas != canvas)
             {
@@ -587,9 +723,12 @@ namespace TCAMP.RuntimeProbe
         {
             _videoActive = false;
             _videoDualBA = false;
+            _videoPovMode = false;
             _videoCaptureUi = false;
+            _videoCaptureAllUi = false;
             TCAMultiplayer.UI.ScoreboardHUD.ForceShowScoreboard = null;
             TCAMultiplayer.UI.ScoreboardHUD.ForceOverlayCompact = null;
+            RestoreAllBoundPovCanvases();
             RestoreBoundScoreboardHud();
             ShutdownViz3D();
             if (_videoUiCamGo != null)

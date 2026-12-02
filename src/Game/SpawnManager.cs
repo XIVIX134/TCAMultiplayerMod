@@ -38,6 +38,7 @@ namespace TCAMultiplayer.Game
 
         private UniAircraft _localAircraft;
         private UniAircraft _deadHusk; // previous life's airframe (lingers after ejection)
+        private readonly List<Falcon.Vehicles.PilotProxy> _ejectedPilots = new List<Falcon.Vehicles.PilotProxy>();
         private (uint Match, uint Life) _localAircraftIdentity, _deadHuskIdentity;
         private (uint Match, uint Life) _notifiedLocalLoss;
         private bool _disposed;
@@ -262,6 +263,7 @@ namespace TCAMultiplayer.Game
                 if (!ReferenceEquals(repair.ExpectedRoot, null))
                 {
                     repair.ExpectedRoot.OnAircraftDestroyed -= HandleAircraftDestroyed;
+                    repair.ExpectedRoot.OnEjectingStarted -= HandleLocalPilotEjecting;
                     _eventBridge.UnsubscribeFromAircraft(repair.ExpectedRoot);
                 }
                 if (!current(repair.ExpectedRoot)) return false;
@@ -355,6 +357,7 @@ namespace TCAMultiplayer.Game
             if (!ApplyRepairControls(aircraft, saved, current)) return false;
             if (!current(aircraft)) return false;
             aircraft.OnAircraftDestroyed += HandleAircraftDestroyed;
+            aircraft.OnEjectingStarted += HandleLocalPilotEjecting;
             _eventBridge.SubscribeToAircraft(aircraft);
             if (!current(aircraft)) return false;
             aircraft.FlightControls = saved.FlightInput;
@@ -574,6 +577,7 @@ namespace TCAMultiplayer.Game
 
             // Subscribe to destruction event for death detection
             aircraft.OnAircraftDestroyed += HandleAircraftDestroyed;
+            aircraft.OnEjectingStarted += HandleLocalPilotEjecting;
             _eventBridge.SubscribeToAircraft(aircraft);
 
             _localAircraft = aircraft;
@@ -626,6 +630,7 @@ namespace TCAMultiplayer.Game
 
             // Unsubscribe before destroying
             _localAircraft.OnAircraftDestroyed -= HandleAircraftDestroyed;
+            _localAircraft.OnEjectingStarted -= HandleLocalPilotEjecting;
             _eventBridge.UnsubscribeFromAircraft(_localAircraft);
 
             if (_localAircraft.gameObject != null)
@@ -646,10 +651,28 @@ namespace TCAMultiplayer.Game
         /// Explosion wrecks that finished their native death sequence are already
         /// destroyed and compare as null, so this is a no-op for them.
         /// </summary>
+        private void HandleLocalPilotEjecting(Falcon.Vehicles.PilotProxy pilot)
+        {
+            if (pilot != null && !_ejectedPilots.Contains(pilot))
+                _ejectedPilots.Add(pilot);
+        }
+
         private void DestroyDeadHusk()
         {
+            // Detached PilotProxy GameObjects outlive the aircraft and keep
+            // Viewable enabled until ground collision. Clean them up before the
+            // next life or lobby return so they never pollute camera cycling.
+            for (int i = 0; i < _ejectedPilots.Count; i++)
+            {
+                var pilot = _ejectedPilots[i];
+                if (pilot != null && pilot.gameObject != null)
+                    UnityEngine.Object.Destroy(pilot.gameObject);
+            }
+            _ejectedPilots.Clear();
+
             if (_deadHusk == null) return;
 
+            _deadHusk.OnEjectingStarted -= HandleLocalPilotEjecting;
             _eventBridge.UnsubscribeFromAircraft(_deadHusk);
             if (_deadHusk.gameObject != null)
             {
@@ -1320,7 +1343,10 @@ namespace TCAMultiplayer.Game
             // Removing a managed event subscription is safe even if Unity has already
             // destroyed the native object. Do not dereference its transform/gameObject.
             if (!ReferenceEquals(aircraft, null))
+            {
                 aircraft.OnAircraftDestroyed -= HandleAircraftDestroyed;
+                aircraft.OnEjectingStarted -= HandleLocalPilotEjecting;
+            }
 
             // Keep a handle on the dead airframe so the next spawn can remove it
             // (an ejected husk keeps flying; see DestroyDeadHusk)

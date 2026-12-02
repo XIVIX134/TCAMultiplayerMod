@@ -1298,6 +1298,11 @@ namespace TCAMultiplayer
             SortieEndPatch.OnLoadoutRearmed = HandleLocalLoadoutRearmed;
             SortieEndPatch.CaptureRearmContinuation = CaptureNativeRearmContinuation;
             GamePausePatch.IsMultiplayerSession = () => session.StateMachine.CurrentState != GameState.Disconnected;
+            CameraLifecyclePatch.IsMultiplayerSession = () => session.StateMachine.CurrentState != GameState.Disconnected;
+            CameraLifecyclePatch.BlockCameraSwitchHotkeys = () =>
+                (_mapRespawnMenu?.IsShowing == true)
+                || (_campaignPvE?.AwaitingSortie == true)
+                || _mpPauseMenuOpen;
             EnvironmentPatch.IsMultiplayerSession = () => session.StateMachine.CurrentState != GameState.Disconnected;
             EnvironmentPatch.GetDeterministicSeed = () => 42;
             // Perf (Phase 2.4): the native FireControl polls this delegate every
@@ -1817,14 +1822,15 @@ namespace TCAMultiplayer
                 return;
             }
 
+            // Exit Photo Mode and reset latched flight input BEFORE attaching
+            // the new ownship: native SetNewOwnship -> SwitchToCockpit silently
+            // no-ops while IsPhotoModeActive is true, and stale IsEjecting /
+            // IsInputBlockedFromCamera flags must not carry into the new sortie.
+            CameraLifecyclePatch.EnsurePhotoModeStopped();
+            ResetPlayerFlightInput(flightGame);
             PlayerCameraSetup.PrepareViewable(aircraft);
             flightGame.SetNewPlayerAircraft(aircraft);
             Log.Info(Tag, "FlightGame.SetNewPlayerAircraft — camera + controls attached");
-
-            // Reset latched flight input from any previous session/life
-            // (native StartFlight does this; we bypass it). Prevents a
-            // stale IsEjecting flag from instantly ejecting the new aircraft.
-            ResetPlayerFlightInput(flightGame);
 
             // Initialize flight state that StartFlight() normally provides
             // We bypass StartFlight() (it's private and runs an async game loop)
@@ -2088,6 +2094,7 @@ namespace TCAMultiplayer
 
         private void HandleLocalDeathScreen()
         {
+            CameraLifecyclePatch.EnsurePhotoModeStopped();
             if (_mapRespawnMenu != null && _mapRespawnMenu.TryShow())
                 return;
             _respawnScreen?.Show();
@@ -2372,7 +2379,7 @@ namespace TCAMultiplayer
             var aircraft = _spawnManager?.SpawnLocalPlayer();
             if (aircraft == null)
             {
-                Log.Error(Tag, "Failed to respawn local aircraft!");
+                HandleLocalSpawnFailure("Failed to respawn local aircraft!");
                 return;
             }
             _sortieStartTime = Time.time;
@@ -2381,15 +2388,15 @@ namespace TCAMultiplayer
             var flightGame = Falcon.Game2.FlightGame.Instance;
             if (flightGame != null)
             {
+                // Exit Photo Mode and clear latched eject/camera input BEFORE
+                // SetNewPlayerAircraft so native SetNewOwnship -> SwitchToCockpit
+                // always succeeds and the respawned aircraft never immediately
+                // re-ejects or stays stuck with blocked controls.
+                CameraLifecyclePatch.EnsurePhotoModeStopped();
+                ResetPlayerFlightInput(flightGame);
                 PlayerCameraSetup.PrepareViewable(aircraft);
                 flightGame.SetNewPlayerAircraft(aircraft);
                 Log.Info(Tag, "Re-attached camera and controls after respawn");
-
-                // Reset latched flight input. FlightGame.Update copies
-                // PlayerInput.FlightInput into the aircraft every frame, and
-                // IsEjecting stays true after an ejection — without this reset
-                // the respawned aircraft ejects again on its first frame.
-                ResetPlayerFlightInput(flightGame);
 
                 // Re-set floating origin reference for the new aircraft
                 if (flightGame.FloatingOrigin != null)
@@ -2455,6 +2462,7 @@ namespace TCAMultiplayer
 
             // Clears eject press/hold latches and resets FlightInput/WeaponInput
             playerInput.Reset();
+            playerInput.IsInputBlockedFromCamera = false;
 
             var freshInput = new Falcon.Controls.FlightInput(isEngineOn: true);
             freshInput.Throttle = isAirStart ? 0.8f : 0f;
@@ -2558,6 +2566,11 @@ namespace TCAMultiplayer
         private void TryOpenPauseMenu()
         {
             if (_mpPauseMenuOpen) return;
+
+            // Do not open the flight pause menu (or Photo Mode) on top of the
+            // Map Respawn / Campaign Briefing menu, which already owns Esc and
+            // its own exit confirmation button.
+            if (_mapRespawnMenu?.IsShowing == true || _campaignPvE?.AwaitingSortie == true) return;
 
             var state = _activeSession?.StateMachine.CurrentState;
             if (state != GameState.InGame && state != GameState.Respawning) return;
@@ -2987,6 +3000,8 @@ namespace TCAMultiplayer
             ArenaMissionRuntimePatch.IsAttritionAuthority = null;
             ArenaMissionRuntimePatch.IsRemotePlayerTarget = null;
             GamePausePatch.IsMultiplayerSession = null;
+            CameraLifecyclePatch.IsMultiplayerSession = null;
+            CameraLifecyclePatch.BlockCameraSwitchHotkeys = null;
             UnregisterPauseMenuInput();
             EnvironmentPatch.IsMultiplayerSession = null;
             EnvironmentPatch.GetDeterministicSeed = null;

@@ -16,14 +16,18 @@ namespace TCAMultiplayer.Game
     {
         private const string Tag = "RESPAWN";
         private const float RespawnCooldown = 5.0f;
+        private const float RespawnRequestTimeout = 6.0f;
 
         private readonly GameSession _session;
         private readonly ConnectionManager _connection;
         private readonly PacketRouter _router;
         private readonly RemoteAircraftManager _remoteManager;
+        private readonly Func<float> _timeProvider;
 
         private float _deathTime;
         private bool _awaitingRespawn;
+        private bool _respawnRequestPending;
+        private float _respawnRequestSentTime;
         private bool _disposed;
 
         /// <summary>Raised when the local player's aircraft is destroyed.</summary>
@@ -66,12 +70,14 @@ namespace TCAMultiplayer.Game
             GameSession session,
             ConnectionManager connection,
             PacketRouter router,
-            RemoteAircraftManager remoteManager)
+            RemoteAircraftManager remoteManager,
+            Func<float> timeProvider = null)
         {
             _session = session ?? throw new ArgumentNullException(nameof(session));
             _connection = connection ?? throw new ArgumentNullException(nameof(connection));
             _router = router ?? throw new ArgumentNullException(nameof(router));
             _remoteManager = remoteManager ?? throw new ArgumentNullException(nameof(remoteManager));
+            _timeProvider = timeProvider ?? (() => Time.time);
 
             _router.Register(PacketType.RequestRespawn, HandleRespawnRequestRaw);
             _router.Register(PacketType.Respawned, HandleRespawnedRaw);
@@ -106,7 +112,8 @@ namespace TCAMultiplayer.Game
             var localPlayer = _session.GetLocalPlayer();
             uint lifeId = localPlayer != null ? _session.EndPlayerLife(localPlayer.PeerId) : 0;
 
-            _deathTime = Time.time;
+            _deathTime = _timeProvider();
+            _respawnRequestPending = false;
 
             bool campaign = _session.GameMode == Core.MultiplayerGameMode.CampaignPvE;
             bool canRespawn = !campaign || (CampaignRespawnAllowed?.Invoke() ?? false);
@@ -141,7 +148,8 @@ namespace TCAMultiplayer.Game
         internal void ResumeAfterReconnect()
         {
             if (_disposed || _session.StateMachine.CurrentState != GameState.Respawning) return;
-            _deathTime = Time.time;
+            _deathTime = _timeProvider();
+            _respawnRequestPending = false;
             if (_session.IsCampaignPvE)
             {
                 _awaitingRespawn = false;
@@ -154,22 +162,31 @@ namespace TCAMultiplayer.Game
         public void Update()
         {
             if (_disposed) return;
-            if (!_awaitingRespawn) return;
 
-            // The session can leave Respawning by another path while the cooldown
-            // runs (host return-to-lobby, mission end); don't fire a stale
-            // OnRespawnReady into the lobby.
+            // The session can leave Respawning by another path while a cooldown
+            // or request is in flight (host return-to-lobby, mission end); clear
+            // both timers so stale events never fire into the lobby.
             if (_session.StateMachine.CurrentState != GameState.Respawning)
             {
                 _awaitingRespawn = false;
+                _respawnRequestPending = false;
                 return;
             }
 
-            if (Time.time - _deathTime >= RespawnCooldown)
+            float now = _timeProvider();
+            if (_awaitingRespawn && now - _deathTime >= RespawnCooldown)
             {
                 _awaitingRespawn = false;
                 Log.Info(Tag, "Respawn cooldown elapsed");
                 OnRespawnReady?.Invoke();
+            }
+
+            if (_respawnRequestPending && !_session.IsHost
+                && now - _respawnRequestSentTime >= RespawnRequestTimeout)
+            {
+                _respawnRequestPending = false;
+                Log.Warning(Tag, "Respawn request timed out awaiting host approval — restoring respawn UI");
+                OnRespawnDenied?.Invoke("Respawn request timed out — please try again");
             }
         }
 
@@ -187,6 +204,8 @@ namespace TCAMultiplayer.Game
                 && (CampaignRespawnAllowed?.Invoke() != true))
             {
                 Log.Warning(Tag, "Respawn requested in Campaign PvE but no pilots remain");
+                if (_session.StateMachine.CurrentState == GameState.Respawning)
+                    OnRespawnDenied?.Invoke("No pilots remain to re-sortie");
                 return;
             }
 
@@ -211,6 +230,8 @@ namespace TCAMultiplayer.Game
 
                 var payload = PacketSerializer.SerializeLobbyRespawnRequest(packet);
                 var frame = PacketSerializer.Serialize(PacketType.RequestRespawn, payload);
+                _respawnRequestPending = true;
+                _respawnRequestSentTime = _timeProvider();
                 _connection.BroadcastReliable(frame);
                 Log.Info(Tag, "Sent respawn request to host");
             }
@@ -350,10 +371,14 @@ namespace TCAMultiplayer.Game
             Log.Info(Tag, $"Peer {peerId} respawned with {aircraftType}");
 
             // The local phase and newer host life were checked before accepting this grant.
-            if (peerId == _session.LocalPeerId && !HandleLocalRespawn(aircraftType))
+            if (peerId == _session.LocalPeerId)
             {
-                Log.Warning(Tag, "Ignoring Respawned for local peer: not in a respawnable state");
-                return;
+                _respawnRequestPending = false;
+                if (!HandleLocalRespawn(aircraftType))
+                {
+                    Log.Warning(Tag, "Ignoring Respawned for local peer: not in a respawnable state");
+                    return;
+                }
             }
 
             uint lifeId = packet.LifeId;
@@ -416,6 +441,7 @@ namespace TCAMultiplayer.Game
             if (packet.PeerId != _session.LocalPeerId)
                 return;
 
+            _respawnRequestPending = false;
             Log.Warning(Tag, $"Host denied respawn: {packet.Reason}");
             OnRespawnDenied?.Invoke(packet.Reason ?? "Respawn denied by host");
         }
@@ -464,6 +490,7 @@ namespace TCAMultiplayer.Game
             _router.Unregister(PacketType.RespawnDenied, HandleRespawnDeniedRaw);
 
             _awaitingRespawn = false;
+            _respawnRequestPending = false;
 
             OnDeathDetected = null;
             OnRespawnReady = null;

@@ -158,6 +158,7 @@ namespace TCAMultiplayer.UI
             try
             {
                 _respawnReady = false;
+                _selectorOpen = false;
 
                 // First open: focus the map on the player's spawn airfield (the
                 // camera otherwise starts at 0,0). Later opens keep the native
@@ -223,6 +224,7 @@ namespace TCAMultiplayer.UI
         public void Hide()
         {
             _showing = false;
+            _selectorOpen = false;
             MapMenuUI.CloseConfirmDialog();
             try
             {

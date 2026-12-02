@@ -168,6 +168,7 @@ namespace TCAMP.RuntimeProbe
             if (_active != null && _active.TryHoldConsistencyWorldPacket(fromPeerId, data)) return false;
             if (_active != null && _active.TryHoldDestructionRecord(fromPeerId, data)) return false;
             if (_active != null && _active.TryHoldReviewPacket(fromPeerId, data)) return false;
+            if (_active != null && _active.TrySuppressCameraDemoPacket(data)) return false;
             if (data == null || data.Length == 0 || !Suppressed.Contains(data[0])) return true;
             _suppressedCount++;
             return false;
@@ -471,6 +472,7 @@ namespace TCAMP.RuntimeProbe
                 case "performance_workload": return PerformanceWorkload(session, command);
                 case "repair_trace": return RepairTrace(session, command);
                 case "camera_lifetime": return CameraLifetime(command);
+                case "camera_demo": return ExecuteCameraDemo(session, command);
                 case "followup_controls": return FollowupControls(session, command);
                 case "followup_bullet_control": return FollowupBulletControl(session);
                 case "motion_trace":

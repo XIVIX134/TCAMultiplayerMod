@@ -844,12 +844,49 @@ namespace TCAMultiplayer.Sync
 
         internal void HandleRemoteDeathReport(DeathReportPacket report)
         {
-            if (!Active || !_session.IsHost || !_playerObjects.TryGetValue(report.VictimId, out ulong id)
-                || !World.Objects.TryGetValue(id, out var actor) || actor.Life != report.LifeId
-                || !_damageBodies.TryGetValue(id, out var body) || _reportedDeaths.Contains((actor.Owner, actor.Life))) return;
+            if (!Active || !_session.IsHost || report.LifeId == 0) return;
+            var victimPlayer = _session.GetPlayer(report.VictimId);
+            if (victimPlayer == null || victimPlayer.LifeId != report.LifeId
+                || _reportedDeaths.Contains((report.VictimId, report.LifeId))) return;
+
+            WorldRecord actor = null;
+            DamageBody body = null;
+            bool hasBoundBody = _playerObjects.TryGetValue(report.VictimId, out ulong id)
+                && World.Objects.TryGetValue(id, out actor)
+                && actor.Life == report.LifeId
+                && _damageBodies.TryGetValue(id, out body);
+
+            if (!hasBoundBody)
+            {
+                // A player can eject or crash before their host replica/damage body
+                // finishes binding (or during a rebuild). Confirm the loss
+                // authoritatively without trusting any client-claimed killer so
+                // IsLossConfirmed never stays permanently false and blocks respawn.
+                bool isEjection = DeathReportPacket.IsEjectionReason(report.Reason);
+                _reportedDeaths.Add((report.VictimId, report.LifeId));
+                AuthoritativeDeath?.Invoke(new DeathReportPacket
+                {
+                    VictimId = report.VictimId,
+                    KillerId = 0,
+                    LifeId = report.LifeId,
+                    WeaponName = isEjection ? "Ejection" : "World",
+                    Reason = isEjection ? DeathReportPacket.ReasonHealthyEjected : "terrain/self"
+                });
+                if (report.VictimId == _session.LocalPeerId)
+                    LocalAircraftLossConfirmed?.Invoke(report.LifeId);
+                return;
+            }
+
             if (DeathReportPacket.IsEjectionReason(report.Reason))
             {
-                if (body.Primary == null || body.Primary.IsDestroyed) return;
+                if (body.Primary == null || body.Primary.IsDestroyed)
+                {
+                    // Hull destruction raced the ejection report before death was
+                    // published. Finalize the authoritative death rather than
+                    // silently dropping the report and wedging IsLossConfirmed.
+                    PublishPlayerDeath(body, default);
+                    return;
+                }
                 ulong forcedKiller = 0;
                 double sinceHit = _inputs.HostTime - body.LastHitAt;
                 double ejectWindow = body.WasCriticallyDamaged

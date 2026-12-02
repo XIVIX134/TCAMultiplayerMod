@@ -6,6 +6,25 @@ All notable changes to TCAMP are tracked here.
 
 - Add new changes here before running `.\scripts\Release-Version.ps1`.
 
+## v1.0.2-T - 2026-12-02
+
+**Targets Tiny Combat Arena 0.18.2.1T (Steam `testers` branch, build 25143682).** Every player in the lobby must install this update (`v1.0.0-T` and `v1.0.1-T` installs will update automatically on launch).
+
+### Fixed
+
+- **Ejection & Camera-Switching Glitches / Crashes:**
+  - Fixed camera text crashes when switching cameras onto remote missiles, destroyed targets, or aircraft without a target component (which previously left all cameras turned off).
+  - Fixed the external camera snapping to world origin `(0, 0, 0)` with zero-rotation warnings when ejecting, and safely handled aircraft without a pilot proxy.
+  - Fixed repeated camera errors after ejecting or dying while in **Padlock** or **Weapon** camera mode, and blocked Padlock from latching onto an unmanned jet after ejection.
+- **Map Respawn Screen Camera & Photo Mode Lockouts:**
+  - Blocked `F1`–`F11` camera hotkeys while the Map Respawn or Campaign Briefing screen is open so camera keys can no longer tear down the map view or lock aircraft controls behind the menu.
+  - Blocked `Esc` from opening the flight Pause Menu / Photo Mode on top of the Map Respawn or Campaign Briefing menu, and automatically exit Photo Mode before switching to the map, ejecting, or returning to your cockpit on respawn so Photo Mode can never trap you outside your jet.
+  - Blocked flight/weapon inputs while on the map screen and reset camera-block and eject latches before attaching your newly spawned jet.
+- **Unable to Spawn Back After Ejecting or Stalled Requests:**
+  - Fixed a host race where ejecting right after spawning or at the same moment your jet exploded could leave your aircraft loss permanently unconfirmed and reject every respawn attempt.
+  - Added a 6-second client respawn request timeout that automatically restores the Map Respawn / Campaign Briefing screen with a clear status message if a request stalls, fixed Campaign zero-pilot denial and stuck loadout-selector state, and added recovery if local respawn fails.
+- **Lingering Ejected Pilots Across Lives:** Detached parachuting pilots from previous lives are now cleaned up when you respawn or return to the lobby so they no longer clutter camera cycling.
+
 ## v1.0.1-T - 2026-12-02
 
 **Targets Tiny Combat Arena 0.18.2.1T (Steam `testers` branch, build 25143682).** Every player in the lobby must install this update (`v1.0.0-T` installs will update automatically on launch).

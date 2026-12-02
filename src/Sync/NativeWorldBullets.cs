@@ -108,7 +108,8 @@ namespace TCAMultiplayer.Sync
 
         private void ResetBullets()
         {
-            RestoreRewoundAircraft();
+            if (_rewoundScratch != null && _rewoundScratch.Count > 0)
+                RestoreRewoundAircraft();
             _inLagCompStep = false;
             _rewoundBullet = null;
             _capturingBullet = null;
@@ -127,7 +128,8 @@ namespace TCAMultiplayer.Sync
 
         private void DisposeBullets()
         {
-            RestoreRewoundAircraft();
+            if (_rewoundScratch != null && _rewoundScratch.Count > 0)
+                RestoreRewoundAircraft();
             WorldCombatPatch.GunShot = null; WorldCombatPatch.GunShotFinished = null;
             WorldCombatPatch.BulletCreated = null; WorldCombatPatch.BulletStep = null; WorldCombatPatch.BulletStepFinished = null; WorldCombatPatch.BulletImpact = null;
             _gunPresentation.Reset();
