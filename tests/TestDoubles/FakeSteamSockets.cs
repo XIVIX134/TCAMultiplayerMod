@@ -18,6 +18,7 @@ namespace TCAMultiplayer.Tests.TestDoubles
             internal ulong Owner;
             internal int Capacity;
             internal string Version = "";
+            internal bool FriendsOnly;
             internal readonly HashSet<ulong> Members = new HashSet<ulong>();
         }
         private sealed class Link
@@ -97,7 +98,7 @@ namespace TCAMultiplayer.Tests.TestDoubles
         internal TaskCompletionSource<Lobby?> DelayedCreate;
         internal TaskCompletionSource<RoomEnter> DelayedJoin;
         internal Task<RoomEnter> ActiveJoin;
-        internal int ConnectCalls, JoinCalls, ConnectFailures, ListenCalls, StopCalls, IdentityReads, UnavailableIdentityReads;
+        internal int ConnectCalls, JoinCalls, FindLobbyCalls, FindLobbyByIdCalls, ConnectFailures, ListenCalls, StopCalls, IdentityReads, UnavailableIdentityReads;
         internal uint LatestConnection;
         internal bool FailSend, FailPublish, HideRemoteMembership, FailListen, LoseReadyOnListenFailure, ThrowIdentityWhileReady;
         internal bool Ready = true;
@@ -139,7 +140,18 @@ namespace TCAMultiplayer.Tests.TestDoubles
         internal override void Stop() { StopCalls++; if (Ready) _hub.Stop(this); else Events.Clear(); }
         internal override Task<Lobby?> CreateLobby(int capacity) => DelayedCreate?.Task ?? Task.FromResult<Lobby?>(_hub.NewLobby(_id, capacity));
         internal override Task<Lobby?> FindLobby(ulong host)
-            => Task.FromResult(_hub.Rooms.Values.Where(r => r.Owner == host).Select(r => (Lobby?)r.Lobby).FirstOrDefault());
+        {
+            FindLobbyCalls++;
+            // Public LobbyList omits FriendsOnly rooms, matching real Steam matchmaking behavior.
+            return Task.FromResult(_hub.Rooms.Values.Where(r => r.Owner == host && !r.FriendsOnly).Select(r => (Lobby?)r.Lobby).FirstOrDefault());
+        }
+        internal override Task<Lobby?> FindLobbyById(ulong lobbyId, ulong host)
+        {
+            FindLobbyByIdCalls++;
+            if (_hub.Rooms.TryGetValue(lobbyId, out var room) && (host == 0 || room.Owner == host))
+                return Task.FromResult<Lobby?>(room.Lobby);
+            return Task.FromResult<Lobby?>(null);
+        }
         internal override Task<RoomEnter> JoinLobby(Lobby lobby) { JoinCalls++; return ActiveJoin = Join(lobby); }
         private async Task<RoomEnter> Join(Lobby lobby)
         {
@@ -157,7 +169,12 @@ namespace TCAMultiplayer.Tests.TestDoubles
         internal override bool HasMember(Lobby lobby, ulong peer)
             => (!HideRemoteMembership || peer == _id) && _hub.Rooms[lobby.Id.Value].Members.Contains(peer);
         internal override void PublishLobby(Lobby lobby, string version, string name, string map, bool friendsOnly)
-        { if (FailPublish) throw new InvalidOperationException("Publication failed"); _hub.Rooms[lobby.Id.Value].Version = version; }
+        {
+            if (FailPublish) throw new InvalidOperationException("Publication failed");
+            var room = _hub.Rooms[lobby.Id.Value];
+            room.Version = version;
+            room.FriendsOnly = friendsOnly;
+        }
         internal override void UpdateMap(Lobby lobby, string map) { }
         internal override void UpdateCapacity(Lobby lobby, int members)
         { _hub.Rooms[lobby.Id.Value].Capacity = Math.Max(1, members); }

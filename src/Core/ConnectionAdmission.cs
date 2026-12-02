@@ -27,7 +27,7 @@ namespace TCAMultiplayer.Core
         private ulong _nextPlayerId = 2;
         private string _joinAttempt, _resumeToken, _resumeAddress, _resumeTransport;
         private int _resumePort;
-        private ulong _resumeSession;
+        private ulong _resumeSession, _resumeSteamLobbyId;
         private SessionRecoveryStore _recoveryStore;
         private DateTime _resumeExpiresUtc = DateTime.MaxValue;
         private float _recoveryElapsed;
@@ -43,6 +43,8 @@ namespace TCAMultiplayer.Core
             {
                 if (_resumeTransport != _transport.GetType().FullName)
                     SetTransport(_resumeTransport == typeof(SteamP2PTransport).FullName ? (ITransport)new SteamP2PTransport(_config) : new DirectUdpTransport(_config));
+                if (_transport is SteamP2PTransport steam && _resumeSteamLobbyId != 0)
+                    steam.PrepareLobbyIdJoin(_resumeSteamLobbyId);
                 JoinSession(_resumeAddress, _resumePort);
             }
             catch (Exception ex) { FailSession("Could not reconnect: " + ex.Message); }
@@ -53,7 +55,8 @@ namespace TCAMultiplayer.Core
             _recoveryStore = new SessionRecoveryStore(root, _config.ModVersion);
             var ticket = _recoveryStore.Read(); if (ticket == null) return;
             _resumeAddress = ticket.Address; _resumePort = ticket.Port; _resumeToken = ticket.Token;
-            _resumeSession = ticket.Session; _resumeTransport = ticket.Transport; _resumeExpiresUtc = ticket.ExpiresUtc;
+            _resumeSession = ticket.Session; _resumeSteamLobbyId = ticket.SteamLobbyId;
+            _resumeTransport = ticket.Transport; _resumeExpiresUtc = ticket.ExpiresUtc;
         }
 
         private void SaveRecovery()
@@ -61,7 +64,8 @@ namespace TCAMultiplayer.Core
             if (string.IsNullOrEmpty(_resumeToken) || _session?.IsHost != false || _session.SessionId != _resumeSession) return;
             _resumeExpiresUtc = DateTime.UtcNow.AddSeconds(RejoinReservationSeconds + 60);
             _recoveryStore?.Write(new SessionRecoveryTicket { Address = _resumeAddress, Port = _resumePort,
-                Token = _resumeToken, Session = _resumeSession, Transport = _resumeTransport, ExpiresUtc = _resumeExpiresUtc });
+                Token = _resumeToken, Session = _resumeSession, SteamLobbyId = _resumeSteamLobbyId,
+                Transport = _resumeTransport, ExpiresUtc = _resumeExpiresUtc });
             _recoveryElapsed = 0;
         }
 
@@ -179,6 +183,7 @@ namespace TCAMultiplayer.Core
             _resumeSession = packet.SessionId; _resumeToken = packet.ResumeToken;
             _resumeAddress = _pendingJoinAddress; _resumePort = _pendingJoinPort;
             _resumeTransport = _transport.GetType().FullName;
+            _resumeSteamLobbyId = (_transport as SteamP2PTransport)?.CurrentLobbyId ?? 0;
             _session.IsReturningPlayer = packet.Returning;
             SaveRecovery();
             return true;

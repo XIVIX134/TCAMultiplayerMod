@@ -64,6 +64,11 @@ namespace TCAMP.RuntimeProbe
         private bool _driveUseHostClock;
         private float _driveStartedAt, _driveAppliedAt;
         private int _driveApplications, _driveSamples, _nativeFixedCalls;
+        private bool _trackAimEnabled;
+        private ulong _trackAimTarget;
+        private bool _trackAimLead = true;
+        private bool _trackAimBallisticDrop = true;
+        private float _trackAimMissMeters;
         private readonly List<object> _nativeEvents = new List<object>();
         private readonly Dictionary<ulong, BirthObservation> _births = new Dictionary<ulong, BirthObservation>();
 
@@ -183,6 +188,70 @@ namespace TCAMP.RuntimeProbe
             if (_active != null) _active._nativeFixedCalls++;
             if (_driveMotion && _active != null) _active.ApplyControlledMotion(__instance, Time.fixedTime);
             else __instance.Rigidbody.constraints = RigidbodyConstraints.FreezeAll;
+            if (_active != null && _active._trackAimEnabled) _active.ApplyTrackAim(__instance);
+        }
+
+        private void ApplyTrackAim(UniAircraft shooter)
+        {
+            if (!_trackAimEnabled || shooter == null || _runner == null) return;
+            var session = Read(_runner, "_activeSession") as GameSession;
+            if (session == null) return;
+            var aimTarget = Aircraft(session, _trackAimTarget);
+            var gun = shooter.FireControl?.Gun;
+            var firePoint = gun?.Barrels != null && gun.Barrels.Count > 0 ? gun.Barrels[0]?.FirePoint : null;
+            if (aimTarget == null || aimTarget == shooter || firePoint == null) return;
+
+            Vector3 tgtPos = aimTarget.transform.position;
+            Vector3 tgtVel = aimTarget.Target != null ? aimTarget.Target.Velocity : Vector3.zero;
+            Vector3 shooterVel = shooter.Target != null ? shooter.Target.Velocity : Vector3.zero;
+            Vector3 origin = firePoint.position;
+            float mv = Math.Max(100f, gun.GunData?.Gun?.MuzzleVelocity ?? 1300f);
+
+            float grav = 2.5f;
+            if (_trackAimBallisticDrop)
+            {
+                var belt = gun.AmmoBelt;
+                var beltData = Read(belt, "Data") as List<BulletData>;
+                int beltIdx = (int?)Read(belt, "Index") ?? 0;
+                BulletData nextRound = (beltData != null && beltData.Count > 0)
+                    ? beltData[Math.Abs(beltIdx) % beltData.Count]
+                    : Falcon.GameDataBullets.GetByName(gun.GunData?.Bullet);
+                if (nextRound != null) grav = nextRound.Gravity;
+            }
+
+            // Iterative visual lead solver using ONLY what this peer sees on screen.
+            Vector3 aimPt = tgtPos;
+            float flightSec = Vector3.Distance(origin, tgtPos) / mv;
+            for (int iter = 0; iter < 3; iter++)
+            {
+                aimPt = tgtPos;
+                if (_trackAimLead)
+                    aimPt += (tgtVel - shooterVel) * flightSec;
+                if (_trackAimBallisticDrop)
+                    aimPt += Vector3.up * (0.5f * grav * Mathf.Abs(Physics.gravity.y) * flightSec * flightSec);
+                flightSec = Vector3.Distance(origin, aimPt) / mv;
+            }
+
+            if (Math.Abs(_trackAimMissMeters) > 0.01f)
+            {
+                // Offset vertically above the target so intentional miss tests are orthogonal
+                // to horizontal target motion and time-lag axes.
+                aimPt += Vector3.up * _trackAimMissMeters;
+            }
+
+            Vector3 dir = (aimPt - origin).normalized;
+            if (dir.sqrMagnitude < 0.5f) return;
+            Quaternion delta = Quaternion.FromToRotation(firePoint.forward, dir);
+            Vector3 prevFirePos = firePoint.position;
+            shooter.transform.rotation = delta * shooter.transform.rotation;
+            shooter.transform.position += prevFirePos - firePoint.position;
+            if (shooter.Rigidbody != null)
+            {
+                shooter.Rigidbody.rotation = shooter.transform.rotation;
+                shooter.Rigidbody.position = shooter.transform.position;
+                shooter.Rigidbody.angularVelocity = Vector3.zero;
+            }
+            Physics.SyncTransforms();
         }
 
         private static void PrepareNativeMotionSample(UniAircraft __0, float __2)
@@ -192,6 +261,7 @@ namespace TCAMP.RuntimeProbe
             // Prepare the real native body before the UNCHANGED production reader.
             // Do not replace its packet, timestamp, velocities or authority result.
             _active.ApplyControlledMotion(__0, __2);
+            if (_active._trackAimEnabled) _active.ApplyTrackAim(__0);
         }
 
         private void ApplyControlledMotion(UniAircraft aircraft, float simulationTime)
@@ -359,6 +429,7 @@ namespace TCAMP.RuntimeProbe
             {
                 if (_driveMotion) ApplyControlledMotion(UniAircraft.Player, Time.fixedTime);
                 else UniAircraft.Player.Rigidbody.constraints = RigidbodyConstraints.FreezeAll;
+                if (_trackAimEnabled) ApplyTrackAim(UniAircraft.Player);
             }
             if (Time.unscaledTime < _nextPoll) return;
             _nextPoll = Time.unscaledTime + .1f;
@@ -804,6 +875,27 @@ namespace TCAMP.RuntimeProbe
                     float seconds = (float?)command["seconds"] ?? .5f;
                     if (seconds <= 0 || seconds > 5) throw new ArgumentOutOfRangeException("seconds");
                     _gunUntil = Time.unscaledTime + seconds; break;
+                case "track_aim":
+                {
+                    _trackAimEnabled = (bool?)command["enabled"] ?? false;
+                    if (_trackAimEnabled)
+                    {
+                        if (!_holdAircraft) throw new InvalidOperationException("track_aim requires held test aircraft");
+                        _trackAimTarget = (ulong)command["target"];
+                        _trackAimLead = (bool?)command["lead"] ?? true;
+                        _trackAimBallisticDrop = (bool?)command["ballisticDrop"] ?? true;
+                        _trackAimMissMeters = (float?)command["missMeters"] ?? 0f;
+                        ApplyTrackAim(UniAircraft.Player);
+                    }
+                    return new
+                    {
+                        enabled = _trackAimEnabled,
+                        target = _trackAimTarget,
+                        lead = _trackAimLead,
+                        ballisticDrop = _trackAimBallisticDrop,
+                        missMeters = _trackAimMissMeters
+                    };
+                }
                 case "aim_at":
                     if (!_holdAircraft) throw new InvalidOperationException("Controlled aim requires held test aircraft");
                     var shooter = UniAircraft.Player;

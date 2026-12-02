@@ -33,8 +33,17 @@ namespace TCAMultiplayer.Sync
         internal void SubmitRearm(string loadout)
         {
             if (string.IsNullOrEmpty(loadout) || loadout.Length > 256) return;
-            SubmitLoadoutOperation(new AmmoBeltRearmRequest { Loadout = loadout,
-                Belt = _localAircraft()?.FireControl?.Gun?.AmmoBelt?.GetName() ?? "" });
+            string belt = null;
+            var player = _session.GetLocalPlayer();
+            if (player != null)
+            {
+                var record = World.Objects.Values.FirstOrDefault(r => r.Kind == WorldObjectKind.Aircraft
+                    && r.Owner == _session.LocalPeerId && r.Life == player.LifeId);
+                belt = record != null ? ReadCachedActor(record)?.AmmoBelt : null;
+            }
+            if (string.IsNullOrEmpty(belt))
+                belt = _localAircraft()?.FireControl?.Gun?.AmmoBelt?.GetName() ?? "";
+            SubmitLoadoutOperation(new AmmoBeltRearmRequest { Loadout = loadout, Belt = belt });
         }
 
         private void SubmitLoadoutOperation(AmmoBeltRearmRequest request)
@@ -44,15 +53,76 @@ namespace TCAMultiplayer.Sync
             if (player == null) return;
             if (RearmPending)
             {
-                // A native full rearm may finish while a belt-only request is in
-                // flight. Submit it against the accepted next epoch, not the old one.
-                _queuedRearm = request; _queuedRearmScope = Scope; _queuedRearmLife = player.LifeId;
+                // A belt selection and full loadout rearm can happen back-to-back while the
+                // rearm dialog is open or a prior request is in flight. Merge them instead of
+                // letting one overwrite the other against stale local gun/loadout state.
+                bool sameQueuedLife = _queuedRearm != null && Scope.Equals(_queuedRearmScope) && _queuedRearmLife == player.LifeId;
+                var pendingOp = _pendingRearm != 0 && Scope.Equals(_pendingRearmScope) && _pendingRearmLife == player.LifeId
+                    ? _pendingRearmOperation : null;
+                _queuedRearm = MergeQueuedRearm(pendingOp, sameQueuedLife ? _queuedRearm : null, request);
+                _queuedRearmScope = Scope; _queuedRearmLife = player.LifeId;
                 return;
             }
             _pendingRearmScope = Scope; _pendingRearmLife = player.LifeId; _pendingRearmEpoch = player.LoadoutEpoch;
             _pendingRearmOperation = request;
             _rearmRequestedAt = _inputs.HostTime;
             _pendingRearm = _inputs.Submit(WorldInputKind.Rearm, request.Serialize());
+        }
+
+        internal static AmmoBeltRearmRequest MergeQueuedRearm(
+            AmmoBeltRearmRequest pending,
+            AmmoBeltRearmRequest existingQueued,
+            AmmoBeltRearmRequest incoming)
+        {
+            if (incoming == null) return existingQueued;
+            if (!incoming.BeltOnly)
+            {
+                string preferredBelt = (existingQueued != null && existingQueued.BeltOnly && !string.IsNullOrEmpty(existingQueued.Belt))
+                    ? existingQueued.Belt
+                    : ((pending != null && pending.BeltOnly && !string.IsNullOrEmpty(pending.Belt)) ? pending.Belt : incoming.Belt);
+                return new AmmoBeltRearmRequest
+                {
+                    BeltOnly = false,
+                    Loadout = incoming.Loadout ?? "",
+                    Belt = preferredBelt ?? ""
+                };
+            }
+            if (existingQueued != null && !existingQueued.BeltOnly)
+            {
+                return new AmmoBeltRearmRequest
+                {
+                    BeltOnly = false,
+                    Loadout = existingQueued.Loadout ?? "",
+                    Belt = incoming.Belt ?? ""
+                };
+            }
+            string targetLoadout = (pending != null && !pending.BeltOnly && !string.IsNullOrEmpty(pending.Loadout))
+                ? pending.Loadout
+                : (incoming.Loadout ?? "");
+            return new AmmoBeltRearmRequest
+            {
+                BeltOnly = true,
+                Loadout = targetLoadout,
+                Belt = incoming.Belt ?? ""
+            };
+        }
+
+        internal static AmmoBeltRearmRequest PrepareQueuedRearmForDispatch(
+            AmmoBeltRearmRequest queued,
+            string canonicalLoadout,
+            string canonicalBelt,
+            string localGunBelt)
+        {
+            if (queued == null) return null;
+            if (queued.BeltOnly)
+            {
+                string loadout = !string.IsNullOrEmpty(canonicalLoadout) ? canonicalLoadout : queued.Loadout;
+                return new AmmoBeltRearmRequest { BeltOnly = true, Loadout = loadout ?? "", Belt = queued.Belt ?? "" };
+            }
+            string belt = !string.IsNullOrEmpty(queued.Belt)
+                ? queued.Belt
+                : (!string.IsNullOrEmpty(canonicalBelt) ? canonicalBelt : (localGunBelt ?? ""));
+            return new AmmoBeltRearmRequest { BeltOnly = false, Loadout = queued.Loadout ?? "", Belt = belt };
         }
 
         private bool RearmPending => !_session.IsHost && (LocalLoadoutEditing?.Invoke() == true || (_pendingRearm != 0 && Scope.Equals(_pendingRearmScope)

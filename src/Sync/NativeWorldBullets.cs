@@ -28,12 +28,25 @@ namespace TCAMultiplayer.Sync
             internal double CapturedAt;
             internal double LastEventAt = double.NegativeInfinity;
             internal bool Ricochet;
+            // Host-authoritative lag compensation state (never trusted from clients unbounded).
+            internal ulong ShooterObjectId;
+            internal double VisualRewindSeconds;
+        }
+        private struct RewoundAircraft
+        {
+            internal UniAircraft Aircraft;
+            internal Vector3 SavedPosition;
+            internal Quaternion SavedRotation;
         }
         private readonly Dictionary<Bullet2, BulletBody> _bulletOwners = new Dictionary<Bullet2, BulletBody>();
         private readonly Dictionary<ulong, BulletBody> _bullets = new Dictionary<ulong, BulletBody>();
         private readonly Dictionary<uint, BulletBody> _predictedBullets = new Dictionary<uint, BulletBody>();
         private readonly List<BulletBody> _bulletScratch = new List<BulletBody>(32);
         private readonly List<uint> _predictedBulletScratch = new List<uint>(16);
+        private readonly List<RewoundAircraft> _rewoundScratch = new List<RewoundAircraft>(8);
+        private BulletBody _capturingBullet;
+        private Bullet2 _rewoundBullet;
+        private bool _inLagCompStep;
         private readonly Dictionary<(ulong, uint, uint), WeaponCadence> _gunCadence = new Dictionary<(ulong, uint, uint), WeaponCadence>();
         private readonly GunPresentation _gunPresentation = new GunPresentation(
             (gun, barrel) => gun.OwnTarget != null && barrel.Barrel != null && barrel.FirePoint != null,
@@ -89,11 +102,16 @@ namespace TCAMultiplayer.Sync
             WorldCombatPatch.GunShotFinished = FinishGunShot;
             WorldCombatPatch.BulletCreated = CaptureBullet;
             WorldCombatPatch.BulletStep = StepBullet;
+            WorldCombatPatch.BulletStepFinished = FinishStepBullet;
             WorldCombatPatch.BulletImpact = CaptureBulletImpact;
         }
 
         private void ResetBullets()
         {
+            RestoreRewoundAircraft();
+            _inLagCompStep = false;
+            _rewoundBullet = null;
+            _capturingBullet = null;
             _gunPresentation.Reset();
             foreach (var pair in _bulletOwners)
             {
@@ -109,8 +127,9 @@ namespace TCAMultiplayer.Sync
 
         private void DisposeBullets()
         {
+            RestoreRewoundAircraft();
             WorldCombatPatch.GunShot = null; WorldCombatPatch.GunShotFinished = null;
-            WorldCombatPatch.BulletCreated = null; WorldCombatPatch.BulletStep = null; WorldCombatPatch.BulletImpact = null;
+            WorldCombatPatch.BulletCreated = null; WorldCombatPatch.BulletStep = null; WorldCombatPatch.BulletStepFinished = null; WorldCombatPatch.BulletImpact = null;
             _gunPresentation.Reset();
         }
 
@@ -122,8 +141,9 @@ namespace TCAMultiplayer.Sync
             CaptureGunPresentation(gun, position, forward);
             if (_session.IsHost) return true;
             if (_localAircraft() == null || gun.OwnTarget != _localAircraft().Target || !_inputs.HasClock || RearmPending || !gun.HasAmmo()) return false;
+            float visualLag = _remotes?.EstimateVisualLagForAim(position, forward, _inputs.HostTime) ?? 0f;
             var shot = new WorldMotionState { Vx = forward.x, Vy = forward.y, Vz = forward.z, Lifetime = 1,
-                GunIndex = 0, BarrelIndex = _capturingBarrelIndex };
+                Age = visualLag, GunIndex = 0, BarrelIndex = _capturingBarrelIndex };
             _origin.LocalToAbsolute(position, out shot.X, out shot.Y, out shot.Z);
             _predictedShotSequence = _inputs.Submit(WorldInputKind.GunShot, shot.Serialize());
             return _predictedShotSequence != 0;
@@ -138,21 +158,42 @@ namespace TCAMultiplayer.Sync
             { _inputs.Reject(peer, input, WorldInputRejection.NotReady); return; }
             var position = _origin.AbsoluteToLocal(shot.X, shot.Y, shot.Z);
             var direction = new Vector3(shot.Vx, shot.Vy, shot.Vz);
-            double lagSeconds = Math.Max(0, _inputs.HostTime - input.HostTime);
-            float allowedDistance = 25 + aircraft.Target.Velocity.magnitude * (float)(.2 + lagSeconds);
-            float allowedAngle = Math.Min(45f, 15f + 120f * (float)lagSeconds);
+            double hostNow = _inputs.HostTime;
+            double lagSeconds = Math.Max(0, hostNow - input.HostTime);
+            float allowedDistance = 25 + aircraft.Target.Velocity.magnitude * (float)(.25 + lagSeconds);
+            float allowedAngle = Math.Min(65f, 20f + 160f * (float)lagSeconds);
             bool validBarrel = (shot.GunIndex == -1 || shot.GunIndex == 0)
                 && gun.Barrels.Where((b, i) => shot.BarrelIndex == -1 || shot.BarrelIndex == i)
                     .Any(b => b != null && b.FirePoint != null
                         && (b.FirePoint.position - position).sqrMagnitude < allowedDistance * allowedDistance
                         && Vector3.Angle(b.FirePoint.forward, direction) < allowedAngle);
+            ulong shooterObjId = 0;
+            _playerObjects.TryGetValue(peer, out shooterObjId);
+            if (!validBarrel && (shot.GunIndex == -1 || shot.GunIndex == 0)
+                && shooterObjId != 0 && World.Objects.TryGetValue(shooterObjId, out var shooterRecord))
+            {
+                // High-G tracking turns at 150-250 ms ping can outrun the host's
+                // interpolated clone rotation; also validate against the shooter's latest
+                // accepted canonical pose (which has zero host-side interpolation delay).
+                var canonicalActor = ReadCachedActor(shooterRecord);
+                if (canonicalActor != null && canonicalActor.Alive)
+                {
+                    var canonPos = _origin.AbsoluteToLocal(canonicalActor.Motion.PosX, canonicalActor.Motion.PosY, canonicalActor.Motion.PosZ);
+                    var canonRot = new Quaternion(canonicalActor.Motion.RotX, canonicalActor.Motion.RotY, canonicalActor.Motion.RotZ, canonicalActor.Motion.RotW);
+                    var canonFwd = canonRot * Vector3.forward;
+                    float canonDist = allowedDistance + 8f;
+                    if ((canonPos - position).sqrMagnitude < canonDist * canonDist
+                        && Vector3.Angle(canonFwd, direction) < allowedAngle)
+                        validBarrel = true;
+                }
+            }
             if (!validBarrel || direction.sqrMagnitude < .9f || direction.sqrMagnitude > 1.1f)
             { _inputs.Reject(peer, input, WorldInputRejection.Invalid); return; }
             if (!gun.HasAmmo()) { _inputs.Reject(peer, input, WorldInputRejection.NoAmmo); return; }
             var key = (peer, input.Life, input.LoadoutEpoch);
             if (!_gunCadence.TryGetValue(key, out var cadence)) _gunCadence[key] = cadence = new WeaponCadence();
             int simultaneous = gun.GunData.Gun.UseSequentialFiring ? 1 : gun.Barrels.Count;
-            if (!cadence.TryTake(input.HostTime, _inputs.HostTime, Math.Max(.001, gun.GunData.Gun.FireDelay), simultaneous))
+            if (!cadence.TryTake(input.HostTime, hostNow, Math.Max(.001, gun.GunData.Gun.FireDelay), simultaneous))
             { _inputs.Reject(peer, input, WorldInputRejection.Invalid); return; }
             // Keep native collision exclusions for this aircraft; never install the old ignore-all-damageables safety list.
             foreach (var collider in aircraft.GetComponentsInChildren<Collider>(true)) gun.AddIgnoredCollider(collider);
@@ -161,10 +202,13 @@ namespace TCAMultiplayer.Sync
             _acceptedShotGun = gun;
             _acceptedBarrelIndex = shot.BarrelIndex >= 0 ? shot.BarrelIndex : FindBarrelAtPose(gun, position, direction);
             int firedBarrel = _acceptedBarrelIndex;
+            _capturingBullet = null;
             bool fired;
+            BulletBody createdBody = null;
             try
             {
                 fired = (bool)NativeFireBullet.Invoke(gun, new object[] { position, direction.normalized });
+                createdBody = _capturingBullet;
             }
             catch (Exception ex)
             {
@@ -172,9 +216,186 @@ namespace TCAMultiplayer.Sync
                 _inputs.Reject(peer, input, WorldInputRejection.NativeFailure);
                 return;
             }
-            finally { _currentShot = null; _acceptedShotGun = null; _acceptedBarrelIndex = -1; }
-            if (!fired) _inputs.Reject(peer, input, WorldInputRejection.NativeFailure);
-            else PlayGunPresentation(gun, firedBarrel);
+            finally { _currentShot = null; _acceptedShotGun = null; _acceptedBarrelIndex = -1; _capturingBullet = null; }
+            if (!fired)
+            {
+                _inputs.Reject(peer, input, WorldInputRejection.NativeFailure);
+                return;
+            }
+            PlayGunPresentation(gun, firedBarrel);
+            if (peer != _session.LocalPeerId && createdBody != null && createdBody.Native != null && createdBody.Native.IsActive)
+                ApplyHostBulletLagCompensation(peer, input, shot, shooterObjId, aircraft, createdBody, hostNow);
+        }
+
+        private void ApplyHostBulletLagCompensation(
+            ulong peer,
+            WorldInput input,
+            WorldMotionState shot,
+            ulong shooterObjId,
+            UniAircraft shooterAircraft,
+            BulletBody body,
+            double hostNow)
+        {
+            float peerRttMs = _connection.GetPeerSmoothedRttMs(peer);
+            AircraftPoseHistory.ComputeBoundedRewind(hostNow, input.HostTime, shot.Age, peerRttMs,
+                out double wireLag, out double visualRewind);
+            body.ShooterObjectId = shooterObjId;
+            body.VisualRewindSeconds = visualRewind;
+            body.BornAt = Math.Max(0.0, hostNow - wireLag);
+
+            if (wireLag <= 0.001 && visualRewind <= 0.001) return;
+
+            // Align inherited shooter velocity with the shooter's velocity at T_shot during hard turns.
+            if (wireLag > 0.015 && shooterObjId != 0 && _poseHistory != null
+                && _poseHistory.TrySample(shooterObjId, input.Life, input.HostTime, out var shooterHist))
+            {
+                var histVel = new Vector3(shooterHist.VelX, shooterHist.VelY, shooterHist.VelZ);
+                var deltaVel = histVel - shooterAircraft.Target.Velocity;
+                if (deltaVel.sqrMagnitude < 80f * 80f)
+                    body.Native.Velocity += deltaVel;
+            }
+
+            if (wireLag <= 0.001) return;
+
+            double fixedDt = Math.Max(0.005, Time.fixedDeltaTime);
+            double simTime = hostNow - wireLag;
+            double remaining = wireLag;
+            int steps = 0;
+            while (remaining > 0.0005 && steps < 20 && body.Native != null && body.Native.IsActive)
+            {
+                double dt = Math.Min(fixedDt, remaining);
+                double targetTime = Math.Max(hostNow - AircraftPoseHistory.MaxTotalRewindSeconds, simTime - visualRewind);
+                StepHostBulletWithRewind(body, (float)dt, targetTime);
+                simTime += dt;
+                remaining -= dt;
+                steps++;
+            }
+
+            // Publish caught-up bullet position/age so remote tracers match the shooter's prediction with zero snap-back.
+            if (body.Native != null && body.Native.IsActive && body.Id != 0 && World.Objects.ContainsKey(body.Id))
+            {
+                CaptureBulletMotion(body);
+                World.Update(body.Id, body.State.Serialize());
+            }
+        }
+
+        private void StepHostBulletWithRewind(BulletBody body, float dt, double targetHostTime)
+        {
+            var bullet = body.Native;
+            if (bullet == null || !bullet.IsActive) return;
+            _inLagCompStep = true;
+            try
+            {
+                RewindNearbyAircraftForBullet(bullet, body.ShooterObjectId, dt, targetHostTime);
+                bullet.UpdateBullet(dt);
+            }
+            finally
+            {
+                RestoreRewoundAircraft();
+                _inLagCompStep = false;
+            }
+        }
+
+        private void RewindNearbyAircraftForBullet(Bullet2 bullet, ulong shooterObjId, float dt, double targetHostTime)
+        {
+            RestoreRewoundAircraft();
+            if (_poseHistory == null || _poseHistory.TrackCount == 0 || bullet == null || !bullet.IsActive) return;
+
+            Vector3 segA = bullet.transform.position;
+            Vector3 segB = segA + bullet.Velocity * (Math.Max(0.001f, dt) * 1.15f);
+            double broadphaseR2 = AircraftPoseHistory.BroadphaseRadiusMeters * AircraftPoseHistory.BroadphaseRadiusMeters;
+
+            // Check player aircraft (Host local + remote players).
+            foreach (var pair in _playerObjects)
+            {
+                ulong objId = pair.Value;
+                if (objId == 0 || objId == shooterObjId) continue;
+                var ac = GetPlayerAircraft(pair.Key);
+                if (ac == null || ac.Damage?.IsDestroyed == true || !ac.gameObject.activeInHierarchy) continue;
+                if (!World.Objects.TryGetValue(objId, out var rec)) continue;
+                TryRewindCandidateAircraft(ac, objId, rec.Life, targetHostTime, segA, segB, broadphaseR2);
+            }
+
+            // Check living Campaign AI aircraft.
+            foreach (var objId in _campaignObjects.Values)
+            {
+                if (objId == 0 || objId == shooterObjId) continue;
+                if (!World.Objects.TryGetValue(objId, out var rec) || rec.Kind != WorldObjectKind.CampaignAircraft) continue;
+                var tgt = ResolveTarget(objId);
+                var ac = tgt != null ? tgt.GetComponentInParent<UniAircraft>() : null;
+                if (ac == null || ac.Damage?.IsDestroyed == true || !ac.gameObject.activeInHierarchy) continue;
+                TryRewindCandidateAircraft(ac, objId, rec.Life, targetHostTime, segA, segB, broadphaseR2);
+            }
+
+            if (_rewoundScratch.Count > 0)
+                Physics.SyncTransforms();
+        }
+
+        private void TryRewindCandidateAircraft(
+            UniAircraft ac, ulong objId, uint life, double targetHostTime,
+            Vector3 segA, Vector3 segB, double broadphaseR2)
+        {
+            if (!_poseHistory.TrySample(objId, life, targetHostTime, out var hist)) return;
+            Vector3 curPos = ac.transform.position;
+            Vector3 histPos = _origin.AbsoluteToLocal(hist.PosX, hist.PosY, hist.PosZ);
+
+            // Rewind ONLY if either the current or rewound position is near this bullet's 1-tick ray segment.
+            double curDistSq = AircraftPoseHistory.DistanceSquaredPointToSegment(
+                curPos.x, curPos.y, curPos.z, segA.x, segA.y, segA.z, segB.x, segB.y, segB.z);
+            double histDistSq = AircraftPoseHistory.DistanceSquaredPointToSegment(
+                histPos.x, histPos.y, histPos.z, segA.x, segA.y, segA.z, segB.x, segB.y, segB.z);
+            if (curDistSq > broadphaseR2 && histDistSq > broadphaseR2) return;
+
+            _rewoundScratch.Add(new RewoundAircraft
+            {
+                Aircraft = ac,
+                SavedPosition = curPos,
+                SavedRotation = ac.transform.rotation
+            });
+            ac.transform.SetPositionAndRotation(histPos, new Quaternion(hist.RotX, hist.RotY, hist.RotZ, hist.RotW));
+        }
+
+        private void RestoreRewoundAircraft()
+        {
+            if (_rewoundScratch == null || _rewoundScratch.Count == 0) return;
+            for (int i = _rewoundScratch.Count - 1; i >= 0; i--)
+            {
+                var entry = _rewoundScratch[i];
+                if (entry.Aircraft != null)
+                    entry.Aircraft.transform.SetPositionAndRotation(entry.SavedPosition, entry.SavedRotation);
+            }
+            _rewoundScratch.Clear();
+            Physics.SyncTransforms();
+        }
+
+        private void RecordAircraftPoseHistory()
+        {
+            double hostNow = _inputs.HostTime;
+            foreach (var pair in _playerObjects)
+            {
+                ulong objId = pair.Value;
+                if (objId == 0 || !World.Objects.TryGetValue(objId, out var rec)) continue;
+                var ac = GetPlayerAircraft(pair.Key);
+                if (ac == null || ac.Damage?.IsDestroyed == true || !ac.gameObject.activeInHierarchy) continue;
+                RecordOneAircraftPose(objId, rec.Life, hostNow, ac);
+            }
+            foreach (var objId in _campaignObjects.Values)
+            {
+                if (objId == 0 || !World.Objects.TryGetValue(objId, out var rec) || rec.Kind != WorldObjectKind.CampaignAircraft) continue;
+                var tgt = ResolveTarget(objId);
+                var ac = tgt != null ? tgt.GetComponentInParent<UniAircraft>() : null;
+                if (ac == null || ac.Damage?.IsDestroyed == true || !ac.gameObject.activeInHierarchy) continue;
+                RecordOneAircraftPose(objId, rec.Life, hostNow, ac);
+            }
+        }
+
+        private void RecordOneAircraftPose(ulong objId, uint life, double hostNow, UniAircraft ac)
+        {
+            Transform tf = ac.transform;
+            _origin.LocalToAbsolute(tf.position, out double ax, out double ay, out double az);
+            Quaternion rot = tf.rotation;
+            Vector3 vel = ac.Target != null ? ac.Target.Velocity : (ac.Rigidbody != null ? ac.Rigidbody.velocity : Vector3.zero);
+            _poseHistory?.Record(objId, life, hostNow, ax, ay, az, rot.x, rot.y, rot.z, rot.w, vel.x, vel.y, vel.z);
         }
 
         private void FinishGunShot()
@@ -269,6 +490,7 @@ namespace TCAMultiplayer.Sync
             {
                 var record = World.Create(WorldObjectKind.Bullet, source?.Owner ?? 0, source?.Life ?? 0, bullet.Data.Name, body.State.Serialize());
                 body.Id = record.Id; _bullets[record.Id] = body;
+                if (_currentShot != null) _capturingBullet = body;
             }
             else if (_predictedShotSequence != 0) _predictedBullets[_predictedShotSequence] = body;
             _bulletOwners[bullet] = body;
@@ -299,7 +521,20 @@ namespace TCAMultiplayer.Sync
 
         private bool StepBullet(Bullet2 bullet, float dt)
         {
-            if (!Active || _session.IsHost) return true;
+            if (!Active) return true;
+            if (_session.IsHost)
+            {
+                if (!_inLagCompStep && bullet != null && bullet.IsActive
+                    && _bulletOwners.TryGetValue(bullet, out var hostBody)
+                    && hostBody.VisualRewindSeconds > 0.001)
+                {
+                    double hostNow = _inputs.HostTime;
+                    double targetTime = Math.Max(hostNow - AircraftPoseHistory.MaxTotalRewindSeconds, hostNow - hostBody.VisualRewindSeconds);
+                    RewindNearbyAircraftForBullet(bullet, hostBody.ShooterObjectId, dt, targetTime);
+                    if (_rewoundScratch.Count > 0) _rewoundBullet = bullet;
+                }
+                return true;
+            }
             if (!bullet.IsActive) return false;
             // A separate accumulated local age can reach the lifespan before
             // the shared audit's monotonic host clock. That made a normally
@@ -316,6 +551,15 @@ namespace TCAMultiplayer.Sync
             bullet.transform.position = bullet.Position;
             bullet.IncrementTracerPositions();
             return false;
+        }
+
+        private void FinishStepBullet(Bullet2 bullet)
+        {
+            if (_rewoundBullet != null && ReferenceEquals(bullet, _rewoundBullet))
+            {
+                _rewoundBullet = null;
+                RestoreRewoundAircraft();
+            }
         }
 
         private static float BulletAge(WorldMotionState state, double capturedAt, double hostTime)
@@ -374,11 +618,13 @@ namespace TCAMultiplayer.Sync
             float age = BulletAge(p, record.CapturedAt, hostTime);
             if (p.Terminal != 0 || age >= p.Lifetime)
             {
-                // A timed fuze explodes at expiry and an impact kills the bullet on
-                // the same tick; its reliable Terminal=1 update can coalesce or
-                // overtake the unreliable Terminal=0 event. Any bullet this peer
-                // already presented may play a fresh terminal burst/impact VFX.
-                bool presentedEvent = view.AppliedVersion != 0 && (p.Terminal != 0 || p.Age >= p.Lifetime);
+                // A timed fuze explodes at expiry and a close-range / lag-compensated impact
+                // can terminate on its birth frame; its reliable Terminal=1 update can coalesce
+                // or overtake the unreliable Terminal=0 event. Play fresh impact/burst VFX even
+                // when Terminal=1 is the first version received, while ignoring stale late-join records.
+                bool freshTerminalImpact = p.Terminal != 0 && p.Event != 0
+                    && !string.IsNullOrEmpty(p.Effect) && (hostTime - record.CapturedAt) < 0.75;
+                bool presentedEvent = freshTerminalImpact || (view.AppliedVersion != 0 && (p.Terminal != 0 || p.Age >= p.Lifetime));
                 if (!RetireBulletView(view)) return false;
                 return ApplyTransientEffect(view, p, presentedEvent, true);
             }

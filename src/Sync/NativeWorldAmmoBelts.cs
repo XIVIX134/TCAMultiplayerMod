@@ -172,11 +172,15 @@ namespace TCAMultiplayer.Sync
             if (player == null) return;
             if (_queuedRearm != null && !RearmPending)
             {
-                var request = _queuedRearm; _queuedRearm = null;
+                var queued = _queuedRearm; _queuedRearm = null;
                 if (Scope.Equals(_queuedRearmScope) && player.LifeId == _queuedRearmLife)
                 {
-                    if (!request.BeltOnly) request.Belt = _localAircraft()?.FireControl?.Gun?.AmmoBelt?.GetName() ?? "";
-                    SubmitLoadoutOperation(request);
+                    var record = World.Objects.Values.FirstOrDefault(r => r.Kind == WorldObjectKind.Aircraft
+                        && r.Owner == _session.LocalPeerId && r.Life == player.LifeId);
+                    var canonical = record != null ? ReadCachedActor(record) : null;
+                    string localBelt = _localAircraft()?.FireControl?.Gun?.AmmoBelt?.GetName() ?? "";
+                    var request = PrepareQueuedRearmForDispatch(queued, canonical?.Loadout, canonical?.AmmoBelt, localBelt);
+                    if (request != null) SubmitLoadoutOperation(request);
                 }
             }
             // The bounded shared view loop now revisits the same actor after

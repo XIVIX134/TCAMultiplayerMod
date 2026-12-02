@@ -116,6 +116,11 @@ PHASE_STYLE = {
     'points_rearm_and_anti_farm': ('PHASE 3: RUNWAY REFUEL & REARM (+30) & ANTI-FARM GUARD', 'Real Flare Depletion -> Rearm (+30 PTS) | Full-Ammo Repeat Rearm -> 0 PTS', (245, 158, 11)),
     'points_objectives_and_victory': ('PHASE 4a: CAMPAIGN OBJECTIVES (+200) & MISSION VICTORY (+300)', '1x Award Per Newly Completed Objective & Victory Synced to Both Co-Op Pilots', (16, 185, 129)),
     'points_campaign_tab_scoreboard': ('PHASE 4b: LIVE CO-OP TAB SCOREBOARD & TEAM POINTS UI', 'Full PILOT | POINTS | K | A | D + Co-Op Team Points Across Host & Client', (168, 85, 247)),
+    # High-ping gunnery lag compensation
+    'lagcomp_setup': ('STAGING HIGH-PING DOGFIGHT RANGE', 'Setting Up 180-200 ms Online Ping Deflection Passes', (59, 130, 246)),
+    'lagcomp_crossing_180ms': ('PHASE 1: 180 ms PING CROSSING SHOT (195 m/s)', '180 ms RTT | +/-10 ms Jitter | 2% Loss | Client Aims Visually On-Target', (249, 115, 22)),
+    'lagcomp_break_turn_200ms': ('PHASE 2: 200 ms PING HARD BREAK-TURN (-18 deg/s)', '200 ms RTT | +/-15 ms Jitter | 3% Loss | High-G Turning Deflection Burst', (239, 68, 68)),
+    'lagcomp_no_ghost_miss_and_fairness': ('PHASE 3: 200 ms FAIRNESS CHECK (28 m WIDE MISS)', '200 ms RTT | Deliberate Off-Target Burst Must Deal 0 Damage', (16, 185, 129)),
 }
 
 
@@ -210,11 +215,17 @@ def _compute_live_hud_metrics(h_sample, c_sample, h_retx0=0, c_retx0=0):
         craters=int(ch.get('activeCraters') or hh.get('activeCraters') or 0),
         match=int((h_sample or {}).get('match') or (c_sample or {}).get('match') or 1),
         c_hp=None,
+        h_hp=None,
+        h_hp_client=None,
         c_flares=None,
         c_rwr=0,
     )
     hac = _aircraft_map(h_sample)
     cac = _aircraft_map(c_sample)
+    if 1 in hac:
+        out['h_hp'] = hac[1].get('hp')
+    if 1 in cac:
+        out['h_hp_client'] = cac[1].get('hp')
     if 2 in cac:
         out['c_hp'] = cac[2].get('hp')
         out['c_flares'] = cac[2].get('flares')
@@ -832,6 +843,9 @@ def compose_side_by_side(run_dir, fps=20, width=640, height=360, cleanup_raw=Tru
             if phase.startswith('points_'):
                 _draw_panel_badge(draw, 10, top_h + 10, 'HOST VIEW  (Live HUD)', (15, 23, 42), font_badge)
                 _draw_panel_badge(draw, width + div_w + 10, top_h + 10, 'CLIENT VIEW  (Live HUD)', (15, 23, 42), font_badge)
+            elif phase.startswith('lagcomp_'):
+                _draw_panel_badge(draw, 10, top_h + height - 30, 'HOST VIEW  (Target Jet Under Fire)', (15, 23, 42), font_badge)
+                _draw_panel_badge(draw, width + div_w + 10, top_h + height - 30, 'CLIENT VIEW  (Shooter Gun-Cam + HUD)', (15, 23, 42), font_badge)
             else:
                 _draw_panel_badge(draw, 10, top_h + 10, 'HOST VIEW  (Left = Ownship | Right = Synced Client)', (15, 23, 42), font_badge)
                 _draw_panel_badge(draw, width + div_w + 10, top_h + 10, 'CLIENT VIEW  (Left = Synced Host | Right = Ownship)', (15, 23, 42), font_badge)
@@ -859,14 +873,30 @@ def compose_side_by_side(run_dir, fps=20, width=640, height=360, cleanup_raw=Tru
             kbps_color = (134, 239, 172) if kbps_val <= 260 else ((253, 224, 71) if kbps_val <= 400 else (248, 113, 113))
             hp_str = f'{hud["c_hp"]} HP' if hud['c_hp'] is not None else '--'
             rwr_str = f'RWR:{hud["c_rwr"]}' if hud['c_rwr'] else (f'Craters:{hud["craters"]}' if hud['craters'] else f'Shifts H:{hud["host_shifts"]} C:{hud["client_shifts"]}')
-            cols = [
-                ('ALONG-TRACK VISUAL LAG', _fmt_m(lag_val, signed=True), lag_color),
-                ('WINGTIP GAP (TARGET 30m)', f'H:{_fmt_m(hud["host_lat"])} | C:{_fmt_m(hud["client_lat"])}', (134, 239, 172)),
-                ('HOST UPLOAD', f'{kbps_val:5.0f} kbps', kbps_color),
-                ('RETRANSMITS (H/C)', f'H:{hud["retx_h"]}  C:{hud["retx_c"]}', retx_color),
-                ('RTT / PILOT STATUS', f'{hud["rtt_ms"]:.0f}ms | {hp_str} | {rwr_str}', (125, 211, 252)),
-            ]
-            col_xs = [14, int(out_w * 0.175), int(out_w * 0.402), int(out_w * 0.542), int(out_w * 0.718)]
+            if phase.startswith('lagcomp_'):
+                h_hp_val = hud['h_hp']
+                hc_hp_val = hud['h_hp_client']
+                h_hp_txt = f'H:{h_hp_val} / C:{hc_hp_val}' if (h_hp_val is not None or hc_hp_val is not None) else 'DESTROYED'
+                h_hp_color = (248, 113, 113) if (h_hp_val is not None and h_hp_val < 500) or h_hp_val is None else (134, 239, 172)
+                dmg_taken = max(0, 500 - int(h_hp_val)) if h_hp_val is not None else 500
+                dmg_color = (134, 239, 172) if dmg_taken >= 60 else ((253, 224, 71) if dmg_taken > 0 else (248, 113, 113))
+                cols = [
+                    ('HOST TARGET HP (H / C)', h_hp_txt, h_hp_color),
+                    ('DAMAGE REGISTERED', f'-{dmg_taken} HP' if dmg_taken > 0 else '0 HP (MISS)', dmg_color),
+                    ('SIMULATED PING (RTT)', f'{hud["rtt_ms"]:.0f} ms', (125, 211, 252)),
+                    ('RETRANSMITS (H/C)', f'H:{hud["retx_h"]}  C:{hud["retx_c"]}', retx_color),
+                    ('HOST UPLOAD', f'{kbps_val:5.0f} kbps', kbps_color),
+                ]
+                col_xs = [14, int(out_w * 0.22), int(out_w * 0.44), int(out_w * 0.64), int(out_w * 0.83)]
+            else:
+                cols = [
+                    ('ALONG-TRACK VISUAL LAG', _fmt_m(lag_val, signed=True), lag_color),
+                    ('WINGTIP GAP (TARGET 30m)', f'H:{_fmt_m(hud["host_lat"])} | C:{_fmt_m(hud["client_lat"])}', (134, 239, 172)),
+                    ('HOST UPLOAD', f'{kbps_val:5.0f} kbps', kbps_color),
+                    ('RETRANSMITS (H/C)', f'H:{hud["retx_h"]}  C:{hud["retx_c"]}', retx_color),
+                    ('RTT / PILOT STATUS', f'{hud["rtt_ms"]:.0f}ms | {hp_str} | {rwr_str}', (125, 211, 252)),
+                ]
+                col_xs = [14, int(out_w * 0.175), int(out_w * 0.402), int(out_w * 0.542), int(out_w * 0.718)]
             for (lbl, val, color), cx in zip(cols, col_xs):
                 draw.text((cx, by + 8), lbl, fill=(148, 163, 184), font=font_hud_lbl)
                 draw.text((cx, by + 25), val, fill=color, font=font_hud)

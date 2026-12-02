@@ -1061,6 +1061,8 @@ namespace TCAMultiplayer.UI
             string version;
             try { version = lobby.GetData("version"); } catch { version = null; }
             if (string.IsNullOrEmpty(version)) version = "?";
+            string modVersion;
+            try { modVersion = lobby.GetData("mod_version"); } catch { modVersion = null; }
 
             string hostName;
             try { hostName = lobby.GetData("host_name"); } catch { hostName = null; }
@@ -1126,11 +1128,12 @@ namespace TCAMultiplayer.UI
                 isFull ? UIFactory.AmberColor : UIFactory.RuleColor,
                 minWidth: 112f, height: 30f, fontSize: 13f);
 
-            UIFactory.CreateBadge(row.transform, "v" + version,
+            string versionBadge = FormatLobbyVersionDisplay(version, modVersion, versionOk);
+            UIFactory.CreateBadge(row.transform, versionBadge,
                 versionOk ? new Color(0.03f, 0.13f, 0.08f, 0.92f) : new Color(0.24f, 0.04f, 0.04f, 0.92f),
                 versionOk ? UIFactory.NativeGreen : UIFactory.DangerColor,
                 versionOk ? UIFactory.NativeGreen : UIFactory.DangerColor,
-                minWidth: 92f, height: 30f, fontSize: 13f);
+                minWidth: 108f, height: 30f, fontSize: 13f);
 
             // Right Join CTA (with explicit disabled reason!)
             string joinLabel = isOwnLobby ? "YOUR LOBBY"
@@ -1142,6 +1145,30 @@ namespace TCAMultiplayer.UI
                 canJoin ? ButtonStyle.Primary : ButtonStyle.Secondary, 42f, fontSize: 15f, interactable: canJoin);
             UIFactory.SetLayoutWidth(joinBtn.gameObject, 165f, 175f);
             joinBtn.onClick.AddListener(() => JoinSteamLobby(hostSteamId, lobby));
+        }
+
+        internal static string FormatLobbyVersionDisplay(string rawVersion, string modVersion, bool matchesLocal)
+        {
+            if (!string.IsNullOrWhiteSpace(modVersion))
+            {
+                string trimmed = modVersion.Trim();
+                return trimmed.StartsWith("v", StringComparison.OrdinalIgnoreCase) ? trimmed : "v" + trimmed;
+            }
+            if (string.IsNullOrWhiteSpace(rawVersion) || rawVersion == "?")
+                return "v?";
+            string raw = rawVersion.Trim();
+            if (raw.StartsWith("TCAMP/", StringComparison.OrdinalIgnoreCase))
+            {
+                if (matchesLocal)
+                    return "v" + PluginMetadata.DisplayVersion;
+                string[] parts = raw.Split('/');
+                if (parts.Length >= 3 && !string.IsNullOrWhiteSpace(parts[1]) && !string.IsNullOrWhiteSpace(parts[2]))
+                    return $"p{parts[1]} ({parts[2]})";
+                if (parts.Length >= 2 && !string.IsNullOrWhiteSpace(parts[1]))
+                    return $"p{parts[1]}";
+            }
+            if (raw.Length > 18) raw = raw.Substring(0, 15) + "...";
+            return raw.StartsWith("v", StringComparison.OrdinalIgnoreCase) ? raw : "v" + raw;
         }
 
         private async Task RefreshLobbyList()
@@ -1178,7 +1205,33 @@ namespace TCAMultiplayer.UI
                 var lobbies = await query.RequestAsync();
                 stopwatch.Stop();
 
-                _lobbyResults = lobbies ?? Array.Empty<Steamworks.Data.Lobby>();
+                var merged = new List<Steamworks.Data.Lobby>();
+                var seenIds = new HashSet<ulong>();
+                if (lobbies != null)
+                {
+                    foreach (var lobby in lobbies)
+                        if (seenIds.Add(lobby.Id.Value)) merged.Add(lobby);
+                }
+
+                // Also discover friends' FriendsOnly TCAMP lobbies (hidden from public LobbyList).
+                try
+                {
+                    foreach (var friend in SteamFriends.GetFriends())
+                    {
+                        var friendLobby = friend.GameInfo?.Lobby;
+                        if (!friendLobby.HasValue || friendLobby.Value.Id.Value == 0) continue;
+                        if (!seenIds.Add(friendLobby.Value.Id.Value)) continue;
+                        await SteamSocketsNetwork.RefreshLobbyDataAsync(friendLobby.Value, 1500);
+                        if (string.Equals(friendLobby.Value.GetData("game"), "TCAMP", StringComparison.Ordinal))
+                            merged.Add(friendLobby.Value);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Log.Debug(Tag, $"Steam friends lobby scan skipped: {ex.Message}");
+                }
+
+                _lobbyResults = merged.ToArray();
                 Log.Info(Tag, $"Query returned in {stopwatch.ElapsedMilliseconds}ms — found {_lobbyResults.Length} lobbies");
             }
             catch (Exception ex)
@@ -1207,9 +1260,13 @@ namespace TCAMultiplayer.UI
                 }
 
                 string remoteVersion = lobby.GetData("version") ?? "";
+                string remoteModVersion = null;
+                try { remoteModVersion = lobby.GetData("mod_version"); } catch { }
                 if (!MatchesLobbyVersion(remoteVersion))
                 {
-                    _statusMessage = $"Version mismatch: host is running v{remoteVersion}, you have v{_connection?.Config?.ModVersion}.";
+                    string hostDisplay = FormatLobbyVersionDisplay(remoteVersion, remoteModVersion, false);
+                    string localDisplay = FormatLobbyVersionDisplay(_connection?.Config?.ModVersion, PluginMetadata.DisplayVersion, true);
+                    _statusMessage = $"Version mismatch: host is running {hostDisplay}, you have {localDisplay}.";
                     RefreshUI();
                     return;
                 }
@@ -1940,6 +1997,7 @@ namespace TCAMultiplayer.UI
                         Port = _connection.JoinPort,
                         Transport = _connection.Transport is SteamP2PTransport ? "SteamLobby" : "DirectIP",
                         Session = _connection.Session.SessionId,
+                        SteamLobbyId = (_connection.Transport as SteamP2PTransport)?.CurrentLobbyId ?? 0,
                         Manifest = _modManifest.PreparedProfile
                     };
                     if (!ModProfileRuntime.RestartWith(_modManifest.PreparedProfile, intent, out string error))

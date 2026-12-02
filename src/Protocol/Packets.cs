@@ -663,6 +663,7 @@ namespace TCAMultiplayer.Protocol
         /// </summary>
         public const string ReasonEjected = "ejected";
         public const string ReasonHealthyEjected = "ejected-healthy";
+        public const string ReasonAiKillPrefix = "ai:";
 
         /// <summary>True when the reason marks a survivable ejection rather than a pilot death.</summary>
         public static bool IsEjectionReason(string reason)
@@ -675,6 +676,28 @@ namespace TCAMultiplayer.Protocol
         public static bool IsHealthyEjectionReason(string reason)
         {
             return string.Equals(reason, ReasonHealthyEjected, System.StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>Encode an enemy AI/SAM/AAA kill into the existing Reason string without changing packet layout.</summary>
+        public static string EncodeAiKillReason(string aiName)
+        {
+            string clean = string.IsNullOrWhiteSpace(aiName) ? "Enemy" : aiName.Trim();
+            return ReasonAiKillPrefix + clean;
+        }
+
+        /// <summary>Decode an enemy AI/SAM/AAA kill Reason string.</summary>
+        public static bool TryDecodeAiKillReason(string reason, out string aiName)
+        {
+            aiName = null;
+            if (string.IsNullOrEmpty(reason)
+                || !reason.StartsWith(ReasonAiKillPrefix, System.StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            string parsed = reason.Substring(ReasonAiKillPrefix.Length).Trim();
+            aiName = string.IsNullOrEmpty(parsed) ? "Enemy" : parsed;
+            return true;
         }
 
         public ulong VictimId;

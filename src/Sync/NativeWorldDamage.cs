@@ -42,7 +42,12 @@ namespace TCAMultiplayer.Sync
             internal ulong LastAttacker;
             internal string LastWeapon;
             internal double LastHitAt;
+            internal string LastAiAttackerName;
+            internal string LastAiWeapon;
+            internal double LastAiHitAt;
+            internal bool HasAiHit;
             internal bool TookCombatDamage;
+            internal bool WasCriticallyDamaged;
             internal Dictionary<ulong, double> RecentAttackers;
             internal bool RestorePending;
         }
@@ -106,7 +111,12 @@ namespace TCAMultiplayer.Sync
                 LastState = old?.LastState,
                 RestorePending = _session.IsHost && old != null, LastAttacker = old?.LastAttacker ?? 0,
                 LastWeapon = old?.LastWeapon, LastHitAt = old?.LastHitAt ?? 0,
+                LastAiAttackerName = old?.LastAiAttackerName,
+                LastAiWeapon = old?.LastAiWeapon,
+                LastAiHitAt = old?.LastAiHitAt ?? 0,
+                HasAiHit = old?.HasAiHit ?? false,
                 TookCombatDamage = old?.TookCombatDamage ?? false,
+                WasCriticallyDamaged = old?.WasCriticallyDamaged ?? false,
                 RecentAttackers = old?.RecentAttackers };
             if (root is UniAircraft aircraft)
             {
@@ -205,8 +215,23 @@ namespace TCAMultiplayer.Sync
                     else if (source.IsCausedByWeapon && victim.Kind == WorldObjectKind.Aircraft)
                     {
                         // AI / SAM / flak weapon hit on a player aircraft counts as real combat damage
-                        // (so ejecting safely after AI flak still awards Pilot Survived instead of Healthy Bailout).
+                        // (so ejecting safely after AI flak still awards Pilot Survived instead of Healthy Bailout,
+                        // and dying to AI fire / SAM critical burn is attributed to the AI rather than -50 Self-Crash).
                         victimPart.Body.TookCombatDamage = true;
+                        if (attacker == 0 && !ReferenceEquals(source.SourceTarget, victimPart.Body.Target))
+                        {
+                            string aiName = ResolveAiAttackerName(source.SourceTarget);
+                            double sinceAi = victimPart.Body.HasAiHit
+                                ? _inputs.HostTime - victimPart.Body.LastAiHitAt
+                                : double.PositiveInfinity;
+                            string aiWeapon = ResolveTrackedWeapon(1, victimPart.Body.LastAiWeapon, sinceAi, 1, source.Weapon);
+                            if (!string.IsNullOrEmpty(aiName))
+                                victimPart.Body.LastAiAttackerName = aiName;
+                            if (!string.IsNullOrEmpty(aiWeapon))
+                                victimPart.Body.LastAiWeapon = aiWeapon;
+                            victimPart.Body.LastAiHitAt = _inputs.HostTime;
+                            victimPart.Body.HasAiHit = true;
+                        }
                         Airmanship.RecordActivity(victim.Owner, victim.Life, combatDamage: true, hpRatio: ReadBodyHpRatio(victimPart.Body));
                     }
                 }
@@ -301,6 +326,8 @@ namespace TCAMultiplayer.Sync
             if (!World.Objects.TryGetValue(body.Actor, out var actor)) return;
             if (!terminal && actor.Kind == WorldObjectKind.Aircraft && IsNativeActorRestorePending(actor.Owner)) return;
             bool primaryDestroyed = !ReferenceEquals(body.Primary, null) && body.Primary.IsDestroyed;
+            if (!terminal && !primaryDestroyed && body.Root is UniAircraft critAircraft && critAircraft.IsCriticallyDamaged)
+                body.WasCriticallyDamaged = true;
 
             // Fast zero-allocation dirty check for unchanged bodies (eliminates ~730/s
             // Deserialize + Serialize + SequenceEqual passes on quiet campaign units).
@@ -641,25 +668,139 @@ namespace TCAMultiplayer.Sync
             return newWeapon;
         }
 
+        internal const double StandardAttributionWindowSeconds = 8.0;
+        internal const double CriticalBurnAttributionWindowSeconds = 30.0;
+
+        private static string ResolveAiAttackerName(Target sourceTarget)
+        {
+            if (ReferenceEquals(sourceTarget, null)) return null;
+            if (!string.IsNullOrWhiteSpace(sourceTarget.DataName))
+                return sourceTarget.DataName.Trim();
+            if (sourceTarget != null && !string.IsNullOrWhiteSpace(sourceTarget.name))
+                return sourceTarget.name.Trim();
+            return null;
+        }
+
+        internal static void ResolvePlayerDeathAttribution(
+            ulong victimPeer,
+            ulong rawDirectAttackerPeer,
+            bool directAttackerIsValidPlayer,
+            string sourceWeapon,
+            bool sourceIsWeapon,
+            string sourceAiName,
+            ulong lastPlayerAttacker,
+            bool lastPlayerIsValid,
+            string lastPlayerWeapon,
+            double sinceLastPlayerHit,
+            bool hasAiHit,
+            string lastAiAttackerName,
+            string lastAiWeapon,
+            double sinceLastAiHit,
+            bool wasCriticallyDamaged,
+            out ulong killerId,
+            out string weaponName,
+            out string reason)
+        {
+            double window = wasCriticallyDamaged ? CriticalBurnAttributionWindowSeconds : StandardAttributionWindowSeconds;
+            bool selfWeaponHit = rawDirectAttackerPeer == victimPeer;
+            ulong directKiller = (rawDirectAttackerPeer != 0 && !selfWeaponHit && directAttackerIsValidPlayer)
+                ? rawDirectAttackerPeer : 0;
+
+            bool hasValidRecentPlayer = lastPlayerAttacker != 0
+                && lastPlayerAttacker != victimPeer
+                && lastPlayerIsValid
+                && sinceLastPlayerHit >= 0
+                && sinceLastPlayerHit <= window;
+
+            bool hasDirectAiFatal = !selfWeaponHit
+                && directKiller == 0
+                && (sourceIsWeapon || !string.IsNullOrEmpty(sourceAiName) || !IsGenericSecondaryWeapon(sourceWeapon));
+            bool hasRecentAiHit = hasAiHit
+                && (!string.IsNullOrEmpty(lastAiAttackerName) || !string.IsNullOrEmpty(lastAiWeapon))
+                && sinceLastAiHit >= 0
+                && sinceLastAiHit <= window;
+
+            if (directKiller != 0)
+            {
+                string resolved = ResolveTrackedWeapon(lastPlayerAttacker, lastPlayerWeapon, sinceLastPlayerHit,
+                    directKiller, sourceWeapon, window);
+                killerId = directKiller;
+                weaponName = string.IsNullOrEmpty(resolved) ? "World" : resolved;
+                reason = "killed";
+                return;
+            }
+
+            // If a human player recently damaged (or critically lit) this aircraft, credit them
+            // unless a direct AI weapon hit or a more recent AI hit was actually responsible.
+            bool aiHitMoreRecent = hasRecentAiHit && (!hasValidRecentPlayer || sinceLastAiHit < sinceLastPlayerHit);
+            if (hasValidRecentPlayer && !(sourceIsWeapon && !selfWeaponHit) && !aiHitMoreRecent)
+            {
+                string resolved = ResolveTrackedWeapon(lastPlayerAttacker, lastPlayerWeapon, sinceLastPlayerHit,
+                    0, sourceWeapon, window);
+                if (IsGenericSecondaryWeapon(resolved) && !IsGenericSecondaryWeapon(lastPlayerWeapon))
+                    resolved = lastPlayerWeapon;
+                else if (string.IsNullOrEmpty(resolved))
+                    resolved = lastPlayerWeapon;
+                killerId = lastPlayerAttacker;
+                weaponName = string.IsNullOrEmpty(resolved) ? "World" : resolved;
+                reason = "killed";
+                return;
+            }
+
+            if (hasDirectAiFatal || hasRecentAiHit)
+            {
+                string aiName = !string.IsNullOrEmpty(sourceAiName)
+                    ? sourceAiName
+                    : (!string.IsNullOrEmpty(lastAiAttackerName) ? lastAiAttackerName : "Enemy");
+                string aiWeapon = !IsGenericSecondaryWeapon(sourceWeapon)
+                    ? sourceWeapon
+                    : (!IsGenericSecondaryWeapon(lastAiWeapon)
+                        ? lastAiWeapon
+                        : (string.IsNullOrEmpty(sourceWeapon) ? "Enemy" : sourceWeapon));
+                killerId = 0;
+                weaponName = aiWeapon;
+                reason = DeathReportPacket.EncodeAiKillReason(aiName);
+                return;
+            }
+
+            killerId = 0;
+            weaponName = string.IsNullOrEmpty(sourceWeapon) ? "World" : sourceWeapon;
+            reason = "terrain/self";
+        }
+
         private void PublishPlayerDeath(DamageBody body, DamageSource source)
         {
             if (!World.Objects.TryGetValue(body.Actor, out var actor) || actor.Kind != WorldObjectKind.Aircraft
                 || _session.GetPlayer(actor.Owner)?.LifeId != actor.Life || !_reportedDeaths.Add((actor.Owner, actor.Life))) return;
-            ulong killer = ResolveAttackerPeer(source.SourceTarget);
-            double sinceLastHit = _inputs.HostTime - body.LastHitAt;
-            string weapon = ResolveTrackedWeapon(body.LastAttacker, body.LastWeapon, sinceLastHit, killer, source.Weapon);
-            if (killer == 0 && body.LastAttacker != 0 && sinceLastHit <= 8)
-            {
-                killer = body.LastAttacker;
-                if (IsGenericSecondaryWeapon(weapon) && !IsGenericSecondaryWeapon(body.LastWeapon))
-                    weapon = body.LastWeapon;
-                else if (string.IsNullOrEmpty(weapon))
-                    weapon = body.LastWeapon;
-            }
-            if (killer == actor.Owner || _session.GetPlayer(killer) == null) killer = 0;
+            ulong rawDirectAttacker = ResolveAttackerPeer(source.SourceTarget);
+            string sourceAiName = (rawDirectAttacker == 0 && !ReferenceEquals(source.SourceTarget, body.Target))
+                ? ResolveAiAttackerName(source.SourceTarget) : null;
+            double sinceLastPlayerHit = body.LastAttacker != 0 ? _inputs.HostTime - body.LastHitAt : double.PositiveInfinity;
+            double sinceLastAiHit = body.HasAiHit ? _inputs.HostTime - body.LastAiHitAt : double.PositiveInfinity;
+            ResolvePlayerDeathAttribution(
+                victimPeer: actor.Owner,
+                rawDirectAttackerPeer: rawDirectAttacker,
+                directAttackerIsValidPlayer: rawDirectAttacker != 0 && _session.GetPlayer(rawDirectAttacker) != null,
+                sourceWeapon: source.Weapon,
+                sourceIsWeapon: source.IsCausedByWeapon,
+                sourceAiName: sourceAiName,
+                lastPlayerAttacker: body.LastAttacker,
+                lastPlayerIsValid: body.LastAttacker != 0 && _session.GetPlayer(body.LastAttacker) != null,
+                lastPlayerWeapon: body.LastWeapon,
+                sinceLastPlayerHit: sinceLastPlayerHit,
+                hasAiHit: body.HasAiHit,
+                lastAiAttackerName: body.LastAiAttackerName,
+                lastAiWeapon: body.LastAiWeapon,
+                sinceLastAiHit: sinceLastAiHit,
+                wasCriticallyDamaged: body.WasCriticallyDamaged,
+                out ulong killer,
+                out string weapon,
+                out string reason);
             AuthoritativeDeath?.Invoke(new DeathReportPacket { VictimId = actor.Owner, LifeId = actor.Life,
-                KillerId = killer, WeaponName = string.IsNullOrEmpty(weapon) ? "World" : weapon, Reason = killer == 0 ? "terrain/self" : "killed" });
+                KillerId = killer, WeaponName = weapon, Reason = reason });
             AwardPlayerAssists(body, actor.Owner, killer);
+            if (actor.Owner == _session.LocalPeerId)
+                LocalAircraftLossConfirmed?.Invoke(actor.Life);
         }
 
         private void AwardPlayerAssists(DamageBody body, ulong victimPeer, ulong killerPeer)
@@ -711,9 +852,12 @@ namespace TCAMultiplayer.Sync
                 if (body.Primary == null || body.Primary.IsDestroyed) return;
                 ulong forcedKiller = 0;
                 double sinceHit = _inputs.HostTime - body.LastHitAt;
+                double ejectWindow = body.WasCriticallyDamaged
+                    ? CriticalBurnAttributionWindowSeconds
+                    : Game.ScorePoints.ForcedEjectionWindowSeconds;
                 if (body.LastAttacker != 0
                     && body.LastAttacker != actor.Owner
-                    && sinceHit <= Game.ScorePoints.ForcedEjectionWindowSeconds
+                    && sinceHit <= ejectWindow
                     && _session.GetPlayer(body.LastAttacker) != null
                     && !_session.ShouldTreatPlayerKillAsFriendly(body.LastAttacker, actor.Owner))
                 {
@@ -733,6 +877,8 @@ namespace TCAMultiplayer.Sync
                 PublishEjectionEffects(body, actor);
                 AuthoritativeDeath?.Invoke(report);
                 if (forcedKiller != 0) AwardPlayerAssists(body, actor.Owner, forcedKiller);
+                if (actor.Owner == _session.LocalPeerId)
+                    LocalAircraftLossConfirmed?.Invoke(actor.Life);
                 return;
             }
             // Owners may report losing their own aircraft; they never choose the killer.

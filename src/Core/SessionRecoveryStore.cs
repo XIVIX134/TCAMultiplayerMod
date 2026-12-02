@@ -9,6 +9,7 @@ namespace TCAMultiplayer.Core
         internal string Address, Transport, Token;
         internal int Port;
         internal ulong Session;
+        internal ulong SteamLobbyId;
         internal DateTime ExpiresUtc;
     }
 
@@ -16,7 +17,8 @@ namespace TCAMultiplayer.Core
     // The host is always the authority on whether a reservation still exists.
     internal sealed class SessionRecoveryStore
     {
-        private const int Magic = 0x53455331;
+        private const int MagicV1 = 0x53455331;
+        private const int MagicV2 = 0x53455332;
         private readonly string _path, _wire;
         private readonly Func<DateTime> _now;
         internal SessionRecoveryStore(string root, string wire, Func<DateTime> now = null)
@@ -30,10 +32,12 @@ namespace TCAMultiplayer.Core
                 using (var stream = File.OpenRead(_path))
                 using (var r = new BinaryReader(stream, Encoding.UTF8))
                 {
-                    if (r.ReadInt32() != Magic || r.ReadString() != _wire) return null;
+                    int magic = r.ReadInt32();
+                    if ((magic != MagicV1 && magic != MagicV2) || r.ReadString() != _wire) return null;
                     var ticket = new SessionRecoveryTicket { Address = r.ReadString(), Port = r.ReadInt32(),
                         Transport = r.ReadString(), Session = r.ReadUInt64(), Token = r.ReadString(),
                         ExpiresUtc = new DateTime(r.ReadInt64(), DateTimeKind.Utc) };
+                    if (magic == MagicV2) ticket.SteamLobbyId = r.ReadUInt64();
                     return Valid(ticket) && stream.Position == stream.Length ? ticket : null;
                 }
             }
@@ -52,8 +56,9 @@ namespace TCAMultiplayer.Core
                 using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                 using (var w = new BinaryWriter(stream, Encoding.UTF8))
                 {
-                    w.Write(Magic); w.Write(_wire); w.Write(ticket.Address); w.Write(ticket.Port);
+                    w.Write(MagicV2); w.Write(_wire); w.Write(ticket.Address); w.Write(ticket.Port);
                     w.Write(ticket.Transport); w.Write(ticket.Session); w.Write(ticket.Token); w.Write(ticket.ExpiresUtc.Ticks);
+                    w.Write(ticket.SteamLobbyId);
                     w.Flush(); stream.Flush(true);
                 }
                 if (File.Exists(_path)) File.Replace(temporary, _path, null);

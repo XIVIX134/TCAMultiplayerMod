@@ -647,6 +647,52 @@ namespace TCAMultiplayer.Sync
             return false;
         }
 
+        /// <summary>
+        /// Estimates the uncompensated visual lag (seconds behind synchronized host time)
+        /// of the living remote aircraft closest to a local gun shot's aim line.
+        /// Used as a bounded hint for host-authoritative lag compensation during hard turns.
+        /// </summary>
+        internal float EstimateVisualLagForAim(Vector3 muzzlePosition, Vector3 muzzleForward, double currentHostTime)
+        {
+            if (_disposed || _peers.Count == 0 || double.IsNaN(currentHostTime) || double.IsInfinity(currentHostTime) || currentHostTime <= 0.0)
+                return 0f;
+
+            Vector3 dir = muzzleForward.sqrMagnitude > 1e-6f ? muzzleForward.normalized : Vector3.forward;
+            double bestAngle = 40.0;
+            double bestRenderedHostTime = 0.0;
+            double fallbackRenderedHostTime = 0.0;
+            float fallbackDistSq = float.MaxValue;
+
+            foreach (var peer in _peers.Values)
+            {
+                if (!peer.IsSpawned || peer.IsWaitingForRespawn || peer.Aircraft == null || peer.Buffer == null)
+                    continue;
+                double renderedTime = peer.Buffer.LastRenderedSourceHostTime;
+                if (renderedTime <= 0.0 || double.IsNaN(renderedTime) || double.IsInfinity(renderedTime))
+                    continue;
+                Vector3 toTarget = peer.Aircraft.transform.position - muzzlePosition;
+                float distSq = toTarget.sqrMagnitude;
+                if (distSq < 1f) continue;
+                if (distSq < fallbackDistSq)
+                {
+                    fallbackDistSq = distSq;
+                    fallbackRenderedHostTime = renderedTime;
+                }
+                float angle = Vector3.Angle(dir, toTarget);
+                if (angle < bestAngle)
+                {
+                    bestAngle = angle;
+                    bestRenderedHostTime = renderedTime;
+                }
+            }
+
+            double chosen = bestRenderedHostTime > 0.0 ? bestRenderedHostTime : fallbackRenderedHostTime;
+            if (chosen <= 0.0) return 0f;
+            double lag = currentHostTime - chosen;
+            if (lag <= 0.002) return 0f;
+            return (float)Math.Min(AircraftPoseHistory.MaxVisualRewindSeconds, lag);
+        }
+
         public void Dispose()
         {
             if (_disposed) return;

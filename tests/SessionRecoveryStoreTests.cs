@@ -62,5 +62,38 @@ namespace TCAMultiplayer.Tests
             File.WriteAllBytes(Path.Combine(_root, "last-session.bin"), bytes);
             Assert.DoesNotThrow(() => Assert.IsNull(_store.Read()));
         }
+
+        [Test]
+        public void SteamLobbyIdPersistsInV2_AndLegacyV1TicketsStillReadCleanly()
+        {
+            var ticket = Ticket(42);
+            ticket.Transport = "TCAMultiplayer.Transport.SteamP2PTransport";
+            ticket.SteamLobbyId = 109775241234567890UL;
+            Assert.IsTrue(_store.Write(ticket));
+
+            var loaded = _store.Read();
+            Assert.IsNotNull(loaded);
+            Assert.AreEqual(42UL, loaded.Session);
+            Assert.AreEqual(109775241234567890UL, loaded.SteamLobbyId);
+
+            // Hand-craft a legacy V1 ticket (Magic = 0x53455331, no trailing SteamLobbyId) and verify clean read.
+            string path = Path.Combine(_root, "last-session.bin");
+            using (var fs = File.Create(path))
+            using (var w = new BinaryWriter(fs, System.Text.Encoding.UTF8))
+            {
+                w.Write(0x53455331);
+                w.Write("test-wire/7");
+                w.Write("127.0.0.1");
+                w.Write(7777);
+                w.Write("Direct");
+                w.Write(77UL);
+                w.Write(new string('B', 64));
+                w.Write(_now.AddMinutes(3).Ticks);
+            }
+            var legacy = _store.Read();
+            Assert.IsNotNull(legacy);
+            Assert.AreEqual(77UL, legacy.Session);
+            Assert.AreEqual(0UL, legacy.SteamLobbyId);
+        }
     }
 }

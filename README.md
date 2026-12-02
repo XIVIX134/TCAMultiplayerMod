@@ -10,7 +10,7 @@ Combat Arena, Unity, BepInEx, Harmony, or other third-party/game assemblies.
 
 ## Current Status
 
-Current development build: **1.0.0-T**
+Current development build: **1.0.1-T**
 
 This build targets **Tiny Combat Arena 0.18.2.1T**, Steam's `testers` branch,
 **build 25143682**. Startup verifies the actual game files before multiplayer

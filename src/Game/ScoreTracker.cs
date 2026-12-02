@@ -291,14 +291,16 @@ namespace TCAMultiplayer.Game
             return true;
         }
 
-        private bool RecordDeathInternal(ulong victimId, bool logFeed, string reason = null, uint deathSequence = 0)
+        private bool RecordDeathInternal(ulong victimId, bool logFeed, string reason = null, uint deathSequence = 0, string weaponName = null)
         {
             // Native ejection semantics: the aircraft is lost (the life ends so
             // respawn/re-sortie requests stay valid) but the pilot survives, so
             // no death is counted.
             bool isEjection = DeathReportPacket.IsEjectionReason(reason);
             bool isHealthyEjection = DeathReportPacket.IsHealthyEjectionReason(reason);
-            bool isSelfCrash = !isEjection
+            string aiKillerName = null;
+            bool isAiKill = !isEjection && DeathReportPacket.TryDecodeAiKillReason(reason, out aiKillerName);
+            bool isSelfCrash = !isEjection && !isAiKill
                 && string.Equals(reason, "terrain/self", StringComparison.OrdinalIgnoreCase);
 
             var victim = _session.GetPlayer(victimId);
@@ -345,9 +347,11 @@ namespace TCAMultiplayer.Game
                 VictimId = victimId,
                 DeathSequence = deathSequence,
                 HasKillCredit = false,
-                KillerName = isEjection ? "Ejected" : reason ?? "Environment",
+                KillerName = isEjection ? "Ejected" : (isAiKill ? aiKillerName : reason ?? "Environment"),
                 VictimName = victim?.PlayerName ?? $"Player_{victimId}",
-                WeaponName = isHealthyEjection ? "Bailout" : (isEjection ? "Ejection" : "Destroyed"),
+                WeaponName = isHealthyEjection ? "Bailout"
+                    : (isEjection ? "Ejection"
+                    : (isAiKill && !string.IsNullOrEmpty(weaponName) ? weaponName : "Destroyed")),
                 VictimPointsDelta = victimDelta,
                 Timestamp = _timeProvider()
             };
@@ -762,7 +766,8 @@ namespace TCAMultiplayer.Game
                     packet.VictimId,
                     logFeed: true,
                     reason: string.IsNullOrEmpty(packet.Reason) ? "terrain/self" : packet.Reason,
-                    deathSequence: packet.LifeId);
+                    deathSequence: packet.LifeId,
+                    weaponName: packet.WeaponName);
                 _activeDeaths[packet.VictimId] = new ActiveDeath(packet.LifeId, hasKillCredit: false);
                 RecordDeathSequence(packet.VictimId, packet.LifeId);
                 OnDeathConfirmed?.Invoke(ToAircraftDestroyed(packet));

@@ -1,7 +1,7 @@
 <Project>
   <!-- The single release definition used by the build and packaging scripts. -->
   <PropertyGroup>
-    <TcampVersion>1.0.0-T</TcampVersion>
+    <TcampVersion>1.0.1-T</TcampVersion>
     <TcampSupportedBranch>T</TcampSupportedBranch>
     <TcampGameVersion>0.18.2.1T</TcampGameVersion>
     <TcampSteamBuild>25143682</TcampSteamBuild>

@@ -42,6 +42,8 @@ namespace TCAMultiplayer.Transport
         private readonly Dictionary<uint, Pending> _pending = new Dictionary<uint, Pending>();
         private readonly HashSet<ulong> _connectedPeerIds = new HashSet<ulong>();
         private Lobby? _lobby, _requestedLobby;
+        private ulong _requestedLobbyId;
+        private bool _findingByLobbyId;
         private Task<Lobby?> _lobbyTask;
         private Task<RoomEnter> _joinTask;
         private bool _creatingLobby, _disposed, _nativeConnected;
@@ -62,6 +64,7 @@ namespace TCAMultiplayer.Transport
         public ulong LocalPeerId { get; private set; }
         public IReadOnlyCollection<ulong> ConnectedPeers => _connectedPeerIds;
         public string StatusMessage { get; private set; } = "";
+        internal ulong CurrentLobbyId => _lobby?.Id.Value ?? _requestedLobby?.Id.Value ?? _requestedLobbyId;
         private string Version => string.IsNullOrEmpty(_config.ModVersion) ? PluginMetadata.NetworkVersion : _config.ModVersion;
 
         public SteamP2PTransport(TransportConfig config) : this(config, new SteamSocketsNetwork()) { }
@@ -77,6 +80,14 @@ namespace TCAMultiplayer.Transport
         {
             if (_running) throw new InvalidOperationException("Already connecting or connected.");
             _requestedLobby = lobby;
+            _requestedLobbyId = lobby.Id.Value;
+        }
+
+        internal void PrepareLobbyIdJoin(ulong lobbyId)
+        {
+            if (_running) throw new InvalidOperationException("Already connecting or connected.");
+            _requestedLobby = null;
+            _requestedLobbyId = lobbyId;
         }
 
         private void Begin(bool host, ulong hostSteamId = 0)
@@ -120,7 +131,21 @@ namespace TCAMultiplayer.Transport
             {
                 SetStatus("Joining Steam lobby...");
                 _creatingLobby = false;
-                _lobbyTask = _requestedLobby.HasValue ? Task.FromResult(_requestedLobby) : _network.FindLobby(host);
+                if (_requestedLobby.HasValue)
+                {
+                    _findingByLobbyId = false;
+                    _lobbyTask = Task.FromResult(_requestedLobby);
+                }
+                else if (_requestedLobbyId != 0)
+                {
+                    _findingByLobbyId = true;
+                    _lobbyTask = _network.FindLobbyById(_requestedLobbyId, host);
+                }
+                else
+                {
+                    _findingByLobbyId = false;
+                    _lobbyTask = _network.FindLobby(host);
+                }
             }
             catch { Disconnect(); throw; }
         }
@@ -146,8 +171,20 @@ namespace TCAMultiplayer.Transport
             if (_lobbyTask?.IsCompleted == true)
             {
                 var task = _lobbyTask; _lobbyTask = null;
+                bool wasById = _findingByLobbyId; _findingByLobbyId = false;
                 var lobby = task.GetAwaiter().GetResult();
-                if (!lobby.HasValue) { Fail(IsHost ? "Steam could not create the lobby." : "The Steam lobby is no longer available."); return; }
+                if (!lobby.HasValue)
+                {
+                    // If a saved LobbyId expired or changed, fall back once to searching by host SteamId.
+                    if (!IsHost && wasById && _hostSteamId != 0)
+                    {
+                        _requestedLobbyId = 0;
+                        _lobbyTask = _network.FindLobby(_hostSteamId);
+                        return;
+                    }
+                    Fail(IsHost ? "Steam could not create the lobby." : "The Steam lobby is no longer available.");
+                    return;
+                }
                 if (IsHost)
                 {
                     _lobby = lobby;
@@ -443,7 +480,7 @@ namespace TCAMultiplayer.Transport
             var joinTask = _joinTask; _joinTask = null;
             if (joinTask != null && _requestedLobby.HasValue) _ = LeaveJoinedLater(joinTask, _requestedLobby.Value, localSteamId);
             if (_lobby.HasValue) LeaveIfUnowned(_lobby.Value, localSteamId);
-            _lobby = _requestedLobby = null;
+            _lobby = _requestedLobby = null; _requestedLobbyId = 0; _findingByLobbyId = false;
             foreach (var peer in _peers.Values) if (peer.Connection != 0) _network.Close(peer.Connection, "Left session");
             foreach (uint connection in _pending.Keys) _network.Close(connection, "Left session");
             if (_clientConnection != 0) _network.Close(_clientConnection, "Left session");

@@ -317,7 +317,14 @@ namespace TCAMultiplayer.Sync
                 // reset it when a clearly faster exchange replaces that seed.
                 _lastEstimate = now + _offset;
             }
-            else if (rtt <= _bestRoundTrip * 2 + .05) _offset += (offset - _offset) * .1;
+            else if (rtt <= _bestRoundTrip * 2 + .05)
+            {
+                double weight = rtt + .04 < _bestRoundTrip ? .25 : .1;
+                _offset += (offset - _offset) * weight;
+                // Allow recovery if a transient spike previously nudged _lastEstimate ahead.
+                double target = now + _offset;
+                if (_lastEstimate - target > .035) _lastEstimate = target;
+            }
             _bestRoundTrip = _clockKnown ? Math.Min(rtt, _bestRoundTrip + .01) : rtt;
             _clockKnown = true; _lastClockReply = now; RoundTripSeconds = rtt;
         }

@@ -251,6 +251,12 @@ namespace TCAMultiplayer.Game
             {
                 reason = "killed";
             }
+            else if (!IsSelfTarget(aircraft, damage.SourceTarget)
+                && (damage.IsCausedByWeapon || !IsEnvironmentWeapon(weapon)))
+            {
+                string aiName = ResolveAiTargetName(damage.SourceTarget);
+                reason = DeathReportPacket.EncodeAiKillReason(aiName);
+            }
 
             var report = new DeathReportPacket
             {
@@ -337,6 +343,23 @@ namespace TCAMultiplayer.Game
                 return ReferenceEquals(damageable, aircraft.Damage);
 
             return ReferenceEquals(damageable, aircraft.GetComponentInChildren<Damageable>());
+        }
+
+        private static bool IsSelfTarget(UniAircraft localAircraft, Target sourceTarget)
+        {
+            if (ReferenceEquals(localAircraft, null) || ReferenceEquals(sourceTarget, null))
+                return false;
+            return ReferenceEquals(sourceTarget, localAircraft.Target);
+        }
+
+        private static string ResolveAiTargetName(Target sourceTarget)
+        {
+            if (ReferenceEquals(sourceTarget, null)) return null;
+            if (!string.IsNullOrWhiteSpace(sourceTarget.DataName))
+                return sourceTarget.DataName.Trim();
+            if (sourceTarget != null && !string.IsNullOrWhiteSpace(sourceTarget.name))
+                return sourceTarget.name.Trim();
+            return null;
         }
 
         private static bool IsEnvironmentWeapon(string weaponName)

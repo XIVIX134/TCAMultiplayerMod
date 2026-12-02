@@ -468,5 +468,89 @@ namespace TCAMultiplayer.Tests
                 Assert.AreEqual(4, room.Capacity);
             }
         }
+
+        [Test]
+        public void FriendsOnlyLobby_ReconnectViaRecoveryTicket_RejoinsUsingSavedSteamLobbyId()
+        {
+            string recovery = Path.Combine(Path.GetTempPath(), "tcamp-steam-friendsonly-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                using (var rig = new Rig())
+                using (var host = new ConnectionManager(rig.Host, Config()))
+                using (var original = new ConnectionManager(rig.Client, Config()))
+                {
+                    original.ConfigureRecoveryStore(recovery);
+                    host.HostSession("Host", 0); host.Update(.01f);
+                    var room = rig.Hub.Rooms.Values.Single();
+                    room.FriendsOnly = true; // Hidden from public FindLobby(host) search!
+
+                    using (var hostLobby = new LobbyManager(host.Session, host, host.Router))
+                    {
+                        // Initial join comes from clicking the lobby or Steam invite (PrepareLobbyJoin).
+                        rig.Client.PrepareLobbyJoin(room.Lobby);
+                        original.JoinSession("101", 0);
+                        using (var oldLobby = new LobbyManager(original.Session, original, original.Router))
+                        {
+                            for (int i = 0; i < 12; i++) { host.Update(.01f); original.Update(.01f); }
+                            Assert.IsTrue(original.IsConnected);
+                            Assert.AreEqual(room.Lobby.Id.Value, rig.Client.CurrentLobbyId);
+
+                            // Simulate restart / reconnect into the SAME FriendsOnly lobby using only saved ticket.
+                            var freshIo = rig.Hub.Create(202);
+                            using (var freshTransport = new SteamP2PTransport(Config(), freshIo, () => rig.Hub.Now))
+                            using (var fresh = new ConnectionManager(freshTransport, Config()))
+                            {
+                                fresh.ConfigureRecoveryStore(recovery);
+                                Assert.IsTrue(fresh.CanReconnect);
+                                fresh.Reconnect();
+                                using (var freshLobby = new LobbyManager(fresh.Session, fresh, fresh.Router))
+                                {
+                                    for (int i = 0; i < 20; i++) { host.Update(.01f); fresh.Update(.01f); }
+                                    Assert.IsTrue(fresh.HasSession, fresh.StatusMessage);
+                                    Assert.IsTrue(fresh.IsConnected, fresh.StatusMessage);
+                                    Assert.AreEqual(1, freshIo.FindLobbyByIdCalls);
+                                    Assert.AreEqual(0, freshIo.FindLobbyCalls, "Saved FriendsOnly lobby ID must bypass public search");
+                                    Assert.AreEqual(2UL, fresh.Session.LocalPeerId);
+                                    Assert.IsTrue(fresh.Session.IsReturningPlayer);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            finally { if (Directory.Exists(recovery)) Directory.Delete(recovery, true); }
+        }
+
+        [Test]
+        public void StaleSavedLobbyId_FallsBackOnceToHostLookup()
+        {
+            using (var rig = new Rig())
+            {
+                rig.Host.StartHost(0); rig.Host.Update();
+                // Prepare a stale/nonexistent LobbyId (999999) before connecting to host 101.
+                rig.Client.PrepareLobbyIdJoin(999999UL);
+                rig.Client.Connect("101", 0);
+                rig.Pump(12);
+                Assert.IsTrue(rig.Client.IsConnected, rig.Client.StatusMessage);
+                Assert.AreEqual(1, rig.ClientIo.FindLobbyByIdCalls);
+                Assert.AreEqual(1, rig.ClientIo.FindLobbyCalls, "Expired LobbyId should fall back to FindLobby(host)");
+            }
+        }
+
+        [Test]
+        public void SteamLobbyVersionBadge_HidesWireGuidAndFormatsShortVersionCleanly()
+        {
+            const string wire = "TCAMP/12/0.18.2.1T/798383962-4275-468c-9e49-6842a482c000";
+            Assert.AreEqual("v" + PluginMetadata.DisplayVersion,
+                UI.MultiplayerMenu.FormatLobbyVersionDisplay(wire, null, matchesLocal: true));
+            Assert.AreEqual("v1.0.0-T",
+                UI.MultiplayerMenu.FormatLobbyVersionDisplay(wire, "1.0.0-T", matchesLocal: false));
+            Assert.AreEqual("p12 (0.18.2.1T)",
+                UI.MultiplayerMenu.FormatLobbyVersionDisplay(wire, null, matchesLocal: false));
+            Assert.AreEqual("v0.4.1",
+                UI.MultiplayerMenu.FormatLobbyVersionDisplay("0.4.1", null, matchesLocal: false));
+            Assert.AreEqual("v?",
+                UI.MultiplayerMenu.FormatLobbyVersionDisplay("", null, matchesLocal: false));
+        }
     }
 }

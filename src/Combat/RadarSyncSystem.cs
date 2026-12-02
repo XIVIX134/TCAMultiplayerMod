@@ -198,7 +198,7 @@ namespace TCAMultiplayer.Combat
                 if (targetPeerId != 0)
                 {
                     SendRadarLockPacket(targetPeerId, true);
-                    Log.Info(Tag, $"{FormatTargetLock(targetPeerId)} locked - lock packet sent");
+                    Log.Info(Tag, $"{FormatTargetLock(targetPeerId)} - lock packet sent");
                 }
                 else
                 {

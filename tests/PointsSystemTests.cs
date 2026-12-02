@@ -360,5 +360,52 @@ namespace TCAMultiplayer.Tests
             Assert.AreEqual(310, round.Players[0].Points);
             Assert.AreEqual(-175, round.Players[1].Points);
         }
+
+        [Test]
+        public void AiEnemyShootdown_CountsDeathWithoutSelfCrashPenalty_AndPreservesWeaponInFeed()
+        {
+            using (var session = new GameSession(true)
+            {
+                SessionId = 1, MatchId = 2, LocalPeerId = 1,
+                GameMode = MultiplayerGameMode.CampaignPvE
+            })
+            using (var tracker = new ScoreTracker(session, new PacketRouter(), () => 25f))
+            {
+                var pilot = session.AddPlayer(1, "Player");
+                pilot.LifeId = 2; pilot.IsAlive = true;
+
+                // Earn 120 pts from two SA9 kills, then get shot down by enemy SA9 (9M31).
+                Assert.IsTrue(tracker.RecordCampaignEntityKill(1, 100, "SA9", "Mk20", 4));
+                Assert.IsTrue(tracker.RecordCampaignEntityKill(1, 101, "SA9", "Mk20", 4));
+                Assert.AreEqual(120, pilot.Points);
+
+                tracker.HandleLocalDeathReport(new DeathReportPacket
+                {
+                    VictimId = 1, KillerId = 0, LifeId = 2,
+                    WeaponName = "9M31",
+                    Reason = DeathReportPacket.EncodeAiKillReason("SA9")
+                });
+
+                Assert.AreEqual(1, pilot.Deaths, "AI shootdown still counts as a death");
+                Assert.AreEqual(120, pilot.Points, "Enemy AI/SAM shootdown must NOT apply the -50 Self-Crash penalty");
+                var feed = tracker.KillFeed[tracker.KillFeed.Count - 1];
+                Assert.AreEqual("SA9", feed.KillerName);
+                Assert.AreEqual("9M31", feed.WeaponName);
+                Assert.AreEqual(0, feed.VictimPointsDelta);
+
+                // Next life: genuine unhit terrain crash MUST still apply -50 Self-Crash.
+                session.BeginPlayerLife(1);
+                tracker.MarkPlayerRespawned(1);
+                tracker.HandleLocalDeathReport(new DeathReportPacket
+                {
+                    VictimId = 1, KillerId = 0, LifeId = pilot.LifeId,
+                    WeaponName = "World",
+                    Reason = "terrain/self"
+                });
+
+                Assert.AreEqual(2, pilot.Deaths);
+                Assert.AreEqual(120 + ScorePoints.SelfCrash, pilot.Points);
+            }
+        }
     }
 }

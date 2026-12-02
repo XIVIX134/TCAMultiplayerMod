@@ -6,6 +6,22 @@ All notable changes to TCAMP are tracked here.
 
 - Add new changes here before running `.\scripts\Release-Version.ps1`.
 
+## v1.0.1-T - 2026-12-02
+
+**Targets Tiny Combat Arena 0.18.2.1T (Steam `testers` branch, build 25143682).** Recommended for all players; existing `1.0.0-T` installs can update automatically.
+
+### Improved
+
+- **High-Ping Dogfight Gunnery:** Added host-side gun lag compensation and faster clock recovery after latency spikes so cannon bursts aimed accurately at maneuvering enemy jets register reliably even at 150–200+ ms ping, with hit sparks and impact effects playing cleanly on close-range hits.
+- **Worldwide & Friends-Only Steam Lobbies:** The Steam Lobby Browser now searches worldwide instead of only nearby regions, lists your Steam friends' active **Friends Only** lobbies, and automatically reconnects directly back to the exact Steam lobby after a Mod Sync restart.
+
+### Fixed
+
+- **Critical-Burn Ejection & Campaign `START SORTIE` Lockout:** Catching fire (critical burn) no longer yanks you out of the cockpit early before your jet actually goes down — you can now stay in the cockpit to fight or eject to save your campaign pilot, and `START SORTIE` / `Respawn` works on the first click without `"Aircraft loss is still being resolved"` errors.
+- **Enemy AI & SAM Shootdown Scoring:** Being shot down by enemy AI aircraft, SAMs, or AAA (even after burning for several seconds before hitting the ground) no longer deducts `-50` points as a self-crash, and now displays the enemy unit and weapon (e.g., `SA9 [9M31]`) in the kill feed. Genuine terrain crashes still incur `-50`.
+- **Steam Lobby Browser Version Badge:** Fixed the lobby version pill overflowing across the `PILOTS` and `JOIN / YOUR LOBBY` buttons, and now displays the clean version tag (e.g., `v1.0.1-T`).
+- **Simultaneous Rearm & Ammo-Belt Switching:** Changing your loadout and gun ammo belt together at the runway now applies cleanly in a single rearm without dropping or desyncing the belt change.
+
 ## v1.0.0-T - 2026-11-30
 
 **Targets Tiny Combat Arena 0.18.2.1T (Steam `testers` branch, build 25143682).** Every player in the lobby must install this update. *(Existing `0.4.2-preview` users need a one-time manual install; automatic updates work from `1.0.0-T` onward.)*

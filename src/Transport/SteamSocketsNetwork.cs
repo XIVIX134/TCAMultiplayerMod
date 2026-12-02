@@ -111,9 +111,75 @@ namespace TCAMultiplayer.Transport
         internal virtual Task<Lobby?> CreateLobby(int members) => SteamMatchmaking.CreateLobbyAsync(members);
         internal virtual async Task<Lobby?> FindLobby(ulong host)
         {
-            var lobbies = await SteamMatchmaking.LobbyList.WithKeyValue("game", "TCAMP")
-                .WithKeyValue("host_steamid", host.ToString()).RequestAsync();
-            return lobbies != null && lobbies.Length > 0 ? lobbies[0] : (Lobby?)null;
+            var lobbies = await SteamMatchmaking.LobbyList
+                .WithKeyValue("game", "TCAMP")
+                .WithKeyValue("host_steamid", host.ToString())
+                .FilterDistanceWorldwide()
+                .RequestAsync();
+            if (lobbies != null)
+            {
+                for (int i = 0; i < lobbies.Length; i++)
+                {
+                    var candidate = lobbies[i];
+                    if (candidate.Owner.Id.Value == host) return candidate;
+                }
+                if (lobbies.Length > 0) return lobbies[0];
+            }
+            return await FindFriendLobby(host);
+        }
+
+        internal virtual async Task<Lobby?> FindLobbyById(ulong lobbyId, ulong host)
+        {
+            if (lobbyId == 0 || !IsReady) return null;
+            var candidate = new Lobby(lobbyId);
+            if (!await RefreshLobbyDataAsync(candidate)) return null;
+            var details = Describe(candidate);
+            if (details.Owner == 0 && details.Host == 0 && string.IsNullOrEmpty(details.Version)) return null;
+            if (host != 0 && details.Host != 0 && details.Host != host && details.Owner != host) return null;
+            return candidate;
+        }
+
+        private async Task<Lobby?> FindFriendLobby(ulong host)
+        {
+            if (host == 0 || !IsReady) return null;
+            Lobby? candidate = null;
+            try
+            {
+                var direct = new Friend(host);
+                candidate = direct.GameInfo?.Lobby;
+                if (!candidate.HasValue)
+                {
+                    foreach (var friend in SteamFriends.GetFriends())
+                    {
+                        if (friend.Id.Value != host) continue;
+                        candidate = friend.GameInfo?.Lobby;
+                        break;
+                    }
+                }
+            }
+            catch { return null; }
+            if (!candidate.HasValue || candidate.Value.Id.Value == 0) return null;
+            await RefreshLobbyDataAsync(candidate.Value);
+            return candidate;
+        }
+
+        internal static async Task<bool> RefreshLobbyDataAsync(Lobby lobby, int timeoutMs = 3000)
+        {
+            if (lobby.Id.Value == 0) return false;
+            var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            Action<Lobby> handler = updated =>
+            {
+                if (updated.Id.Value == lobby.Id.Value) tcs.TrySetResult(true);
+            };
+            SteamMatchmaking.OnLobbyDataChanged += handler;
+            try
+            {
+                if (!lobby.Refresh()) return false;
+                var completed = await Task.WhenAny(tcs.Task, Task.Delay(timeoutMs));
+                return completed == tcs.Task && tcs.Task.Result;
+            }
+            catch { return false; }
+            finally { SteamMatchmaking.OnLobbyDataChanged -= handler; }
         }
         internal virtual Task<RoomEnter> JoinLobby(Lobby lobby) => lobby.Join();
         internal virtual void LeaveLobby(Lobby lobby) { if (IsReady) lobby.Leave(); }
@@ -131,6 +197,7 @@ namespace TCAMultiplayer.Transport
                 || !lobby.SetData("version", version) || !lobby.SetData("host_steamid", LocalId.ToString())
                 || !lobby.SetData("map", map ?? ""))
                 throw new InvalidOperationException("Steam could not publish the lobby details.");
+            lobby.SetData("mod_version", Core.PluginMetadata.DisplayVersion);
             bool visible = friendsOnly ? lobby.SetFriendsOnly() : lobby.SetPublic();
             if (!visible || !lobby.SetJoinable(true)) throw new InvalidOperationException("Steam could not open the lobby.");
         }

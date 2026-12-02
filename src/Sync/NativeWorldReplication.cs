@@ -124,6 +124,7 @@ namespace TCAMultiplayer.Sync
         // Host time of each actor's last accepted pose. Shots and input coverage also
         // republish the actor, so its record capture time cannot bound pose travel.
         private readonly Dictionary<ulong, double> _poseAcceptedAt = new Dictionary<ulong, double>();
+        private readonly AircraftPoseHistory _poseHistory = new AircraftPoseHistory();
         private float _lastCoverageFailureLog = float.NegativeInfinity;
         private readonly Dictionary<uint, ulong> _campaignObjects = new Dictionary<uint, ulong>();
         private readonly Dictionary<ulong, View> _views = new Dictionary<ulong, View>();
@@ -194,7 +195,7 @@ namespace TCAMultiplayer.Sync
             _states.Reset(scope);
             _nativeInputCoverage?.Reset();
             _restoringActors?.Clear();
-            _playerObjects.Clear(); _pendingAircraftStreams.Clear(); _poseAcceptedAt?.Clear(); _campaignObjects.Clear(); _views.Clear(); _viewSchedule.Clear(); _nativeViewBatch.Clear();
+            _playerObjects.Clear(); _pendingAircraftStreams.Clear(); _poseAcceptedAt?.Clear(); _poseHistory?.Clear(); _campaignObjects.Clear(); _views.Clear(); _viewSchedule.Clear(); _nativeViewBatch.Clear();
             _nativeRetryBatch.Clear(); NativeChecks = NativeMismatches = NativeRepairs = 0;
             _targets.Clear(); _targetIds.Clear(); _retireAt.Clear();
             _actorOwners.Clear();
@@ -225,6 +226,12 @@ namespace TCAMultiplayer.Sync
             if (peer != _session.LocalPeerId) _remotes.RemovePeerForLife(peer, input.Life);
             if (_playerObjects.TryGetValue(peer, out ulong id))
             { World.Remove(Scope, id); _playerObjects.Remove(peer); }
+        }
+
+        internal void FixedUpdate()
+        {
+            if (_disposed || !Active || !_session.IsHost || !IsFlightPhase(_session.StateMachine.CurrentState)) return;
+            RecordAircraftPoseHistory();
         }
 
         internal void Update(float deltaTime)
@@ -944,6 +951,7 @@ namespace TCAMultiplayer.Sync
         private void OnRemoved(ulong id)
         {
             _poseAcceptedAt?.Remove(id);
+            _poseHistory?.Remove(id);
             _restoringActors?.Remove(id);
             ForgetDamage(id);
             // Keep the target-to-ID entry until match reset so an in-flight weapon can

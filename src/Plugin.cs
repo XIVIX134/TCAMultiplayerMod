@@ -579,6 +579,15 @@ namespace TCAMultiplayer
                 if (string.IsNullOrWhiteSpace(intent.Address) || intent.Session == 0 || intent.Manifest != ModProfileRuntime.Active?.Hash)
                     throw new InvalidOperationException("Saved lobby information is no longer valid.");
                 SetNativeMainMenuUIVisible(false);
+                if (intent.Transport == "SteamLobby" && intent.SteamLobbyId != 0)
+                {
+                    if (!(_connection.Transport is SteamP2PTransport steamTransport))
+                    {
+                        steamTransport = new SteamP2PTransport(_connection.Config);
+                        _connection.SetTransport(steamTransport);
+                    }
+                    steamTransport.PrepareLobbyIdJoin(intent.SteamLobbyId);
+                }
                 _connection.JoinSession(intent.Address, intent.Port);
                 _menu?.ShowLobby();
                 _modRejoinSession = intent.Session;
@@ -1051,6 +1060,7 @@ namespace TCAMultiplayer
         private void FixedUpdate()
         {
             SendLocalAircraftState(Time.fixedDeltaTime);
+            _world?.FixedUpdate();
         }
 
         private void SendLocalAircraftState(float deltaTime)
@@ -1330,6 +1340,7 @@ namespace TCAMultiplayer
                 _originService, () => _spawnManager?.LocalAircraft, _campaignPvE,
                 life => _spawnManager?.GetLocalAircraftForLife(life));
             _spawnManager.ReturningAircraftRecord = () => _world?.GetLocalAircraftRecord();
+            _spawnManager.UseCanonicalLossConfirmation = () => _world?.Active == true;
             _world.RebuildLivingLocalAircraft = RequestLocalAircraftRepair;
             _world.LocalRepairPending = () => LocalAircraftRepairPending;
             _world.LocalLoadoutEditing = () => SortieEndPatch.IsRearmOpenFor(_spawnManager?.LocalAircraft);

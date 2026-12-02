@@ -30,6 +30,7 @@ namespace TCAMP.RuntimeProbe
         private float _videoUpDist = 28f;
         private float _videoLookAhead = -12f;
         private float _videoFov = 48f;
+        private ulong _videoLookAtPeer;
         private bool _videoCameraSwitched;
         private UniAircraft _videoLastAircraft;
         private string _videoRgbPath;
@@ -79,6 +80,7 @@ namespace TCAMP.RuntimeProbe
                     _videoUpDist = (float?)command["upDist"] ?? 28f;
                     _videoLookAhead = (float?)command["lookAhead"] ?? -12f;
                     _videoFov = (float?)command["fov"] ?? 48f;
+                    _videoLookAtPeer = (ulong?)command["lookAtPeer"] ?? 0UL;
                     _videoCaptureUi = (bool?)command["captureUi"] ?? false;
                     _videoUiLoggedDiag = false;
                     TCAMultiplayer.UI.ScoreboardHUD.ForceOverlayCompact = _videoCaptureUi ? (Func<bool>)(() => true) : null;
@@ -149,6 +151,7 @@ namespace TCAMP.RuntimeProbe
                     if (command["upDist"] != null) _videoUpDist = (float)command["upDist"];
                     if (command["lookAhead"] != null) _videoLookAhead = (float)command["lookAhead"];
                     if (command["fov"] != null) _videoFov = (float)command["fov"];
+                    if (command["lookAtPeer"] != null) _videoLookAtPeer = (ulong)command["lookAtPeer"];
                     return VideoCaptureStatus();
                 }
                 case "stop":
@@ -227,6 +230,23 @@ namespace TCAMP.RuntimeProbe
                 Vector3 center = tf.position + right * _videoSlotOffsetRight;
                 Vector3 camPos = center - fwd * _videoBackDist + Vector3.up * _videoUpDist;
                 Vector3 lookAt = center + fwd * _videoLookAhead;
+                if (_videoLookAtPeer != 0 && _runner != null)
+                {
+                    var sess = Read(_runner, "_activeSession") as GameSession;
+                    var peerAc = sess != null ? Aircraft(sess, _videoLookAtPeer) : null;
+                    if (peerAc != null && peerAc != localAc)
+                    {
+                        Vector3 toPeer = peerAc.transform.position - tf.position;
+                        if (toPeer.sqrMagnitude > 1f)
+                        {
+                            Vector3 aimDir = toPeer.normalized;
+                            Vector3 side = Vector3.Cross(Vector3.up, aimDir);
+                            if (side.sqrMagnitude > 1e-4f) side.Normalize();
+                            camPos = tf.position - aimDir * _videoBackDist + Vector3.up * _videoUpDist + side * _videoSlotOffsetRight;
+                            lookAt = peerAc.transform.position;
+                        }
+                    }
+                }
                 Quaternion camRot = Quaternion.LookRotation((lookAt - camPos).normalized, Vector3.up);
 
                 cameras.SetFreeCameraPosition(camPos, camRot);

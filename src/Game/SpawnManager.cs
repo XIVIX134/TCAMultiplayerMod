@@ -62,6 +62,7 @@ namespace TCAMultiplayer.Game
         // Bound by PluginRunner to the existing world. A returning living pilot
         // must recreate that life, independently of the queued next selection.
         internal Func<WorldRecord> ReturningAircraftRecord { get; set; }
+        internal Func<bool> UseCanonicalLossConfirmation { get; set; }
 
         // Continuity of the owner's flight, not another world/combat ledger. Fuel
         // is not on the wire; retain only the last observation of this exact root.
@@ -1194,9 +1195,26 @@ namespace TCAMultiplayer.Game
             return true;
         }
 
+        internal static bool ShouldCompleteLocalLossDirectly(AircraftLossKind lossKind, bool useCanonicalLossConfirmation)
+        {
+            // Critical burn is NOT a finished life: keep the pilot in the cockpit so
+            // they can still fly or eject, and never open a respawn screen while the
+            // host has not yet confirmed loss.
+            if (lossKind == AircraftLossKind.Undetermined)
+                return false;
+            // When unified world replication is active, the host's canonical loss
+            // confirmation (ConfirmLocalAircraftLoss) owns transitioning out of flight
+            // so IsLossConfirmed and Campaign pilot counts are guaranteed up to date
+            // before START SORTIE / Respawn is presented.
+            return !useCanonicalLossConfirmation;
+        }
+
         /// <summary>
-        /// Handles the local aircraft being destroyed — fires OnPlayerDied
-        /// and updates session state.
+        /// Handles native UniAircraft.OnAircraftDestroyed. Native fires this on
+        /// critical burn (HP &gt; 0, pilot still aboard), ejection (before setting
+        /// ArePilotsEjected), and final destruction. Defer one frame and classify
+        /// via DeathClassifier so critical burn never yanks the player out of the
+        /// cockpit or opens START SORTIE before host loss confirmation.
         /// </summary>
         private void HandleAircraftDestroyed(UniAircraft aircraft)
         {
@@ -1207,9 +1225,82 @@ namespace TCAMultiplayer.Game
             var player = _session.GetLocalPlayer();
             if (player == null || _localAircraftIdentity != (_session.MatchId, player.LifeId)) return;
 
-            Log.Info(Tag, "Local player aircraft destroyed");
-            uint lifeId = _session.EndPlayerLife(player.PeerId);
-            CompleteLocalAircraftLoss(aircraft, lifeId);
+            HandleAircraftDestroyedDeferred(aircraft, _session.MatchId, player.LifeId).Forget();
+        }
+
+        private async Cysharp.Threading.Tasks.UniTaskVoid HandleAircraftDestroyedDeferred(
+            UniAircraft aircraft,
+            uint matchId,
+            uint lifeId)
+        {
+            await Cysharp.Threading.Tasks.UniTask.Yield();
+            if (_disposed || _session.MatchId != matchId || _notifiedLocalLoss == (matchId, lifeId)) return;
+
+            var player = _session.GetLocalPlayer();
+            if (player == null || player.LifeId != lifeId
+                || !ReferenceEquals(_localAircraft, aircraft)
+                || _localAircraftIdentity != (matchId, lifeId))
+                return;
+
+            bool aircraftAlive = aircraft != null;
+            bool pilotsEjected = aircraftAlive && aircraft.ArePilotsEjected;
+            bool hullDestroyed = !aircraftAlive
+                || aircraft.Damage == null
+                || aircraft.Damage.IsDestroyed;
+            var lossKind = DeathClassifier.Classify(pilotsEjected, aircraftAlive, hullDestroyed, finalDestroyEvent: false);
+            bool useCanonical = UseCanonicalLossConfirmation?.Invoke() == true;
+
+            if (lossKind == AircraftLossKind.Undetermined)
+            {
+                Log.Info(Tag, $"Local player aircraft entered critical burn life={lifeId} — staying in flight until ejection or final destruction");
+                if (!useCanonical)
+                    WatchCriticalBurnLossFallback(aircraft, matchId, lifeId).Forget();
+                return;
+            }
+
+            if (!ShouldCompleteLocalLossDirectly(lossKind, useCanonical))
+            {
+                Log.Debug(Tag, $"Local aircraft loss ({lossKind}) life={lifeId} awaiting host canonical loss confirmation");
+                return;
+            }
+
+            Log.Info(Tag, $"Local player aircraft destroyed ({lossKind})");
+            uint endedLife = _session.EndPlayerLife(player.PeerId);
+            CompleteLocalAircraftLoss(aircraft, endedLife);
+        }
+
+        private async Cysharp.Threading.Tasks.UniTaskVoid WatchCriticalBurnLossFallback(
+            UniAircraft aircraft,
+            uint matchId,
+            uint lifeId)
+        {
+            while (!_disposed && _session.MatchId == matchId && _notifiedLocalLoss != (matchId, lifeId))
+            {
+                var player = _session.GetLocalPlayer();
+                if (player == null || player.LifeId != lifeId
+                    || !ReferenceEquals(_localAircraft, aircraft)
+                    || _localAircraftIdentity != (matchId, lifeId))
+                    return;
+
+                bool aircraftAlive = aircraft != null;
+                bool pilotsEjected = aircraftAlive && aircraft.ArePilotsEjected;
+                bool hullDestroyed = !aircraftAlive
+                    || aircraft.Damage == null
+                    || aircraft.Damage.IsDestroyed;
+                var lossKind = DeathClassifier.Classify(pilotsEjected, aircraftAlive, hullDestroyed, finalDestroyEvent: false);
+                if (lossKind != AircraftLossKind.Undetermined)
+                {
+                    if (ShouldCompleteLocalLossDirectly(lossKind, UseCanonicalLossConfirmation?.Invoke() == true))
+                    {
+                        Log.Info(Tag, $"Local player aircraft destroyed ({lossKind})");
+                        uint endedLife = _session.EndPlayerLife(player.PeerId);
+                        CompleteLocalAircraftLoss(aircraft, endedLife);
+                    }
+                    return;
+                }
+
+                await Cysharp.Threading.Tasks.UniTask.Yield();
+            }
         }
 
         private void CompleteLocalAircraftLoss(UniAircraft aircraft, uint lifeId)
@@ -1264,6 +1355,7 @@ namespace TCAMultiplayer.Game
             OnPlayerSpawned = null;
             OnPlayerDied = null;
             ReturningAircraftRecord = null;
+            UseCanonicalLossConfirmation = null;
 
             Log.Info(Tag, "Disposed");
         }

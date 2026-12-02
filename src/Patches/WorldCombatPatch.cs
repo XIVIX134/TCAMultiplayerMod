@@ -19,6 +19,7 @@ namespace TCAMultiplayer.Patches
         internal static Action GunShotFinished;
         internal static Action<Bullet2> BulletCreated;
         internal static Func<Bullet2, float, bool> BulletStep;
+        internal static Action<Bullet2> BulletStepFinished;
         internal static Action<Bullet2, Vector3, Quaternion, string> BulletImpact;
         internal static Func<FireControl, bool> ReleaseWeapon;
         internal static Action ReleaseFinished;
@@ -94,6 +95,8 @@ namespace TCAMultiplayer.Patches
         private static void CreatedBullet(Bullet2 __result) => BulletCreated?.Invoke(__result);
         [HarmonyPrefix, HarmonyPatch(typeof(Bullet2), "UpdateBullet")]
         private static bool StepBullet(Bullet2 __instance, float deltaTime) => BulletStep?.Invoke(__instance, deltaTime) ?? true;
+        [HarmonyFinalizer, HarmonyPatch(typeof(Bullet2), "UpdateBullet")]
+        private static void AfterStepBullet(Bullet2 __instance) => BulletStepFinished?.Invoke(__instance);
         [HarmonyPostfix, HarmonyPatch(typeof(Bullet2), "PlayImpactEffects")]
         private static void Impact(Bullet2 __instance, Vector3 impactedPoint, Quaternion impactRotation, PhysicMaterial hitMaterial, bool isPenetratingHit)
         {

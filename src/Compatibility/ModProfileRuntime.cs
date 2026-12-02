@@ -223,7 +223,7 @@ $i=[Diagnostics.ProcessStartInfo]::new();$i.FileName=$r.Exe;$i.Arguments=$r.Args
         }
 
     }
-    public sealed class ModJoinIntent { public string Transport, Address, Manifest; public int Port; public ulong Session; public bool Host; }
+    public sealed class ModJoinIntent { public string Transport, Address, Manifest; public int Port; public ulong Session, SteamLobbyId; public bool Host; }
     public sealed class ModActivation
     {
         public string Token, Profile, Game;

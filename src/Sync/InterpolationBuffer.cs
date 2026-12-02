@@ -165,6 +165,7 @@ namespace TCAMultiplayer.Sync
         public float LastEffectiveInterpolationDelay => _adaptiveDelayEnabled ? _effectiveDelay : _interpolationDelay;
         public float LastBufferedLeadSeconds { get; private set; }
         public float LastLatencyCompensationSeconds { get; private set; }
+        public double LastRenderedSourceHostTime { get; private set; }
         public float LastManeuverConfidence { get; private set; } = 1f;
         public float LastEstimatedJitterSeconds => _jitterPeak;
         public float LastResidualCorrectionMeters { get; private set; }
@@ -361,9 +362,13 @@ namespace TCAMultiplayer.Sync
                 && IsFinite(currentHostTime) && currentHostTime > 0.0
                 && baseSample.SourceHostTime > 0.0)
             {
-                return ApplyLatencyCompensation(baseSample, localTime, currentHostTime, i0, i1, i2);
+                var compensated = ApplyLatencyCompensation(baseSample, localTime, currentHostTime, i0, i1, i2);
+                LastRenderedSourceHostTime = baseSample.SourceHostTime + LastLatencyCompensationSeconds;
+                return compensated;
             }
 
+            if (baseSample.SourceHostTime > 0.0)
+                LastRenderedSourceHostTime = baseSample.SourceHostTime;
             return baseSample;
         }
 
@@ -390,6 +395,7 @@ namespace TCAMultiplayer.Sync
             LastRenderClockClampedBackward = false;
             LastBufferedLeadSeconds = 0f;
             LastLatencyCompensationSeconds = 0f;
+            LastRenderedSourceHostTime = 0.0;
             LastManeuverConfidence = 1f;
             LastResidualCorrectionMeters = 0f;
             _droppedOutOfOrderSamples = 0;

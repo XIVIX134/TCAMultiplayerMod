@@ -532,7 +532,7 @@ namespace TCAMultiplayer.UI
             var tmp = CreateTextCore(text ?? string.Empty, badge.transform, fontSize,
                 TextAlignmentOptions.Center, textColor, bodyFont: false, bold: true);
             tmp.textWrappingMode = TextWrappingModes.NoWrap;
-            tmp.overflowMode = TextOverflowModes.Overflow;
+            tmp.overflowMode = TextOverflowModes.Ellipsis;
             tmp.raycastTarget = false;
 
             var le = badge.GetComponent<LayoutElement>();
@@ -541,10 +541,7 @@ namespace TCAMultiplayer.UI
             le.flexibleHeight = 0f;
             le.flexibleWidth = 0f;
             if (minWidth > 0f)
-            {
                 le.minWidth = minWidth;
-                le.preferredWidth = minWidth;
-            }
             badge.GetComponent<RectTransform>().sizeDelta = new Vector2(minWidth > 0f ? minWidth : 100f, height);
 
             return badge;
