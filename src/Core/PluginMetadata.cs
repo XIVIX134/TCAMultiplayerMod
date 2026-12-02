@@ -6,7 +6,7 @@ namespace TCAMultiplayer.Core
         public const string Name = "TCAMP";
         public const string Version = ReleaseMetadata.Version;
         public const string GameBranch = ReleaseMetadata.GameBranch;
-        public const string NetworkVersion = "TCAMP/" + ReleaseMetadata.NetworkRevision + "/" + ReleaseMetadata.GameVersion + "/" + ReleaseMetadata.GameModuleId;
+        public const string NetworkVersion = "TCAMP/" + ReleaseMetadata.Version + "/" + ReleaseMetadata.NetworkRevision + "/" + ReleaseMetadata.GameVersion + "/" + ReleaseMetadata.GameModuleId;
         public const string DisplayVersion = Version;
         // BepInEx 5 requires a numeric System.Version.
         public const string LoaderVersion = ReleaseMetadata.NumericVersion;
@@ -18,8 +18,9 @@ namespace TCAMultiplayer.Core
         public static string NetworkVersionFor(string gameVersion, System.Guid moduleId)
         {
             // Catalog approval can add game builds without recompiling this DLL. Admission must still
-            // identify the actual running game rather than the original compile-time target.
-            return "TCAMP/" + ReleaseMetadata.NetworkRevision + "/" + gameVersion + "/" + moduleId.ToString("D");
+            // identify the actual running game rather than the original compile-time target, and
+            // requires an exact TCAMP version match so older/newer mod versions never mix in a lobby.
+            return "TCAMP/" + ReleaseMetadata.Version + "/" + ReleaseMetadata.NetworkRevision + "/" + gameVersion + "/" + moduleId.ToString("D");
         }
 
         public static bool SupportsGameBuild(string gameVersion, System.Guid moduleId)

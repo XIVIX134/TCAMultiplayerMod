@@ -541,8 +541,11 @@ namespace TCAMultiplayer.Tests
         public void SteamLobbyVersionBadge_HidesWireGuidAndFormatsShortVersionCleanly()
         {
             const string wire = "TCAMP/12/0.18.2.1T/798383962-4275-468c-9e49-6842a482c000";
+            const string versionedWire = "TCAMP/1.0.1-T/12/0.18.2.1T/798383962-4275-468c-9e49-6842a482c000";
             Assert.AreEqual("v" + PluginMetadata.DisplayVersion,
                 UI.MultiplayerMenu.FormatLobbyVersionDisplay(wire, null, matchesLocal: true));
+            Assert.AreEqual("v1.0.1-T",
+                UI.MultiplayerMenu.FormatLobbyVersionDisplay(versionedWire, null, matchesLocal: false));
             Assert.AreEqual("v1.0.0-T",
                 UI.MultiplayerMenu.FormatLobbyVersionDisplay(wire, "1.0.0-T", matchesLocal: false));
             Assert.AreEqual("p12 (0.18.2.1T)",

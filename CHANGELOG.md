@@ -8,12 +8,13 @@ All notable changes to TCAMP are tracked here.
 
 ## v1.0.1-T - 2026-12-02
 
-**Targets Tiny Combat Arena 0.18.2.1T (Steam `testers` branch, build 25143682).** Recommended for all players; existing `1.0.0-T` installs can update automatically.
+**Targets Tiny Combat Arena 0.18.2.1T (Steam `testers` branch, build 25143682).** Every player in the lobby must install this update (`v1.0.0-T` installs will update automatically on launch).
 
 ### Improved
 
 - **High-Ping Dogfight Gunnery:** Added host-side gun lag compensation and faster clock recovery after latency spikes so cannon bursts aimed accurately at maneuvering enemy jets register reliably even at 150–200+ ms ping, with hit sparks and impact effects playing cleanly on close-range hits.
 - **Worldwide & Friends-Only Steam Lobbies:** The Steam Lobby Browser now searches worldwide instead of only nearby regions, lists your Steam friends' active **Friends Only** lobbies, and automatically reconnects directly back to the exact Steam lobby after a Mod Sync restart.
+- **Strict Version Matching:** Lobbies now require an exact TCAMP version match so older and newer mod versions cannot mix in the same session.
 
 ### Fixed
 

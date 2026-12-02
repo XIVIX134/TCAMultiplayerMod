@@ -12,6 +12,7 @@ namespace TCAMultiplayer.Tests
         {
             var original = new Guid(PluginMetadata.SupportedGameModuleId);
             Assert.That(PluginMetadata.NetworkVersionFor(PluginMetadata.SupportedGameVersion, original), Is.EqualTo(PluginMetadata.NetworkVersion));
+            StringAssert.StartsWith("TCAMP/" + PluginMetadata.Version + "/", PluginMetadata.NetworkVersion);
             Assert.That(PluginMetadata.NetworkVersionFor("a newly approved game", original), Is.Not.EqualTo(PluginMetadata.NetworkVersion));
             Assert.That(PluginMetadata.NetworkVersionFor(PluginMetadata.SupportedGameVersion, Guid.NewGuid()), Is.Not.EqualTo(PluginMetadata.NetworkVersion));
         }

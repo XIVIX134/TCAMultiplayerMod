@@ -1162,6 +1162,8 @@ namespace TCAMultiplayer.UI
                 if (matchesLocal)
                     return "v" + PluginMetadata.DisplayVersion;
                 string[] parts = raw.Split('/');
+                if (parts.Length >= 5 && !string.IsNullOrWhiteSpace(parts[1]))
+                    return parts[1].StartsWith("v", StringComparison.OrdinalIgnoreCase) ? parts[1] : "v" + parts[1];
                 if (parts.Length >= 3 && !string.IsNullOrWhiteSpace(parts[1]) && !string.IsNullOrWhiteSpace(parts[2]))
                     return $"p{parts[1]} ({parts[2]})";
                 if (parts.Length >= 2 && !string.IsNullOrWhiteSpace(parts[1]))
