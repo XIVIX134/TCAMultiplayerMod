@@ -239,6 +239,7 @@ namespace TCAMultiplayer.Sync
             player.LoadoutEpoch++;
             actor.Loadout = request.Loadout; actor.LoadoutEpoch = player.LoadoutEpoch;
             actor.BeltOnlyEpoch = request.BeltOnly;
+            if (!request.BeltOnly) actor.StoreReserves = null;
             // Request numbering continues within this life. The input channel
             // seals old-epoch gaps after this accepted rearm; resetting coverage
             // here would strand the first new shot behind all previous numbers.
@@ -428,6 +429,30 @@ namespace TCAMultiplayer.Sync
             return true;
         }
 
+        private Launcher _refillingStation;
+        internal bool ApplyingStoreRefill => _refillingStation != null;
+
+        // Only an already-authorized count increase on a live, empty station can
+        // take this path. The normal reconciliation below trims and verifies it.
+        private void RefillEmptyStations(UniAircraft aircraft, WorldActorState state)
+        {
+            if (_refillingStation != null || aircraft.Stores.LastLoadoutName != state.Loadout) return;
+            foreach (var desired in state.Stores)
+            {
+                if (desired.Count <= 0 || !aircraft.Stores.StationToLaunchers.TryGetValue(desired.Station, out var launcher)
+                    || launcher == null || launcher.GetIsOrphaned() || launcher.LoadedWeaponCount != 0
+                    || launcher.LoadedWeaponName != desired.Type || launcher.StationNumber != desired.Station
+                    || launcher.NumberOfMounts < desired.Count || !ReferenceEquals(LauncherOwner(launcher), aircraft.Target)) continue;
+                var loaded = new List<Store>();
+                _refillingStation = launcher;
+                try { launcher.ReloadLauncher(ref loaded); }
+                finally { _refillingStation = null; }
+                foreach (var store in loaded)
+                    if (store != null) aircraft.Stores.AddStoreToStation(desired.Station, store);
+                launcher.ReloadsLeft = 0;
+            }
+        }
+
         private bool ApplyStores(ulong peer, WorldActorState state, bool newEpoch, View view = null)
         {
             var aircraft = GetPlayerAircraft(peer);
@@ -447,6 +472,7 @@ namespace TCAMultiplayer.Sync
             bool refill = newEpoch && !state.BeltOnlyEpoch && (view == null || view.NativeLoadoutEpoch != state.LoadoutEpoch);
             if (StoresMatch(aircraft, state) && !refill) return true;
             if (view != null) MarkNativeMismatch(view);
+            if (!newEpoch && state.StoreReserves != null) RefillEmptyStations(aircraft, state);
             bool rebuild = refill || !string.Equals(aircraft.Stores.LastLoadoutName, state.Loadout, StringComparison.Ordinal) || state.Stores.Any(wanted =>
             {
                 if (!aircraft.Stores.StationToLaunchers.TryGetValue(wanted.Station, out var launcher)) return true;
@@ -529,6 +555,217 @@ namespace TCAMultiplayer.Sync
                 }
             }
             return RepairWeaponGroups(aircraft) && StoresMatch(aircraft, state);
+        }
+
+        internal bool HostTryInitializeStoreReserves(ulong peer, uint life, uint epoch, Dictionary<string, int> totals)
+        {
+            if (!_session.IsHost || !Active || !TryGetCurrentAircraftRecord(peer, out var record, out var actor)
+                || record.Life != life || actor.LoadoutEpoch != epoch || actor.StoreReserves != null
+                || IsNativeActorRestoring(peer) || totals == null || totals.Count > 64) return false;
+            var definition = GameDataLoadouts.GetByAircraftAndName(record.Archetype, actor.Loadout);
+            if (definition?.Stores == null) return false;
+            // Subtract the starting load, even if the first native release preceded this tick.
+            var loaded = definition.GetStoreCounts();
+            var reserves = new Dictionary<string, int>(StringComparer.Ordinal);
+            foreach (var slot in actor.Stores)
+            {
+                if (string.IsNullOrEmpty(slot.Type)) continue;
+                if (!totals.TryGetValue(slot.Type, out int total) || total < 0 || total > 100000
+                    || !loaded.TryGetValue(slot.Type, out int startingCount) || startingCount < 0) return false;
+                reserves[slot.Type] = Math.Max(0, total - startingCount);
+            }
+            actor.StoreReserves = reserves;
+            byte[] payload = actor.Serialize();
+            if (payload.Length > 16384) return false;
+            World.UpdateOwned(record.Id, payload, _inputs.HostTime, actor);
+            return true;
+        }
+
+        // Called on a private copy. The decrement and the new station count are
+        // published in the same version, only after native readback succeeds.
+        internal static bool TrySpendStoreReserve(WorldActorState actor, string type, int current, ref int target)
+        {
+            if (actor.StoreReserves == null || target <= current) return true;
+            if (!actor.StoreReserves.TryGetValue(type, out int remaining) || remaining <= 0) return false;
+            int granted = Math.Min(target - current, remaining);
+            actor.StoreReserves = new Dictionary<string, int>(actor.StoreReserves, StringComparer.Ordinal)
+                { [type] = remaining - granted };
+            target = current + granted;
+            return true;
+        }
+
+        /// <summary>
+        /// Host-authoritative single-station store refill through TCAMP's unified
+        /// <see cref="ApplyStores"/> + canonical <see cref="WorldActorState"/> pipeline.
+        /// Clamps <paramref name="desiredCount"/> to the active loadout's station capacity,
+        /// preserves fuel, gun ammo, countermeasures, weapon group selection, and every other
+        /// station's current count, and replicates reliably to all clients.
+        /// </summary>
+        internal bool HostTryRefillStation(ulong peerId, int stationNumber, int desiredCount)
+        {
+            if (!Active || !_session.IsHost || peerId == 0 || desiredCount < 0)
+                return false;
+            var player = _session.GetPlayer(peerId);
+            if (player == null || !player.IsAlive || player.IsAwaitingRespawn || player.LifeId == 0)
+                return false;
+            if (IsNativeActorRestoring(peerId))
+                return false;
+            if (!_playerObjects.TryGetValue(peerId, out ulong id) || !World.Objects.TryGetValue(id, out var record)
+                || record.Kind != WorldObjectKind.Aircraft || record.Owner != peerId || record.Life != player.LifeId)
+                return false;
+            var aircraft = GetPlayerAircraft(peerId);
+            if (ReferenceEquals(aircraft, null) || aircraft == null || aircraft.Data == null
+                || aircraft.Stores?.StationToLaunchers == null)
+                return false;
+            if (!aircraft.Stores.StationToLaunchers.TryGetValue(stationNumber, out var launcher)
+                || launcher == null || launcher.GetIsOrphaned())
+                return false;
+
+            string weaponName = launcher.PeekNextWeapon()?.Data?.Name ?? launcher.LoadedWeaponName;
+            if (string.IsNullOrEmpty(weaponName))
+                return false;
+
+            var existing = ReadCachedActor(record);
+            if (existing == null || !existing.Alive || existing.LoadoutEpoch != player.LoadoutEpoch
+                || (peerId == _session.LocalPeerId && LocalLoadoutEditing?.Invoke() == true))
+                return false;
+
+            var definition = GameDataLoadouts.GetByAircraftAndName(aircraft.Data.Name, existing.Loadout);
+            if (definition == null || definition.Stores == null)
+                return false;
+
+            int loadoutMax = 0;
+            for (int i = 0; i < definition.Stores.Length; i++)
+            {
+                if (definition.Stores[i].Station == stationNumber && definition.Stores[i].Name == weaponName)
+                    loadoutMax += definition.Stores[i].Count;
+            }
+            if (launcher.NumberOfMounts > 0 && loadoutMax > launcher.NumberOfMounts)
+                loadoutMax = launcher.NumberOfMounts;
+            if (loadoutMax <= 0)
+                return false;
+
+            int targetCount = Math.Min(desiredCount, loadoutMax);
+            var actor = existing.ShallowClone();
+            CaptureAmmo(peerId, actor);
+            if (actor.Stores == null)
+                return false;
+
+            int slotIndex = -1;
+            for (int i = 0; i < actor.Stores.Length; i++)
+            {
+                if (actor.Stores[i].Station == stationNumber)
+                {
+                    slotIndex = i;
+                    break;
+                }
+            }
+            if (slotIndex < 0)
+                return false;
+            var before = actor.ShallowClone();
+            if (!TrySpendStoreReserve(actor, weaponName, actor.Stores[slotIndex].Count, ref targetCount))
+                return false;
+            if (actor.Stores[slotIndex].Count == targetCount
+                && string.Equals(actor.Stores[slotIndex].Type, weaponName, StringComparison.Ordinal))
+                return true;
+
+            var updatedStores = new WorldStoreSlot[actor.Stores.Length];
+            for (int i = 0; i < actor.Stores.Length; i++)
+            {
+                var s = actor.Stores[i];
+                updatedStores[i] = i == slotIndex
+                    ? new WorldStoreSlot { Station = s.Station, Count = targetCount, Type = weaponName }
+                    : new WorldStoreSlot { Station = s.Station, Count = s.Count, Type = s.Type };
+            }
+            actor.Stores = updatedStores;
+
+            bool applied = false;
+            try
+            {
+                applied = ApplyStores(peerId, actor, newEpoch: false);
+            }
+            catch (Exception ex)
+            {
+                Log.Warning("WORLD-COMBAT", $"HostTryRefillStation failed peer={peerId} station={stationNumber}: {ex.Message}");
+            }
+            if (!applied)
+            {
+                // A native callback can fail after mounting stores. Never capture a
+                // partial increase as a free refill on the following host tick.
+                try
+                {
+                    if (StoresMatch(aircraft, before) || ApplyStores(peerId, before, newEpoch: false)) return false;
+                }
+                catch (Exception ex) { Log.Warning("WORLD-COMBAT", "Could not roll back station: " + ex.Message); }
+                var saved = World.UpdateOwned(id, before.Serialize(), _inputs.HostTime, before);
+                if (peerId == _session.LocalPeerId) RebuildLivingLocalAircraft?.Invoke(saved, aircraft);
+                else _remotes.RemovePeerForLife(peerId, record.Life);
+                return false;
+            }
+
+            CaptureAmmo(peerId, actor);
+            _states.SendRecordReliably(World.UpdateOwned(id, actor.Serialize(), _inputs.HostTime, actor));
+            return true;
+        }
+
+        /// <summary>
+        /// Host-authoritative gun/flare/chaff counter update through TCAMP's unified
+        /// canonical <see cref="WorldActorState"/> pipeline.
+        /// </summary>
+        internal bool HostTrySetAmmo(ulong peerId, int? gunAmmo, int? flares, int? chaff)
+        {
+            if (!Active || !_session.IsHost || peerId == 0)
+                return false;
+            if (!gunAmmo.HasValue && !flares.HasValue && !chaff.HasValue)
+                return false;
+            if ((gunAmmo.HasValue && gunAmmo.Value < 0)
+                || (flares.HasValue && flares.Value < 0)
+                || (chaff.HasValue && chaff.Value < 0))
+                return false;
+
+            var player = _session.GetPlayer(peerId);
+            if (player == null || !player.IsAlive || player.IsAwaitingRespawn || player.LifeId == 0)
+                return false;
+            if (IsNativeActorRestoring(peerId))
+                return false;
+            if (!_playerObjects.TryGetValue(peerId, out ulong id) || !World.Objects.TryGetValue(id, out var record)
+                || record.Kind != WorldObjectKind.Aircraft || record.Owner != peerId || record.Life != player.LifeId)
+                return false;
+            var aircraft = GetPlayerAircraft(peerId);
+            if (ReferenceEquals(aircraft, null) || aircraft == null)
+                return false;
+
+            var existing = ReadCachedActor(record);
+            if (existing == null || !existing.Alive)
+                return false;
+
+            bool mutated = false;
+            if (gunAmmo.HasValue && aircraft.FireControl?.Gun != null)
+            {
+                int clampedGun = Math.Min(gunAmmo.Value, 100000);
+                aircraft.FireControl.Gun.Ammo = clampedGun;
+                mutated = true;
+            }
+            if (aircraft.Countermeasures != null)
+            {
+                if (flares.HasValue)
+                {
+                    FlareAmmo(aircraft.Countermeasures) = Math.Min(flares.Value, 10000);
+                    mutated = true;
+                }
+                if (chaff.HasValue)
+                {
+                    ChaffAmmo(aircraft.Countermeasures) = Math.Min(chaff.Value, 10000);
+                    mutated = true;
+                }
+            }
+            if (!mutated)
+                return false;
+
+            var actor = existing.ShallowClone();
+            CaptureAmmo(peerId, actor);
+            _states.SendRecordReliably(World.UpdateOwned(id, actor.Serialize(), _inputs.HostTime, actor));
+            return true;
         }
     }
 }

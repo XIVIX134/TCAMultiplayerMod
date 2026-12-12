@@ -10,17 +10,25 @@ Combat Arena, Unity, BepInEx, Harmony, or other third-party/game assemblies.
 
 ## Current Status
 
-Current development build: **1.0.2-T**
+Current development build: **1.1.0-T**
 
 This build targets **Tiny Combat Arena 0.18.2.1T**, Steam's `testers` branch,
 **build 25143682**. Startup verifies the actual game files before multiplayer
 patches load. Unsupported builds can still check for a compatible update.
-Install the new build on every peer: network identity
-`TCAMP/12/<game version>/<game module ID>` requires this updated build on every peer.
+The host and all players must use the same TCAMP build. This release uses
+network revision `14`.
 Dogfight (Free-for-All & Team), Campaign Co-op, and SA-2 radar/launcher/missile
 synchronization are supported.
 
-Key features in **1.0.0-T**:
+### New in 1.1.0-T
+
+- **Mod Sync** adapts downloads to each connection and shows download speed
+  and estimated time remaining. See the [transfer measurements](docs/transfer-and-api-validation.md).
+- **[Modding API 2](docs/modding-api.md)** lets plugin authors add lobby
+  settings, custom rules and shared objectives. The [Flight Goals example](examples/FlightGoals/FlightGoals.cs)
+  shows how to award a Campaign bonus through the scoreboard.
+
+### Multiplayer features
 
 - **Unified Host-Authoritative World Sync:** Shared object identities, host-owned
   combat outcomes, damage, countermeasures, ammunition, and automatic repair of
@@ -51,10 +59,9 @@ numbers. Downloads are verified and applied after exit with a compatible backup.
 The independent startup path remains available if gameplay cannot initialize.
 BepInEx uses numeric loader version `1.0.0`.
 
-The new catalog and release assets still need publication. Until then, the
-default update check reports the catalog unavailable and leaves installed files
-alone. Existing `0.4.2-preview` users need one manual upgrade because that old
-build has automatic updates disabled. See [versioning, updater operation and
+TCAMP `1.0.0-T` and later check for compatible updates on launch by default.
+Players on `0.4.2-preview` need to [install the testers build manually](https://github.com/XIVIX134/TCAMultiplayerMod/releases/tag/v1.1.0-T)
+once because that preview has automatic updates disabled. See [versioning, updater operation and
 release migration](docs/versioning-and-updater.md).
 
 Mod Sync now prepares separate lobby setups, keeps verified game-mod content

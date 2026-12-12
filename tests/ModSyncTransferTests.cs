@@ -6,6 +6,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using BepInEx.Logging;
 using NUnit.Framework;
+using TCAMultiplayer.Api;
 using TCAMultiplayer.Compatibility;
 using TCAMultiplayer.Core;
 using TCAMultiplayer.Protocol;
@@ -77,6 +78,53 @@ namespace TCAMP.Tests
             _client.RequestSyncFromHost(); PumpUntil(() => _client.PreparedProfile != null);
         }
 
+        [Test] public void WindowGrowsWithAcknowledgementsAndContractsWhenLatencyOrStallsRise()
+        {
+            var window = new ModTransferWindow();
+            window.Observe(0, 50, 0);
+            window.EndFrame(196);
+            window.Observe(10, 55, .1f);
+            int fast = window.DatagramLimit;
+            Assert.Greater(fast, 196);
+            window.EndFrame(300);
+            window.Observe(290, 150, .2f);
+            Assert.AreEqual(fast / 2, window.DatagramLimit);
+            window.EndFrame(290);
+            window.Observe(290, 50, 1f);
+            Assert.Less(window.DatagramLimit, fast / 2);
+            Assert.Less(ModTransferWindow.RequestCount(true, 300000, 50),
+                ModTransferWindow.RequestCount(true, 50000000, 50));
+            Assert.Less(ModTransferWindow.RequestCount(false, 50000000, 500), 32);
+        }
+
+        [Test] public void ProgressIsMainThreadDeliveredAndTracksVerifiedWorkIncludingCacheHits()
+        {
+            TcampApi.ResetForTests();
+            try
+            {
+                var events = new List<ModTransferProgress>();
+                TcampApi.OnModTransferChanged += _ => throw new InvalidOperationException("subscriber");
+                TcampApi.OnModTransferChanged += events.Add;
+                TcampApi.BindSession(_clientSession, _clientConnection, null, null, null, modSync: _client);
+                _extraTick = TcampApi.Tick;
+                Prepare();
+                Assert.AreEqual(ModTransferStage.Checking, events.First().Stage);
+                Assert.IsTrue(events.Any(p => p.Stage == ModTransferStage.Downloading));
+                Assert.AreEqual(ModTransferStage.Verifying, events[events.Count - 2].Stage);
+                var final = events.Last();
+                Assert.AreEqual(ModTransferStage.Prepared, final.Stage);
+                Assert.AreEqual(_hostProfile.TotalBytes, final.CompletedBytes);
+                Assert.AreEqual(_hostProfile.TotalBytes, final.TotalBytes);
+                Assert.Greater(final.EncodedBytes, 0);
+                Assert.LessOrEqual(final.EncodedBytes, final.TotalBytes);
+                Assert.IsNull(final.SecondsRemaining);
+                Assert.AreEqual(2, new ModTransferProgress(ModTransferStage.Downloading, 100, 300, 90, 100).SecondsRemaining);
+                TcampApi.UnbindSession();
+                Assert.AreEqual(ModTransferStage.Idle, TcampApi.ModTransfer.Stage);
+            }
+            finally { _extraTick = null; TcampApi.ResetForTests(); }
+        }
+
         [Test] public void ApprovedTransferPreparesOnlyManagedFilesAndDoesNotMarkDownloadedContentReady()
         {
             Prepare(); Assert.IsTrue(_clientStore.VerifyProfile(_hostProfile, CancellationToken.None));
@@ -90,6 +138,8 @@ namespace TCAMP.Tests
             Prepare(); Stop(); ModManifestCollector.RestartRequired = false;
             _clientStore = new ModContentStore(_clientStore.Root); Start(); Prepare();
             Assert.AreEqual(0, _host.ContentBytesSent); Assert.AreEqual(0, _client.ContentBytesReceived);
+            Assert.AreEqual(0, _client.Progress.EncodedBytes);
+            Assert.AreEqual(0, _client.Progress.TotalBytes);
             Stop(); ModManifestCollector.RestartRequired = false; _clientProfile = _hostProfile; Start();
             PumpUntil(() => _clientSession.GetLocalPlayer().IsModsVerified);
             Assert.AreEqual(0, _host.ContentBytesSent); Assert.IsNull(_client.PreparedProfile);
@@ -104,8 +154,35 @@ namespace TCAMP.Tests
         {
             PumpUntil(() => _client.CurrentReview?.CanSync == true); _client.RequestSyncFromHost();
             PumpUntil(() => _client.ContentBytesReceived >= ModProfileManifest.ChunkBytes * 2);
-            _client.CancelSync(); Stop(); ModManifestCollector.RestartRequired = false;
+            _client.CancelSync();
+            Assert.AreEqual(ModTransferStage.Cancelled, _client.Progress.Stage);
+            Stop(); ModManifestCollector.RestartRequired = false;
             Thread.Sleep(30); Start(); Prepare(); Assert.Less(_host.ContentBytesSent, _hostProfile.TotalBytes);
+        }
+        [Test] public void DelayedBeginsCannotReviveCancelledOrReplaceCurrentBatchedTransfer()
+        {
+            var begins = new List<byte[]>();
+            int longestBatch = 0;
+            _hostConnection.Router.Register(PacketType.ModSyncRequest, (_, data) =>
+            {
+                var message = ModSyncProtocol.Decode(data);
+                if (message.Kind == "begin") begins.Add(data);
+                if (message.Kind == "range") longestBatch = Math.Max(longestBatch, message.Count);
+            });
+            PumpUntil(() => _client.CurrentReview?.CanSync == true);
+            _client.RequestSyncFromHost();
+            PumpUntil(() => begins.Count > 0);
+            _client.CancelSync();
+            PumpUntil(() => !_hostSession.GetPlayer(2).IsModSyncing);
+            var stale = begins[0];
+            _hostConnection.Router.Route(2, stale);
+            Assert.IsFalse(_hostSession.GetPlayer(2).IsModSyncing);
+            _client.RequestSyncFromHost();
+            PumpUntil(() => _hostSession.GetPlayer(2).IsModSyncing);
+            _hostConnection.Router.Route(2, stale);
+            PumpUntil(() => _client.PreparedProfile != null);
+            Assert.Greater(longestBatch, 1);
+            Assert.AreEqual(_hostProfile.TotalBytes, _host.ContentBytesSent);
         }
         [Test] public void LossDuplicationAndReorderingUseTheExistingReliableTransport()
         {

@@ -11,6 +11,13 @@ in a `finally` block. Before cleanup after an interrupted restart, reconcile the
 recorded PID with the exact isolated executable and launch time. Do not stop a
 process from the ordinary game installation.
 
+`mod_api_scenario.py` uses two headless peers with `-HoldAircraft` and matching
+empty profiles from `prepare_mod_profiles.ps1 -EmptyAll`. Run it with the probe run
+directory as its argument. It checks a typed host value, a client message scoped to
+the current loadout, host-only damage, same-life HP repair, a single reserve spend,
+matching API snapshots and native counts on both peers, and refusal of a second spend.
+It uses only the public API for these changes. Restore the run in a finally block.
+
 Archive personal Mods and ModLoadOrder hashes before these tests and compare them
 afterwards. Only remove cache directories proven absent before the task. Native
 game startup can create shared default settings; compare the shared-storage

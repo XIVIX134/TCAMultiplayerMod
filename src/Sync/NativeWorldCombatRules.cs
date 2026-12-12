@@ -46,7 +46,7 @@ namespace TCAMultiplayer.Sync
 
         private bool AllowAutomaticReload(Launcher launcher)
         {
-            if (!Active) return true;
+            if (!Active || (launcher != null && ReferenceEquals(launcher, _refillingStation))) return true;
             var target = LauncherOwner(launcher);
             return target == null || !IsPlayerAircraft(target.GetComponentInParent<UniAircraft>());
         }

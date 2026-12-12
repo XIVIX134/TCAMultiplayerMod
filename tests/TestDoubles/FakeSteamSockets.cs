@@ -16,16 +16,28 @@ namespace TCAMultiplayer.Tests.TestDoubles
         {
             internal Lobby Lobby;
             internal ulong Owner;
+            internal ulong Host;
             internal int Capacity;
             internal string Version = "";
             internal bool FriendsOnly;
             internal readonly HashSet<ulong> Members = new HashSet<ulong>();
+        }
+        private sealed class PacedMessage
+        {
+            internal long DeliverAtMs;
+            internal byte[] Data;
         }
         private sealed class Link
         {
             internal FakeSteamSockets Local, Remote;
             internal uint Other;
             internal bool Connected, Closed;
+            internal readonly Queue<byte[]> PendingSend = new Queue<byte[]>();
+            internal readonly Queue<PacedMessage> InFlight = new Queue<PacedMessage>();
+            internal long LastPaceMs;
+            internal double TokenBytes;
+            internal int PendingBytes;
+            internal int InFlightBytes;
         }
         internal long Now;
         private uint _nextConnection = 1;
@@ -41,7 +53,7 @@ namespace TCAMultiplayer.Tests.TestDoubles
             object boxed = default(Lobby);
             typeof(Lobby).GetProperty("Id").SetValue(boxed, (SteamId)_nextLobby++, null);
             var lobby = (Lobby)boxed;
-            var room = new Room { Lobby = lobby, Owner = owner, Capacity = capacity };
+            var room = new Room { Lobby = lobby, Owner = owner, Host = owner, Capacity = capacity };
             room.Members.Add(owner); Rooms.Add(lobby.Id.Value, room); return lobby;
         }
         internal uint Connect(FakeSteamSockets client, ulong host)
@@ -62,12 +74,90 @@ namespace TCAMultiplayer.Tests.TestDoubles
             link.Remote.Enqueue(SteamSocketEventKind.Connected, link.Other, link.Local.AccountId);
             return true;
         }
-        internal bool Send(uint connection, byte[] data)
+        internal bool Send(uint connection, byte[] data, bool reliable = true)
         {
             if (!_links.TryGetValue(connection, out var link) || !link.Connected || link.Closed || link.Local.FailSend) return false;
+            if (link.Local.PacedBytesPerSec > 0)
+            {
+                int totalQueued = link.PendingBytes + link.InFlightBytes;
+                if (link.Local.SendBufferCapBytes > 0 && totalQueued + data.Length > link.Local.SendBufferCapBytes)
+                {
+                    link.Local.LimitExceededDrops++;
+                    return false;
+                }
+                if (link.PendingSend.Count == 0 && link.LastPaceMs < Now)
+                {
+                    link.LastPaceMs = Now;
+                    link.TokenBytes = Math.Min(link.TokenBytes, data.Length);
+                }
+                link.PendingSend.Enqueue((byte[])data.Clone());
+                link.PendingBytes += data.Length;
+                int peak = link.PendingBytes + link.InFlightBytes;
+                if (peak > link.Local.PeakPendingReliableBytes)
+                    link.Local.PeakPendingReliableBytes = peak;
+                return true;
+            }
             link.Remote.Events.Enqueue(new SteamSocketEvent { Kind = SteamSocketEventKind.Data,
                 Connection = link.Other, SteamId = link.Local.AccountId, Data = (byte[])data.Clone() });
             return true;
+        }
+        internal void FlushPaced()
+        {
+            foreach (var entry in _links)
+            {
+                var link = entry.Value;
+                if (link.Closed)
+                {
+                    link.PendingSend.Clear();
+                    link.InFlight.Clear();
+                    link.PendingBytes = 0;
+                    link.InFlightBytes = 0;
+                    continue;
+                }
+                if (link.Local.PacedBytesPerSec > 0)
+                {
+                    long dt = Math.Max(0, Now - link.LastPaceMs);
+                    link.LastPaceMs = Now;
+                    int rate = link.Local.ConnectionRates.TryGetValue(entry.Key, out var tuned) ? tuned : link.Local.LastUpdatedSendRate;
+                    int effectiveRate = link.Local.RespectSendRateCap && rate > 0
+                        ? Math.Min(link.Local.PacedBytesPerSec, rate)
+                        : link.Local.PacedBytesPerSec;
+                    // Idle time is not upload credit. Pump runs before Send on each frame.
+                    if (dt > 0 && link.PendingSend.Count != 0)
+                        link.TokenBytes = Math.Min(effectiveRate * 0.25 + 65536.0, link.TokenBytes + effectiveRate * (dt / 1000.0));
+                    while (link.PendingSend.Count > 0)
+                    {
+                        var next = link.PendingSend.Peek();
+                        if (link.TokenBytes < next.Length) break;
+                        link.TokenBytes -= next.Length;
+                        link.PendingSend.Dequeue();
+                        link.PendingBytes = Math.Max(0, link.PendingBytes - next.Length);
+                        link.InFlight.Enqueue(new PacedMessage { DeliverAtMs = Now + link.Local.OneWayLatencyMs, Data = next });
+                        link.InFlightBytes += next.Length;
+                    }
+                    if (link.PendingSend.Count == 0) link.TokenBytes = 0;
+                }
+                while (link.InFlight.Count > 0 && link.InFlight.Peek().DeliverAtMs <= Now)
+                {
+                    var msg = link.InFlight.Dequeue();
+                    link.InFlightBytes = Math.Max(0, link.InFlightBytes - msg.Data.Length);
+                    link.Remote.Events.Enqueue(new SteamSocketEvent { Kind = SteamSocketEventKind.Data,
+                        Connection = link.Other, SteamId = link.Local.AccountId, Data = msg.Data });
+                }
+            }
+        }
+        internal ConnectionStatus? Status(uint connection)
+        {
+            if (!_links.TryGetValue(connection, out var link) || link.Closed) return null;
+            if (link.Local.PacedBytesPerSec <= 0) return null;
+            object boxed = default(ConnectionStatus);
+            var type = typeof(ConnectionStatus);
+            type.GetField("cbPendingReliable", BindingFlags.Instance | BindingFlags.NonPublic)?.SetValue(boxed, link.PendingBytes);
+            type.GetField("cbSentUnackedReliable", BindingFlags.Instance | BindingFlags.NonPublic)?.SetValue(boxed, link.InFlightBytes);
+            type.GetField("ping", BindingFlags.Instance | BindingFlags.NonPublic)?.SetValue(boxed, link.Local.OneWayLatencyMs * 2);
+            type.GetField("connectionQualityLocal", BindingFlags.Instance | BindingFlags.NonPublic)?.SetValue(boxed, link.Local.ReportedQualityLocal);
+            type.GetField("connectionQualityRemote", BindingFlags.Instance | BindingFlags.NonPublic)?.SetValue(boxed, link.Local.ReportedQualityRemote);
+            return (ConnectionStatus)boxed;
         }
         internal void Close(uint connection)
         {
@@ -99,8 +189,11 @@ namespace TCAMultiplayer.Tests.TestDoubles
         internal TaskCompletionSource<RoomEnter> DelayedJoin;
         internal Task<RoomEnter> ActiveJoin;
         internal int ConnectCalls, JoinCalls, FindLobbyCalls, FindLobbyByIdCalls, ConnectFailures, ListenCalls, StopCalls, IdentityReads, UnavailableIdentityReads;
+        internal int PacedBytesPerSec, OneWayLatencyMs, SendBufferCapBytes, LimitExceededDrops, PeakPendingReliableBytes, LastUpdatedSendRate;
+        internal bool RespectSendRateCap;
+        internal float ReportedQualityLocal = -1f, ReportedQualityRemote = -1f;
         internal uint LatestConnection;
-        internal bool FailSend, FailPublish, HideRemoteMembership, FailListen, LoseReadyOnListenFailure, ThrowIdentityWhileReady;
+        internal bool FailSend, FailPublish, HideRemoteMembership, HideOwnerBeforeJoin, ForceZeroOwner, FailListen, LoseReadyOnListenFailure, ThrowIdentityWhileReady;
         internal bool Ready = true;
         // Remote callback metadata does not call the local Steam API.
         internal ulong AccountId => _id;
@@ -131,12 +224,12 @@ namespace TCAMultiplayer.Tests.TestDoubles
         }
         internal override bool Accept(uint connection) => _hub.Accept(connection);
         internal override bool Send(uint connection, byte[] data, bool reliable)
-        { Sent.Add((byte[])data.Clone()); ReliableSends.Add(reliable); return _hub.Send(connection, data); }
+        { Sent.Add((byte[])data.Clone()); ReliableSends.Add(reliable); return _hub.Send(connection, data, reliable); }
         internal override void Close(uint connection, string reason) { Closed.Add(connection); _hub.Close(connection); }
-        internal override void Pump() { }
+        internal override void Pump() { _hub.FlushPaced(); }
         internal override bool TryRead(out SteamSocketEvent message)
         { message = Events.Count == 0 ? null : Events.Dequeue(); return message != null; }
-        internal override ConnectionStatus? Status(uint connection) => null;
+        internal override ConnectionStatus? Status(uint connection) => _hub.Status(connection);
         internal override void Stop() { StopCalls++; if (Ready) _hub.Stop(this); else Events.Clear(); }
         internal override Task<Lobby?> CreateLobby(int capacity) => DelayedCreate?.Task ?? Task.FromResult<Lobby?>(_hub.NewLobby(_id, capacity));
         internal override Task<Lobby?> FindLobby(ulong host)
@@ -163,7 +256,8 @@ namespace TCAMultiplayer.Tests.TestDoubles
         internal override SteamLobbyDetails Describe(Lobby lobby)
         {
             var room = _hub.Rooms[lobby.Id.Value];
-            return new SteamLobbyDetails { Owner = room.Owner, Host = room.Owner, Version = room.Version,
+            ulong owner = ForceZeroOwner || (HideOwnerBeforeJoin && !room.Members.Contains(_id)) ? 0UL : room.Owner;
+            return new SteamLobbyDetails { Owner = owner, Host = room.Host, Version = room.Version,
                 Capacity = room.Capacity, Members = room.Members.Count };
         }
         internal override bool HasMember(Lobby lobby, ulong peer)
@@ -176,6 +270,9 @@ namespace TCAMultiplayer.Tests.TestDoubles
             room.FriendsOnly = friendsOnly;
         }
         internal override void UpdateMap(Lobby lobby, string map) { }
+        internal readonly Dictionary<uint, int> ConnectionRates = new Dictionary<uint, int>();
+        internal override void UpdateSendRate(uint connection, int bytesPerSec, bool initialize = false)
+        { ConnectionRates[connection] = LastUpdatedSendRate = bytesPerSec; }
         internal override void UpdateCapacity(Lobby lobby, int members)
         { _hub.Rooms[lobby.Id.Value].Capacity = Math.Max(1, members); }
         internal void Enqueue(SteamSocketEventKind kind, uint connection, ulong peer, NetConnectionEnd reason = NetConnectionEnd.Invalid)

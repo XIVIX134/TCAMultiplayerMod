@@ -21,7 +21,9 @@ namespace TCAMultiplayer.Game
         private const string Tag = "SPAWN";
 
         private readonly FloatingOriginService _originService;
-        private readonly Dictionary<ulong, UniAircraft> _spawnedAircraft = new Dictionary<ulong, UniAircraft>();
+        // The roster can already be on the next life when the old replica is removed.
+        private readonly Dictionary<ulong, (UniAircraft Aircraft, Api.TcampAircraftSpawnContext Context)> _spawnedAircraft =
+            new Dictionary<ulong, (UniAircraft, Api.TcampAircraftSpawnContext)>();
         private readonly Dictionary<uint, UniAircraft> _campaignAircraft = new Dictionary<uint, UniAircraft>();
         private readonly Dictionary<uint, GameObject> _campaignAircraftRoots = new Dictionary<uint, GameObject>();
         private Func<ulong, bool> _isFriendlyPeer;
@@ -40,6 +42,8 @@ namespace TCAMultiplayer.Game
             get => _isFriendlyPeer;
             set => _isFriendlyPeer = value;
         }
+
+        internal Func<ulong, uint> GetPeerLifeId { get; set; }
 
         private void EnsureFactions()
         {
@@ -113,22 +117,37 @@ namespace TCAMultiplayer.Game
             DestroyAircraft(peerId);
 
             // Try requested type
-            UniAircraft aircraft = TrySpawn(aircraftType, peerId, localPosition, rotation);
-
-            if (aircraft == null)
+            var spawnContext = new Api.TcampAircraftSpawnContext(
+                peerId,
+                aircraftType,
+                isLocal: false,
+                isSameLifeRebuild: false,
+                lifeId: GetPeerLifeId?.Invoke(peerId) ?? 0u);
+            UniAircraft aircraft = null;
+            Api.TcampApi.NotifyBeforePlayerAircraftSpawn(spawnContext);
+            try
             {
-                Log.Error(Tag, $"Cannot spawn required aircraft '{aircraftType}' for peer {peerId}; check matching game/mod content");
-                return null;
+                aircraft = TrySpawn(aircraftType, peerId, localPosition, rotation);
+
+                if (aircraft == null)
+                {
+                    Log.Error(Tag, $"Cannot spawn required aircraft '{aircraftType}' for peer {peerId}; check matching game/mod content");
+                    return null;
+                }
+
+                // Configure for remote control (kinematic, enemy, no AI)
+                ConfigureForRemoteControl(peerId, aircraft);
+
+                // Track
+                _spawnedAircraft[peerId] = (aircraft, spawnContext);
+
+                Log.Info(Tag, $"Spawned remote aircraft '{aircraft.name}' for peer {peerId}");
+                return aircraft;
             }
-
-            // Configure for remote control (kinematic, enemy, no AI)
-            ConfigureForRemoteControl(peerId, aircraft);
-
-            // Track
-            _spawnedAircraft[peerId] = aircraft;
-
-            Log.Info(Tag, $"Spawned remote aircraft '{aircraft.name}' for peer {peerId}");
-            return aircraft;
+            finally
+            {
+                Api.TcampApi.NotifyAfterPlayerAircraftSpawn(spawnContext, aircraft);
+            }
         }
 
         /// <summary>
@@ -174,8 +193,8 @@ namespace TCAMultiplayer.Game
         /// </summary>
         public void ApplyLoadout(ulong peerId, string loadoutName)
         {
-            if (!_spawnedAircraft.TryGetValue(peerId, out var aircraft)
-                || aircraft == null) return;
+            var aircraft = GetAircraft(peerId);
+            if (aircraft == null) return;
 
             try
             {
@@ -212,17 +231,16 @@ namespace TCAMultiplayer.Game
         /// <summary>Destroy a specific peer's aircraft.</summary>
         public void DestroyAircraft(ulong peerId)
         {
-            if (_spawnedAircraft.TryGetValue(peerId, out var aircraft))
-            {
-                if (aircraft != null)
-                {
-                    VehicleWeaponPresentation.DeactivateRadar(aircraft.Radar);
-                    if (aircraft.gameObject != null)
-                        UnityEngine.Object.Destroy(aircraft.gameObject);
-                }
-                _spawnedAircraft.Remove(peerId);
-                Log.Info(Tag, $"Destroyed aircraft for peer {peerId}");
-            }
+            if (!_spawnedAircraft.TryGetValue(peerId, out var entry)) return;
+            _spawnedAircraft.Remove(peerId);
+            var aircraft = entry.Aircraft;
+            if (aircraft == null) return;
+            Api.TcampApi.NotifyPlayerAircraftDespawning(entry.Context, aircraft);
+            if (aircraft == null) return;
+            VehicleWeaponPresentation.DeactivateRadar(aircraft.Radar);
+            if (aircraft.gameObject != null)
+                UnityEngine.Object.Destroy(aircraft.gameObject);
+            Log.Info(Tag, $"Destroyed aircraft for peer {peerId}");
         }
 
         public void DestroyCampaignAircraft(uint entityId)
@@ -248,8 +266,7 @@ namespace TCAMultiplayer.Game
         /// <summary>Get a peer's spawned aircraft, or null.</summary>
         public UniAircraft GetAircraft(ulong peerId)
         {
-            _spawnedAircraft.TryGetValue(peerId, out var aircraft);
-            return aircraft;
+            return _spawnedAircraft.TryGetValue(peerId, out var entry) ? entry.Aircraft : null;
         }
 
         public UniAircraft GetCampaignAircraft(uint entityId)
@@ -263,16 +280,8 @@ namespace TCAMultiplayer.Game
 
         public void Dispose()
         {
-            foreach (var kvp in _spawnedAircraft)
-            {
-                if (kvp.Value != null)
-                {
-                    VehicleWeaponPresentation.DeactivateRadar(kvp.Value.Radar);
-                    if (kvp.Value.gameObject != null)
-                        UnityEngine.Object.Destroy(kvp.Value.gameObject);
-                }
-            }
-            _spawnedAircraft.Clear();
+            foreach (var peerId in new List<ulong>(_spawnedAircraft.Keys))
+                DestroyAircraft(peerId);
             foreach (var kvp in _campaignAircraft)
             {
                 if (kvp.Value != null)

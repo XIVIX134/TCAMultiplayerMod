@@ -105,6 +105,38 @@ namespace TCAMultiplayer.Transport
     }
 
     /// <summary>
+    /// Optional capability for transports that provide native reliable framing
+    /// (e.g., SteamNetworkingSockets). Allows ReliabilityLayer to send reliable
+    /// payloads directly through the transport's reliable lane without fragmenting
+    /// them into tiny unreliable datagrams or triggering TCP-over-TCP retransmit storms.
+    /// </summary>
+    internal interface IReliableFrameTransport
+    {
+        int MaxReliableFrameBytes { get; }
+        /// <summary>
+        /// Monotonic per-peer connection generation (0 while disconnected/recovering).
+        /// Increments when the underlying reliable stream is replaced so ReliabilityLayer
+        /// knows previously queued messages must be retransmitted on the new stream.
+        /// </summary>
+        ulong GetReliableConnectionEpoch(ulong peerId);
+        /// <summary>
+        /// Bytes currently queued unsent in the native transport's reliable send buffer
+        /// for this peer (used for backpressure during bulk transfers).
+        /// </summary>
+        int GetPendingReliableBytes(ulong peerId);
+        /// <summary>
+        /// Recommended reliable send-buffer ceiling (bytes) scaled to the transport's
+        /// current pacing rate so slow uplinks avoid bloat while fast links stay full.
+        /// </summary>
+        int ReliableBufferBytes(ulong peerId);
+        /// <summary>
+        /// Attempts to hand a reliable frame to the native transport. Returns false if the
+        /// connection is unavailable or the native send buffer rejected the frame.
+        /// </summary>
+        bool TrySendReliableFrame(ulong peerId, byte[] data);
+    }
+
+    /// <summary>
     /// Optional transport capability: send a payload that lives inside a larger
     /// buffer without first copying it into an exact-size array.
     ///

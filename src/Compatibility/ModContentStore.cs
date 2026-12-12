@@ -13,11 +13,63 @@ namespace TCAMultiplayer.Compatibility
         public string Root { get; }
         public long LimitBytes { get; }
         private readonly object _gate = new object();
+        private long? _trackedSizeBytes;
+        private int _transferBatchDepth;
+        private readonly Dictionary<string, ActivePartial> _activePartials = new Dictionary<string, ActivePartial>(StringComparer.Ordinal);
         internal Func<long> FreeSpace;
+        private sealed class ActivePartial : IDisposable
+        {
+            internal string Key, PartialPath, BitmapPath;
+            internal FileStream PartialStream, BitmapStream;
+            internal byte[] Bits;
+            internal int RemainingChunks;
+            public void Dispose()
+            {
+                try { PartialStream?.Dispose(); } catch { }
+                try { BitmapStream?.Dispose(); } catch { }
+                PartialStream = null;
+                BitmapStream = null;
+            }
+        }
+        internal void BeginTransferBatch()
+        {
+            lock (_gate)
+            {
+                if (_transferBatchDepth++ == 0) _trackedSizeBytes = null;
+            }
+        }
+        internal void EndTransferBatch()
+        {
+            lock (_gate)
+            {
+                if (_transferBatchDepth > 0) _transferBatchDepth--;
+                if (_transferBatchDepth == 0)
+                {
+                    CloseAllActivePartials();
+                    _trackedSizeBytes = null;
+                }
+            }
+        }
+        private void CloseAllActivePartials()
+        {
+            if (_activePartials.Count == 0) return;
+            foreach (var active in _activePartials.Values) active.Dispose();
+            _activePartials.Clear();
+        }
+        private void CloseActivePartial(string sha256)
+        {
+            if (_activePartials.TryGetValue(sha256, out var active))
+            {
+                active.Dispose();
+                _activePartials.Remove(sha256);
+            }
+        }
         public ModContentStore(string root, long limitBytes = 8L * 1024 * 1024 * 1024)
         {
             Root = Path.GetFullPath(root); LimitBytes = limitBytes;
-            Directory.CreateDirectory(Root); ModStoragePaths.RejectLinks(Root, Root);
+            Directory.CreateDirectory(Root);
+            ModStoragePaths.RejectLinks(Root, Root);
+            Directory.CreateDirectory(ModStoragePaths.Within(Root, "partial"));
             FreeSpace = () => new DriveInfo(Path.GetPathRoot(Root)).AvailableFreeSpace;
         }
         public string BlobPath(string hash) { CheckHash(hash); return ModStoragePaths.Within(Root, "content/" + hash); }
@@ -28,7 +80,14 @@ namespace TCAMultiplayer.Compatibility
         private void NeedSpace(long bytes, CancellationToken token)
         {
             token.ThrowIfCancellationRequested();
-            if (bytes < 0 || bytes > LimitBytes || SizeBytes(token) > LimitBytes - bytes) throw new IOException("Mod cache limit reached. Clear unused lobby mods or increase the cache limit.");
+            if (bytes < 0 || bytes > LimitBytes) throw new IOException("Mod cache limit reached. Clear unused lobby mods or increase the cache limit.");
+            long current = _trackedSizeBytes ?? (_trackedSizeBytes = SizeBytes(token)).Value;
+            if (current > LimitBytes - bytes)
+            {
+                current = SizeBytes(token);
+                _trackedSizeBytes = current;
+                if (current > LimitBytes - bytes) throw new IOException("Mod cache limit reached. Clear unused lobby mods or increase the cache limit.");
+            }
             if (FreeSpace() < bytes + 16L * 1024 * 1024) throw new IOException("Not enough free disk space for lobby mods.");
         }
 
@@ -58,10 +117,10 @@ namespace TCAMultiplayer.Compatibility
                         using (var output = new FileStream(temporary, FileMode.Create, FileAccess.Write, FileShare.None))
                         {
                             while ((count = input.Read(buffer, 0, buffer.Length)) > 0) { token.ThrowIfCancellationRequested(); output.Write(buffer, 0, count); }
-                            output.Flush(true);
                         }
                         if (ModProfileManifest.HashFile(temporary) != file.Sha256) throw new IOException("Mod changed while copying: " + relative);
                         Replace(temporary, blob);
+                        if (_trackedSizeBytes.HasValue) _trackedSizeBytes += file.Size;
                     }
                     finally { if (File.Exists(temporary)) File.Delete(temporary); }
                 }
@@ -77,7 +136,11 @@ namespace TCAMultiplayer.Compatibility
         public void SaveManifest(ModProfileManifest profile)
         {
             profile.Validate(profile.Game);
-            lock (_gate) ModStoragePaths.WriteAtomic(ModStoragePaths.Within(Root, "plans/" + profile.Hash + ".json"), profile.Serialize());
+            lock (_gate)
+            {
+                ModStoragePaths.WriteAtomic(ModStoragePaths.Within(Root, "plans/" + profile.Hash + ".json"), profile.Serialize());
+                _trackedSizeBytes = null;
+            }
         }
         public ModProfileManifest ReadProfile(string hash, string game)
         {
@@ -91,6 +154,7 @@ namespace TCAMultiplayer.Compatibility
             profile.Validate(profile.Game);
             lock (_gate)
             {
+                CloseAllActivePartials();
                 string final = ProfileRoot(profile.Hash);
                 foreach (var mod in profile.Mods)
                 {
@@ -104,25 +168,28 @@ namespace TCAMultiplayer.Compatibility
                 }
                 if (Directory.Exists(final) && VerifyProfile(profile, token)) return final;
                 if (Directory.Exists(final)) throw new InvalidDataException("Prepared lobby files were changed. Clear that unused profile before rebuilding it.");
+                _trackedSizeBytes = null;
                 NeedSpace(profile.TotalBytes, token);
                 string staging = ModStoragePaths.Within(Root, "preparing/" + profile.Hash + "-" + Guid.NewGuid().ToString("N"));
                 Directory.CreateDirectory(staging);
                 try
                 {
                     Directory.CreateDirectory(Path.Combine(staging, "mods"));
+                    var copyBuffer = new byte[128 * 1024];
                     for (int i = 0; i < profile.Mods.Count; i++)
                         foreach (var file in profile.Mods[i].Files)
                         {
                             token.ThrowIfCancellationRequested();
-                            if (!Verified(file)) throw new InvalidDataException("Cached file failed verification: " + file.Path);
                             string target = ModStoragePaths.Within(staging, "mods/" + i.ToString("D4") + "/" + file.Path);
-                            Directory.CreateDirectory(Path.GetDirectoryName(target)); File.Copy(BlobPath(file.Sha256), target);
+                            Directory.CreateDirectory(Path.GetDirectoryName(target));
+                            CopyAndVerifyBlob(file, target, copyBuffer, token);
                         }
                     var loadOrder = new { Mods = profile.Mods.Select(m => new { Name = m.Name, IsEnabled = true }).ToArray() };
                     ModStoragePaths.WriteAtomic(Path.Combine(staging, "ModLoadOrder.json"), Encoding.UTF8.GetBytes(Newtonsoft.Json.JsonConvert.SerializeObject(loadOrder)));
                     ModStoragePaths.WriteAtomic(Path.Combine(staging, "manifest.json"), profile.Serialize());
                     token.ThrowIfCancellationRequested();
                     Directory.CreateDirectory(Path.GetDirectoryName(final)); Directory.Move(staging, final);
+                    _trackedSizeBytes = null;
                     return final;
                 }
                 finally { if (Directory.Exists(staging)) DeleteOwnedDirectory(staging); }
@@ -147,6 +214,7 @@ namespace TCAMultiplayer.Compatibility
         {
             lock (_gate)
             {
+                CloseActivePartial(file.Sha256);
                 if (Verified(file)) return Array.Empty<int>();
                 if (file.Size == 0)
                 {
@@ -154,45 +222,165 @@ namespace TCAMultiplayer.Compatibility
                     ModStoragePaths.WriteAtomic(BlobPath(file.Sha256), Array.Empty<byte>()); return Array.Empty<int>();
                 }
                 string partial = Partial(file), bitmap = partial + ".bits";
+                if (!File.Exists(partial))
+                {
+                    if (File.Exists(bitmap)) File.Delete(bitmap);
+                    var all = new int[file.Chunks.Count];
+                    for (int i = 0; i < all.Length; i++) all[i] = i;
+                    return all;
+                }
                 var bits = ReadBits(bitmap, file.Chunks.Count); var missing = new List<int>();
-                using (var input = File.Exists(partial) ? File.OpenRead(partial) : null)
+                bool dirty = false;
+                using (var input = File.OpenRead(partial))
                 {
                     var buffer = new byte[ModProfileManifest.ChunkBytes];
                     for (int i = 0; i < file.Chunks.Count; i++)
                     {
                         token.ThrowIfCancellationRequested(); bool valid = false;
-                        if (input != null && bits[i] != 0)
+                        if (bits[i] != 0)
                         {
                             input.Position = (long)i * buffer.Length; int count = ReadChunk(input, buffer);
                             valid = count == ChunkLength(file, i) && HashRange(buffer, count) == file.Chunks[i];
                         }
-                        if (!valid) { bits[i] = 0; missing.Add(i); }
+                        if (!valid)
+                        {
+                            if (bits[i] != 0) { bits[i] = 0; dirty = true; }
+                            missing.Add(i);
+                        }
                     }
                 }
                 if (missing.Count == 0) { FinishFile(file, partial, bitmap); return Array.Empty<int>(); }
-                ModStoragePaths.WriteAtomic(bitmap, bits); return missing.ToArray();
+                if (dirty || !File.Exists(bitmap) || new FileInfo(bitmap).Length != bits.Length)
+                    ModStoragePaths.WriteAtomic(bitmap, bits, flushToDisk: false);
+                return missing.ToArray();
             }
         }
 
         public void StoreChunk(ModProfileFile file, int index, byte[] bytes, CancellationToken token)
         {
+            token.ThrowIfCancellationRequested();
+            if (index < 0 || index >= file.Chunks.Count || bytes == null || bytes.Length != ChunkLength(file, index)
+                || ModProfileManifest.HashBytes(bytes) != file.Chunks[index]) throw new InvalidDataException("Mod chunk failed verification.");
             lock (_gate)
             {
                 token.ThrowIfCancellationRequested();
-                if (index < 0 || index >= file.Chunks.Count || bytes == null || bytes.Length != ChunkLength(file, index)
-                    || ModProfileManifest.HashBytes(bytes) != file.Chunks[index]) throw new InvalidDataException("Mod chunk failed verification.");
+                if (file.Chunks.Count == 1)
+                {
+                    if (file.Chunks[0] != file.Sha256) throw new InvalidDataException("Completed mod file failed verification.");
+                    string blob = BlobPath(file.Sha256);
+                    // A corrupt existing blob also appears in the missing-range plan.
+                    // Keep it in place until the verified replacement is ready.
+                    if (Verified(file)) return;
+                    long replacedBytes = File.Exists(blob) ? new FileInfo(blob).Length : 0;
+                    NeedSpace(file.Size, token);
+                    ModStoragePaths.WriteAtomic(blob, bytes, flushToDisk: false);
+                    if (_trackedSizeBytes.HasValue) _trackedSizeBytes += file.Size - replacedBytes;
+                    return;
+                }
+                if (_transferBatchDepth > 0)
+                {
+                    if (!_activePartials.TryGetValue(file.Sha256, out var active))
+                    {
+                        if (_activePartials.Count >= 8) CloseAllActivePartials();
+                        string p = Partial(file), b = p + ".bits";
+                        Directory.CreateDirectory(Path.GetDirectoryName(p));
+                        bool newPart = !File.Exists(p);
+                        if (newPart) NeedSpace(file.Size, token);
+                        var pStream = new FileStream(p, FileMode.OpenOrCreate, FileAccess.Write, FileShare.None, 64 * 1024);
+                        FileStream bStream = null;
+                        try
+                        {
+                            if (pStream.Length != file.Size) pStream.SetLength(file.Size);
+                            if (newPart && _trackedSizeBytes.HasValue) _trackedSizeBytes += file.Size;
+                            bStream = new FileStream(b, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+                            var bits = new byte[file.Chunks.Count];
+                            if (bStream.Length == bits.Length)
+                            {
+                                int r = 0, n;
+                                while (r < bits.Length && (n = bStream.Read(bits, r, bits.Length - r)) > 0) r += n;
+                            }
+                            else bStream.SetLength(bits.Length);
+                            int rem = 0;
+                            for (int i = 0; i < bits.Length; i++) if (bits[i] == 0) rem++;
+                            active = new ActivePartial { Key = file.Sha256, PartialPath = p, BitmapPath = b, PartialStream = pStream, BitmapStream = bStream, Bits = bits, RemainingChunks = rem };
+                            _activePartials[file.Sha256] = active;
+                        }
+                        catch
+                        {
+                            try { bStream?.Dispose(); } catch { }
+                            try { pStream.Dispose(); } catch { }
+                            throw;
+                        }
+                    }
+                    active.PartialStream.Position = (long)index * ModProfileManifest.ChunkBytes;
+                    active.PartialStream.Write(bytes, 0, bytes.Length);
+                    if (active.Bits[index] == 0)
+                    {
+                        active.Bits[index] = 1;
+                        active.RemainingChunks--;
+                        active.BitmapStream.Position = index;
+                        active.BitmapStream.WriteByte(1);
+                    }
+                    if (active.RemainingChunks == 0)
+                    {
+                        string p = active.PartialPath, b = active.BitmapPath;
+                        CloseActivePartial(file.Sha256);
+                        FinishFile(file, p, b);
+                    }
+                    return;
+                }
                 string partial = Partial(file), bitmap = partial + ".bits";
                 Directory.CreateDirectory(Path.GetDirectoryName(partial));
-                if (!File.Exists(partial)) NeedSpace(file.Size, token);
+                bool isNewPartial = !File.Exists(partial);
+                if (isNewPartial) NeedSpace(file.Size, token);
                 using (var output = new FileStream(partial, FileMode.OpenOrCreate, FileAccess.Write, FileShare.None))
                 {
                     if (output.Length != file.Size) output.SetLength(file.Size);
-                    output.Position = (long)index * ModProfileManifest.ChunkBytes; output.Write(bytes, 0, bytes.Length); output.Flush(true);
+                    output.Position = (long)index * ModProfileManifest.ChunkBytes; output.Write(bytes, 0, bytes.Length);
                 }
+                if (isNewPartial && _trackedSizeBytes.HasValue) _trackedSizeBytes += file.Size;
                 token.ThrowIfCancellationRequested();
-                var bits = ReadBits(bitmap, file.Chunks.Count); bits[index] = 1;
-                ModStoragePaths.WriteAtomic(bitmap, bits);
-                if (bits.All(b => b != 0)) FinishFile(file, partial, bitmap);
+                if (MarkChunkComplete(bitmap, file.Chunks.Count, index)) FinishFile(file, partial, bitmap);
+            }
+        }
+        private static bool MarkChunkComplete(string bitmap, int count, int index)
+        {
+            using (var stream = new FileStream(bitmap, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
+            {
+                if (stream.Length != count) stream.SetLength(count);
+                stream.Position = index;
+                stream.WriteByte(1);
+                stream.Position = 0;
+                var bits = new byte[count];
+                int read = 0, n;
+                while (read < count && (n = stream.Read(bits, read, count - read)) > 0) read += n;
+                for (int i = 0; i < count; i++) if (bits[i] == 0) return false;
+                return true;
+            }
+        }
+        private void CopyAndVerifyBlob(ModProfileFile file, string target, byte[] buffer, CancellationToken token)
+        {
+            string blob = BlobPath(file.Sha256);
+            if (!File.Exists(blob)) throw new InvalidDataException("Cached file failed verification: " + file.Path);
+            using (var input = new FileStream(blob, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                if (input.Length != file.Size) throw new InvalidDataException("Cached file failed verification: " + file.Path);
+                using (var output = new FileStream(target, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                using (var sha = SHA256.Create())
+                {
+                    long copied = 0;
+                    int n;
+                    while ((n = input.Read(buffer, 0, buffer.Length)) > 0)
+                    {
+                        token.ThrowIfCancellationRequested();
+                        sha.TransformBlock(buffer, 0, n, null, 0);
+                        output.Write(buffer, 0, n);
+                        copied += n;
+                    }
+                    sha.TransformFinalBlock(Array.Empty<byte>(), 0, 0);
+                    if (copied != file.Size || ModProfileManifest.Hex(sha.Hash) != file.Sha256)
+                        throw new InvalidDataException("Cached file failed verification: " + file.Path);
+                }
             }
         }
         private void FinishFile(ModProfileFile file, string partial, string bitmap)
@@ -217,6 +405,8 @@ namespace TCAMultiplayer.Compatibility
         {
             lock (_gate)
             {
+                // A previous plan may predate writes by a different cache manager.
+                _trackedSizeBytes = null;
                 long missing = 0;
                 foreach (var file in profile.Files.GroupBy(f => f.Sha256).Select(g => g.First()))
                 {
@@ -232,6 +422,7 @@ namespace TCAMultiplayer.Compatibility
         {
             lock (_gate)
             {
+                CloseAllActivePartials();
                 token.ThrowIfCancellationRequested();
                 protectedProfiles = new HashSet<string>(protectedProfiles);
                 protectedProfiles.UnionWith(ModActivationJournal.Protected(Root));
@@ -265,6 +456,7 @@ namespace TCAMultiplayer.Compatibility
                 string plans = Path.Combine(Root, "plans");
                 if (Directory.Exists(plans)) foreach (string path in ModStoragePaths.EnumerateManagedFiles(plans, token))
                     if (!protectedProfiles.Contains(Path.GetFileNameWithoutExtension(path))) File.Delete(path);
+                _trackedSizeBytes = null;
             }
         }
         internal void DeleteOwnedDirectory(string path, CancellationToken token = default)

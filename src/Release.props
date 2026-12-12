@@ -1,13 +1,13 @@
 <Project>
   <!-- The single release definition used by the build and packaging scripts. -->
   <PropertyGroup>
-    <TcampVersion>1.0.2-T</TcampVersion>
+    <TcampVersion>1.1.0-T</TcampVersion>
     <TcampSupportedBranch>T</TcampSupportedBranch>
     <TcampGameVersion>0.18.2.1T</TcampGameVersion>
     <TcampSteamBuild>25143682</TcampSteamBuild>
     <TcampGameModuleId>483b3962-4275-468c-8379-68682a482c9a</TcampGameModuleId>
     <TcampGameSha256>5da3ccaaf1e10502eed0812a20bbe255b2c8b2566672d79193661441a80d9d8b</TcampGameSha256>
-    <TcampNetworkRevision>12</TcampNetworkRevision>
+    <TcampNetworkRevision>14</TcampNetworkRevision>
     <TcampNumericVersion>$([System.Text.RegularExpressions.Regex]::Replace('$(TcampVersion)', '-[ST]$', ''))</TcampNumericVersion>
     <TcampGameBranch>$([System.Text.RegularExpressions.Regex]::Match('$(TcampVersion)', '[ST]$').Value)</TcampGameBranch>
     <Version>$(TcampVersion)</Version>

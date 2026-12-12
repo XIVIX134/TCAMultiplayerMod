@@ -33,8 +33,15 @@ namespace TCAMultiplayer.Transport
     {
         internal const int VirtualPort = 42; // Keep TCAMP separate from consumers of Steam's default virtual port.
         internal const int MaxMessageBytes = 512 * 1024;
+        internal const int SendBufferSizeBytes = 16 * 1024 * 1024;
+        // Valve's GameNetworkingSockets SNP rate estimator clamps to SendRateMin without
+        // BBR upward probing. Start at 4 MiB/s and let SteamP2PTransport's AIMD controller
+        // adapt SendRateMin dynamically to the real link capacity (256 KiB/s .. 64 MiB/s).
+        internal const int SendRateMinFloorBytesPerSec = 256 * 1024;
+        internal const int SendRateInitialBytesPerSec = 4 * 1024 * 1024;
+        internal const int SendRateMaxBytesPerSec = 64 * 1024 * 1024;
         internal const int MaxQueuedDataEvents = 2048;
-        internal const long MaxQueuedDataBytes = 8 * 1024 * 1024;
+        internal const long MaxQueuedDataBytes = 16 * 1024 * 1024;
         private readonly ConcurrentQueue<SteamSocketEvent> _events = new ConcurrentQueue<SteamSocketEvent>();
         private int _queuedDataEvents;
         private long _queuedDataBytes;
@@ -45,6 +52,53 @@ namespace TCAMultiplayer.Transport
         internal virtual bool IsReady => SteamClient.IsValid;
         internal virtual ulong LocalId => IsReady ? SteamClient.SteamId.Value
             : throw new InvalidOperationException("Steam is unavailable. Start Steam and launch the game through it.");
+
+        // The bundled Facepunch wrapper exposes per-connection configuration on
+        // its internal interface. Resolve once. Never overwrite global defaults.
+        private static class ConnectionSettings
+        {
+            internal static readonly System.Reflection.PropertyInfo Interface = typeof(SteamNetworkingUtils)
+                .GetProperty("Internal", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
+            internal static readonly System.Reflection.MethodInfo Set = Interface?.PropertyType.GetMethod(
+                "SetConnectionConfigValueInt32", System.Reflection.BindingFlags.NonPublic
+                    | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance);
+            internal static object Key(string name)
+            {
+                var type = Set?.GetParameters()[1].ParameterType;
+                return type?.IsEnum == true && Enum.IsDefined(type, name) ? Enum.Parse(type, name) : null;
+            }
+            internal static readonly object Buffer = Key("SendBufferSize"), Min = Key("SendRateMin"), Max = Key("SendRateMax");
+        }
+        internal static bool HasConnectionTuning => ConnectionSettings.Buffer != null
+            && ConnectionSettings.Min != null && ConnectionSettings.Max != null;
+
+        private bool _warnedTuning;
+        internal virtual void UpdateSendRate(uint connection, int bytesPerSec, bool initialize = false)
+        {
+            if (!IsReady || connection == 0) return;
+            try
+            {
+                if (!HasConnectionTuning) throw new InvalidOperationException("Missing Steam connection settings");
+                var api = ConnectionSettings.Interface.GetValue(null);
+                void Apply(object key, int value)
+                {
+                    if (!(bool)ConnectionSettings.Set.Invoke(api, new[] { (object)(Connection)connection, key, value }))
+                        throw new InvalidOperationException("Steam refused " + key);
+                }
+                if (initialize)
+                {
+                    Apply(ConnectionSettings.Buffer, SendBufferSizeBytes);
+                    Apply(ConnectionSettings.Max, SendRateMaxBytesPerSec);
+                }
+                Apply(ConnectionSettings.Min, Math.Max(SendRateMinFloorBytesPerSec, Math.Min(SendRateMaxBytesPerSec, bytesPerSec)));
+            }
+            catch (Exception ex)
+            {
+                if (_warnedTuning) return;
+                _warnedTuning = true;
+                Core.Log.Warning("STEAM", "Could not tune individual connection: " + ex.GetBaseException().Message);
+            }
+        }
 
         internal virtual void Listen()
         {
@@ -64,9 +118,20 @@ namespace TCAMultiplayer.Transport
         }
 
         internal virtual bool Accept(uint connection) => ((Connection)connection).Accept() == Result.OK;
+        private int _reliableSendFailCount;
         internal virtual bool Send(uint connection, byte[] data, bool reliable)
-            => ((Connection)connection).SendMessage(data,
-                (reliable ? SendType.Reliable : SendType.Unreliable | SendType.NoDelay) | SendType.NoNagle) == Result.OK;
+        {
+            var result = ((Connection)connection).SendMessage(data,
+                (reliable ? SendType.Reliable : SendType.Unreliable | SendType.NoDelay) | SendType.NoNagle);
+            if (result == Result.OK) return true;
+            if (reliable)
+            {
+                int count = System.Threading.Interlocked.Increment(ref _reliableSendFailCount);
+                if (count <= 5 || count % 50 == 0)
+                    Core.Log.Warning("STEAM", $"Steam reliable SendMessage failed ({result}, len={data?.Length ?? 0}, count={count})");
+            }
+            return false;
+        }
 
         internal virtual void Close(uint connection, string reason)
         {
@@ -101,11 +166,9 @@ namespace TCAMultiplayer.Transport
             while (_events.TryDequeue(out _)) { }
             System.Threading.Interlocked.Exchange(ref _queuedDataEvents, 0);
             System.Threading.Interlocked.Exchange(ref _queuedDataBytes, 0);
-            if (IsReady)
-            {
-                try { client?.Close(); }
-                finally { listener?.Close(); }
-            }
+            if (!IsReady) return;
+            try { client?.Close(); }
+            finally { listener?.Close(); }
         }
 
         internal virtual Task<Lobby?> CreateLobby(int members) => SteamMatchmaking.CreateLobbyAsync(members);

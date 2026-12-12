@@ -239,51 +239,72 @@ namespace TCAMultiplayer.Game
                 var data = GameDataAircraft.GetByName(repair.Record.Archetype);
                 var prefab = Resources.Load<UniAircraft>("Aircraft/_UnifiedAircraft");
                 if (data == null || prefab == null || !current(repair.ExpectedRoot)) return false;
-                repair.Aircraft = UnityEngine.Object.Instantiate(prefab,
-                    _originService.AbsoluteToLocal(saved.X, saved.Y, saved.Z), saved.Rotation);
-                if (!current(repair.ExpectedRoot)) return false;
-                repair.Aircraft.InitializeAircraft(data, ResolveLocalFaction(), PilotSkill.Ace, true);
-                if (!current(repair.ExpectedRoot)) return false;
-                var aircraft = repair.Aircraft;
-                if (aircraft == null || aircraft.Rigidbody == null || aircraft.Fuel == null || aircraft.Stores == null) return false;
-                aircraft.name = $"MP_Local_{repair.Record.Archetype}";
-                aircraft.enabled = false;
-                aircraft.IsPilotBypassed = true;
-                aircraft.WeaponControls = new Falcon.Controls.WeaponInput();
-                aircraft.Rigidbody.isKinematic = true;
-                aircraft.Rigidbody.detectCollisions = false;
-                if (aircraft.Stores != null) aircraft.Stores.InitializeWithLoadout = false;
-                if (!current(repair.ExpectedRoot)) return false;
-                var actor = WorldActorState.Deserialize(ReturningAircraftRecord().Payload);
-                if (!ApplyLoadout(aircraft, actor.Loadout, actor.AmmoBelt)) return false;
-                if (!current(repair.ExpectedRoot)) return false;
-                ApplyRepairFuel(aircraft, saved);
-                ApplyRepairPose(aircraft, saved);
-                if (!current(repair.ExpectedRoot) || !OwnsLocalAircraftReference(repair.Record, repair.ExpectedRoot)) return false;
-                if (!ReferenceEquals(repair.ExpectedRoot, null))
+                var repairSpawnContext = new Api.TcampAircraftSpawnContext(
+                    repair.Record.Owner,
+                    repair.Record.Archetype,
+                    isLocal: true,
+                    isSameLifeRebuild: true,
+                    lifeId: repair.Record.Life);
+                UniAircraft notifiedRepairAircraft = null;
+                Api.TcampApi.NotifyBeforePlayerAircraftSpawn(repairSpawnContext);
+                try
                 {
-                    repair.ExpectedRoot.OnAircraftDestroyed -= HandleAircraftDestroyed;
-                    repair.ExpectedRoot.OnEjectingStarted -= HandleLocalPilotEjecting;
-                    _eventBridge.UnsubscribeFromAircraft(repair.ExpectedRoot);
-                }
-                if (!current(repair.ExpectedRoot)) return false;
-                var oldObject = saved.NativeRoot;
-                if (oldObject != null)
-                {
-                    // Never call DespawnLocalPlayer here: it could destroy a
-                    // different/new life and would clear the host-issued identity.
-                    var actualRoot = oldObject.GetComponent<UniAircraft>();
-                    if (actualRoot != null && !ReferenceEquals(actualRoot, repair.ExpectedRoot)) return false;
-                    if (repair.ExpectedRoot != null) repair.ExpectedRoot.enabled = false;
+                    repair.Aircraft = UnityEngine.Object.Instantiate(prefab,
+                        _originService.AbsoluteToLocal(saved.X, saved.Y, saved.Z), saved.Rotation);
                     if (!current(repair.ExpectedRoot)) return false;
-                    UnityEngine.Object.Destroy(oldObject);
+                    repair.Aircraft.InitializeAircraft(data, ResolveLocalFaction(), PilotSkill.Ace, true);
+                    if (!current(repair.ExpectedRoot)) return false;
+                    var aircraft = repair.Aircraft;
+                    if (aircraft == null || aircraft.Rigidbody == null || aircraft.Fuel == null || aircraft.Stores == null) return false;
+                    aircraft.name = $"MP_Local_{repair.Record.Archetype}";
+                    aircraft.enabled = false;
+                    aircraft.IsPilotBypassed = true;
+                    aircraft.WeaponControls = new Falcon.Controls.WeaponInput();
+                    aircraft.Rigidbody.isKinematic = true;
+                    aircraft.Rigidbody.detectCollisions = false;
+                    if (aircraft.Stores != null) aircraft.Stores.InitializeWithLoadout = false;
+                    if (!current(repair.ExpectedRoot)) return false;
+                    var actor = WorldActorState.Deserialize(ReturningAircraftRecord().Payload);
+                    if (!ApplyLoadout(aircraft, actor.Loadout, actor.AmmoBelt)) return false;
+                    if (!current(repair.ExpectedRoot)) return false;
+                    ApplyRepairFuel(aircraft, saved);
+                    ApplyRepairPose(aircraft, saved);
+                    if (!current(repair.ExpectedRoot) || !OwnsLocalAircraftReference(repair.Record, repair.ExpectedRoot)) return false;
+                    if (!ReferenceEquals(repair.ExpectedRoot, null))
+                    {
+                        repair.ExpectedRoot.OnAircraftDestroyed -= HandleAircraftDestroyed;
+                        repair.ExpectedRoot.OnEjectingStarted -= HandleLocalPilotEjecting;
+                        _eventBridge.UnsubscribeFromAircraft(repair.ExpectedRoot);
+                    }
+                    if (!current(repair.ExpectedRoot)) return false;
+                    var oldObject = saved.NativeRoot;
+                    if (oldObject != null)
+                    {
+                        // Never call DespawnLocalPlayer here: it could destroy a
+                        // different/new life and would clear the host-issued identity.
+                        var actualRoot = oldObject.GetComponent<UniAircraft>();
+                        if (actualRoot != null && !ReferenceEquals(actualRoot, repair.ExpectedRoot)) return false;
+                        if (repair.ExpectedRoot != null)
+                        {
+                            Api.TcampApi.NotifyPlayerAircraftDespawning(repairSpawnContext, repair.ExpectedRoot);
+                            if (!current(repair.ExpectedRoot)) return false;
+                            repair.ExpectedRoot.enabled = false;
+                        }
+                        if (!current(repair.ExpectedRoot)) return false;
+                        UnityEngine.Object.Destroy(oldObject);
+                    }
+                    if (!current(repair.ExpectedRoot)) return false;
+                    _localAircraft = aircraft;
+                    repair.Committed = true;
+                    notifiedRepairAircraft = aircraft;
+                    if (!current(aircraft)) return false;
+                    Log.Info(Tag, $"Created same-life native replacement actor={repair.Record.Id} life={repair.Record.Life}");
+                    return true;
                 }
-                if (!current(repair.ExpectedRoot)) return false;
-                _localAircraft = aircraft;
-                repair.Committed = true;
-                if (!current(aircraft)) return false;
-                Log.Info(Tag, $"Created same-life native replacement actor={repair.Record.Id} life={repair.Record.Life}");
-                return true;
+                finally
+                {
+                    Api.TcampApi.NotifyAfterPlayerAircraftSpawn(repairSpawnContext, notifiedRepairAircraft);
+                }
             }
             finally
             {
@@ -555,13 +576,58 @@ namespace TCAMultiplayer.Game
                 ApplyMultiplayerSpawnOffset(player.PeerId, spawnSlot, ref position, rotation);
 
             // Spawn via direct game API
-            UniAircraft aircraft = TrySpawn(aircraftType, position, rotation, isAirStart);
+            uint lifeId = player.LifeId;
+            var primarySpawnContext = new Api.TcampAircraftSpawnContext(
+                player.PeerId,
+                aircraftType,
+                isLocal: true,
+                isSameLifeRebuild: false,
+                lifeId: lifeId);
+            UniAircraft aircraft = null;
+            string spawnedAircraftType = aircraftType;
+            Api.TcampApi.NotifyBeforePlayerAircraftSpawn(primarySpawnContext);
+            try
+            {
+                aircraft = TrySpawn(aircraftType, position, rotation, isAirStart);
+                if (aircraft != null)
+                {
+                    // Apply loadout post-spawn before notifying After spawn so skins/stores are ready
+                    ApplyLoadout(aircraft, loadoutName, restoring ? returningBelt : _session.GameMode == MultiplayerGameMode.CampaignPvE
+                        ? _campaignPvE?.GetRecommendedAmmoBelt(aircraftType)
+                        : null);
+                }
+            }
+            finally
+            {
+                Api.TcampApi.NotifyAfterPlayerAircraftSpawn(primarySpawnContext, aircraft);
+            }
 
             // Fallback to default type if requested type unavailable
             if (!restoring && aircraft == null && aircraftType != DefaultAircraftType)
             {
                 Log.Warning(Tag, $"Aircraft type '{aircraftType}' unavailable, falling back to {DefaultAircraftType}");
-                aircraft = TrySpawn(DefaultAircraftType, position, rotation, isAirStart);
+                spawnedAircraftType = DefaultAircraftType;
+                var fallbackSpawnContext = new Api.TcampAircraftSpawnContext(
+                    player.PeerId,
+                    DefaultAircraftType,
+                    isLocal: true,
+                    isSameLifeRebuild: false,
+                    lifeId: lifeId);
+                Api.TcampApi.NotifyBeforePlayerAircraftSpawn(fallbackSpawnContext);
+                try
+                {
+                    aircraft = TrySpawn(DefaultAircraftType, position, rotation, isAirStart);
+                    if (aircraft != null)
+                    {
+                        ApplyLoadout(aircraft, loadoutName, _session.GameMode == MultiplayerGameMode.CampaignPvE
+                            ? _campaignPvE?.GetRecommendedAmmoBelt(DefaultAircraftType)
+                            : null);
+                    }
+                }
+                finally
+                {
+                    Api.TcampApi.NotifyAfterPlayerAircraftSpawn(fallbackSpawnContext, aircraft);
+                }
             }
 
             if (aircraft == null)
@@ -570,21 +636,15 @@ namespace TCAMultiplayer.Game
                 return null;
             }
 
-            // Apply loadout post-spawn
-            ApplyLoadout(aircraft, loadoutName, restoring ? returningBelt : _session.GameMode == MultiplayerGameMode.CampaignPvE
-                ? _campaignPvE?.GetRecommendedAmmoBelt(aircraftType)
-                : null);
-
             // Subscribe to destruction event for death detection
             aircraft.OnAircraftDestroyed += HandleAircraftDestroyed;
             aircraft.OnEjectingStarted += HandleLocalPilotEjecting;
             _eventBridge.SubscribeToAircraft(aircraft);
 
             _localAircraft = aircraft;
-            uint lifeId = player.LifeId;
             _localAircraftIdentity = (_session.MatchId, lifeId);
 
-            Log.Info(Tag, $"Spawned local player: {aircraftType} at {position} life={lifeId}");
+            Log.Info(Tag, $"Spawned local player: {spawnedAircraftType} at {position} life={lifeId}");
             OnPlayerSpawned?.Invoke(aircraft);
 
             return aircraft;
@@ -627,6 +687,14 @@ namespace TCAMultiplayer.Game
         public void DespawnLocalPlayer()
         {
             if (_localAircraft == null) return;
+
+            var despawnCtx = new Api.TcampAircraftSpawnContext(
+                _session.LocalPeerId,
+                _localAircraft.Data?.Name ?? "",
+                isLocal: true,
+                isSameLifeRebuild: false,
+                lifeId: _localAircraftIdentity.Life);
+            Api.TcampApi.NotifyPlayerAircraftDespawning(despawnCtx, _localAircraft);
 
             // Unsubscribe before destroying
             _localAircraft.OnAircraftDestroyed -= HandleAircraftDestroyed;
@@ -672,6 +740,8 @@ namespace TCAMultiplayer.Game
 
             if (_deadHusk == null) return;
 
+            Api.TcampApi.NotifyPlayerAircraftDespawning(new Api.TcampAircraftSpawnContext(
+                _session.LocalPeerId, _deadHusk.Data?.Name ?? "", true, false, _deadHuskIdentity.Life), _deadHusk);
             _deadHusk.OnEjectingStarted -= HandleLocalPilotEjecting;
             _eventBridge.UnsubscribeFromAircraft(_deadHusk);
             if (_deadHusk.gameObject != null)

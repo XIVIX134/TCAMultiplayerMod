@@ -149,6 +149,8 @@ namespace TCAMultiplayer.Sync
         internal ReplicatedWorld World => _states.World;
         internal bool Active => !_disposed && Scope.IsValid;
         internal int NativeObjectCount => _targets.Count;
+        internal double GetHostTime() => _inputs != null && _inputs.HasClock ? _inputs.HostTime : 0.0;
+        internal double GetRoundTripSeconds() => _inputs != null && !_session.IsHost ? _inputs.RoundTripSeconds : 0.0;
 
         internal NativeWorldReplication(GameSession session, ConnectionManager connection,
             RemoteAircraftManager remotes, CampaignEntityStateManager campaign,
@@ -169,6 +171,7 @@ namespace TCAMultiplayer.Sync
             _inputs.Command += OnCommand;
             _inputs.PoseCommand += AcceptAircraftPose;
             _inputs.CoverageChanged += PublishAircraftInputCoverage;
+            _inputs.Accepted += OnWorldInputAccepted;
             _states.World.Changed += OnRecord;
             _states.World.Removed += OnRemoved;
             _campaign.PublishWorldState = CaptureCampaignState;
@@ -189,6 +192,7 @@ namespace TCAMultiplayer.Sync
         private void Reset(WorldScope scope)
         {
             _joinBaseline = null;
+            ResetAirfieldRepair();
             ResetCombat();
             ResetAmmoBelts();
             _inputs.Reset(scope);
@@ -252,6 +256,7 @@ namespace TCAMultiplayer.Sync
             UpdateNativeViews();
             StepRemoteCriticalDamage(deltaTime);
             UpdateCombat();
+            UpdateAirfieldRepair();
             UpdateAmmoBelts();
             TickAirmanship(deltaTime);
         }
@@ -262,7 +267,8 @@ namespace TCAMultiplayer.Sync
         private void OnCommand(ulong peer, WorldInput input)
         {
             if ((input.Kind == WorldInputKind.GunShot || input.Kind == WorldInputKind.Countermeasure
-                || input.Kind == WorldInputKind.MunitionRelease || input.Kind == WorldInputKind.Rearm)
+                || input.Kind == WorldInputKind.MunitionRelease || input.Kind == WorldInputKind.Rearm
+                || input.Kind == WorldInputKind.AirfieldRepair)
                 && !IsNativeAircraftCommandReady(peer, input))
             {
                 _inputs.Reject(peer, input, WorldInputRejection.NotReady);
@@ -273,6 +279,7 @@ namespace TCAMultiplayer.Sync
             else if (input.Kind == WorldInputKind.GunShot) { Airmanship.RecordActivity(peer, input.Life); AcceptGunShot(peer, input); }
             else if (input.Kind == WorldInputKind.MunitionRelease) { Airmanship.RecordActivity(peer, input.Life); AcceptRelease(peer, input); }
             else if (input.Kind == WorldInputKind.Rearm) AcceptCurrentAircraftRearm(peer, input);
+            else if (input.Kind == WorldInputKind.AirfieldRepair) AcceptAirfieldRepair(peer, input);
             else if (input.Kind == WorldInputKind.EndSortie) AcceptEndSortie(peer, input);
             else if (input.Kind == WorldInputKind.EnvironmentalHit) AcceptEnvironmentDamage(peer, input);
             else _inputs.Reject(peer, input, WorldInputRejection.NotReady);
@@ -990,7 +997,7 @@ namespace TCAMultiplayer.Sync
             _campaignRuntime.PublishWorldSnapshot = null;
             Reset(default);
             _states.World.Changed -= OnRecord; _states.World.Removed -= OnRemoved;
-            _inputs.Command -= OnCommand; _inputs.PoseCommand -= AcceptAircraftPose; _inputs.CoverageChanged -= PublishAircraftInputCoverage;
+            _inputs.Command -= OnCommand; _inputs.PoseCommand -= AcceptAircraftPose; _inputs.CoverageChanged -= PublishAircraftInputCoverage; _inputs.Accepted -= OnWorldInputAccepted;
             _states.Dispose(); _inputs.Dispose(); Fault = null;
             RadarState = null; LocalAircraftLossConfirmed = null;
             LocalRepairPending = null; RebuildLivingLocalAircraft = null; RebuildLivingCampaignBody = null;

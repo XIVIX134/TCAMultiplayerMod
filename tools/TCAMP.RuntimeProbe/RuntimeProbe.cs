@@ -466,6 +466,7 @@ namespace TCAMP.RuntimeProbe
             switch (action)
             {
                 case "status": return Snapshot(session);
+                case "mod_api": return ModApiProbe(command);
                 case "agent_telemetry": return AgentTelemetry(session, command);
                 case "video_capture": return VideoCapture(session, command);
                 case "performance": return Performance(session, command);
@@ -1575,6 +1576,6 @@ namespace TCAMP.RuntimeProbe
             if (File.Exists(path)) File.Replace(temporary, path, null); else File.Move(temporary, path);
         }
 
-        private void OnDestroy() { StopFollowupControls("probe-destroyed"); ShutdownVideoCapture(); ShutdownAgentTelemetry(); ShutdownMotionTrace(); ShutdownRepairTrace(); ShutdownPerformance(); ResetPerformanceWorkload(); Application.logMessageReceived -= CaptureRuntimeFault; Suppressed.Clear(); StopControlledMotion(); _active = null; _harmony?.UnpatchSelf(); }
+        private void OnDestroy() { ReleaseModApiProbe(); StopFollowupControls("probe-destroyed"); ShutdownVideoCapture(); ShutdownAgentTelemetry(); ShutdownMotionTrace(); ShutdownRepairTrace(); ShutdownPerformance(); ResetPerformanceWorkload(); Application.logMessageReceived -= CaptureRuntimeFault; Suppressed.Clear(); StopControlledMotion(); _active = null; _harmony?.UnpatchSelf(); }
     }
 }

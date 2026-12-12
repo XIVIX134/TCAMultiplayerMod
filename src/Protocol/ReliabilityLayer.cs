@@ -58,6 +58,10 @@ namespace TCAMultiplayer.Protocol
 
         private readonly ITransport _transport;
         private readonly TransportConfig _config;
+        private readonly IReliableFrameTransport _reliableTransport;
+        // The native stream only confirms delivery to the socket. Our bounded
+        // receive queue can still refuse a frame, or the return ACK can fail.
+        private const float NativeAckTimeoutSeconds = 30f;
 
         // ── Per-peer send state ───────────────────────────────────────
         private readonly Dictionary<ulong, uint> _sendSequences = new Dictionary<ulong, uint>();
@@ -91,6 +95,7 @@ namespace TCAMultiplayer.Protocol
         {
             _transport = transport ?? throw new ArgumentNullException(nameof(transport));
             _config = config ?? throw new ArgumentNullException(nameof(config));
+            _reliableTransport = transport as IReliableFrameTransport;
             // Leave abandoned data longer than the normal sender retry horizon.
             double retryHorizon = Math.Max(0, config.MaxRetransmitAttempts + 1d)
                 * Math.Max(0, config.RetransmitInterval);
@@ -133,23 +138,33 @@ namespace TCAMultiplayer.Protocol
                 _pendingByPeer[peerId] = pending;
             }
 
-            pending[seq] = new PendingPacket
+            var packet = new PendingPacket
             {
                 PeerId = peerId,
                 SequenceNumber = seq,
-                FramedData = framed,
-                TimeSinceSend = 0f,
-                FirstSendAge = 0f,
-                RetryCount = 0
+                FramedData = framed
             };
-
+            pending[seq] = packet;
             Interlocked.Increment(ref _totalReliableSent);
-            _transport.Send(peerId, framed, false); // send raw over UDP, we handle reliability
+            SendFrame(packet);
+        }
+
+        private void SendFrame(PendingPacket packet)
+        {
+            if (_reliableTransport == null)
+            {
+                _transport.Send(packet.PeerId, packet.FramedData, false);
+                return;
+            }
+            ulong epoch = _reliableTransport.GetReliableConnectionEpoch(packet.PeerId);
+            packet.SentEpoch = epoch != 0 && _reliableTransport.TrySendReliableFrame(packet.PeerId, packet.FramedData)
+                ? epoch : 0UL;
         }
 
         private void SendReliableFragmented(ulong peerId, byte[] data, int maxReliablePayloadBytes)
         {
-            int chunkSize = Math.Max(MinFragmentChunkBytes, maxReliablePayloadBytes - FragmentHeaderSize);
+            int chunkSize = Math.Min(FragmentReassembly.MaxChunkBytes,
+                Math.Max(MinFragmentChunkBytes, maxReliablePayloadBytes - FragmentHeaderSize));
             long fragmentCountLong = (data.Length + (long)chunkSize - 1) / chunkSize;
             if (data.Length > FragmentReassembly.MaxPayloadBytes
                 || chunkSize > FragmentReassembly.MaxChunkBytes
@@ -286,12 +301,31 @@ namespace TCAMultiplayer.Protocol
                 if (pending.Count == 0) continue;
 
                 List<PendingPacket> overdue = null;
+                ulong currentEpoch = _reliableTransport != null ? _reliableTransport.GetReliableConnectionEpoch(peerId) : 0UL;
+                bool? nativeQueueHasRoom = null;
                 foreach (var pkvp in pending)
                 {
                     var packet = pkvp.Value;
                     packet.TimeSinceSend += deltaTime;
                     if (packet.RetryCount == 0)
                         packet.FirstSendAge += deltaTime;
+
+                    if (_reliableTransport != null)
+                    {
+                        if (currentEpoch == 0) continue;
+                        if (packet.SentEpoch == currentEpoch)
+                        {
+                            // Avoid normal UDP retries while Steam is still draining a slow link.
+                            if (packet.TimeSinceSend < NativeAckTimeoutSeconds) continue;
+                            nativeQueueHasRoom ??= _reliableTransport.GetPendingReliableBytes(peerId)
+                                < _reliableTransport.ReliableBufferBytes(peerId);
+                            if (!nativeQueueHasRoom.Value) continue;
+                        }
+                        else if (packet.SentEpoch != 0)
+                        {
+                            packet.TimeSinceSend = Math.Max(packet.TimeSinceSend, GetRetransmitTimeout(peerId, packet.RetryCount));
+                        }
+                    }
 
                     float rto = GetRetransmitTimeout(peerId, packet.RetryCount);
                     if (packet.TimeSinceSend < rto)
@@ -375,7 +409,7 @@ namespace TCAMultiplayer.Protocol
                         _peerRetransmitCursor[packet.PeerId] = unchecked(packet.SequenceNumber + 1u);
                         retransmitsThisUpdate++;
                         Interlocked.Increment(ref _totalReliableRetransmitted);
-                        _transport.Send(packet.PeerId, packet.FramedData, false);
+                        SendFrame(packet);
 
                         if (packet.RetryCount == 5 || packet.RetryCount % 25 == 0)
                         {
@@ -588,7 +622,7 @@ namespace TCAMultiplayer.Protocol
             byte[] ack = new byte[AckPacketSize];
             ack[0] = ACK;
             WriteUInt32LE(ack, 1, seq);
-            _transport.Send(peerId, ack, false); // ACKs are always unreliable
+            _transport.Send(peerId, ack, _reliableTransport != null);
         }
 
         private uint NextSendSequence(ulong peerId)
@@ -613,6 +647,8 @@ namespace TCAMultiplayer.Protocol
 
         private int GetMaxReliablePayloadBytes()
         {
+            if (_transport is IReliableFrameTransport reliableTransport && reliableTransport.MaxReliableFrameBytes > 0)
+                return Math.Max(MinFragmentChunkBytes, reliableTransport.MaxReliableFrameBytes - ReliableHeaderSize);
             int maxPacketSize = _config.MaxPacketSize > 0 ? _config.MaxPacketSize : 1400;
             if (_transport is ITransportFrameLimits limits && limits.MaxFrameBytes > 0)
                 maxPacketSize = Math.Min(maxPacketSize, limits.MaxFrameBytes);
@@ -660,6 +696,7 @@ namespace TCAMultiplayer.Protocol
             public float TimeSinceSend;
             public float FirstSendAge;
             public int RetryCount;
+            public ulong SentEpoch;
         }
 
         public struct ReliabilityStats

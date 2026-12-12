@@ -175,6 +175,68 @@ namespace TCAMultiplayer.Game
             return _spawner.GetCampaignAircraft(entityId);
         }
 
+        internal UniAircraft GetTrackedAircraft(uint entityId)
+        {
+            if (entityId == 0) return null;
+            if (_session.IsHost)
+            {
+                foreach (var candidate in _hostCandidates.Values)
+                {
+                    if (!candidate.IsAir || candidate.Aircraft == null) continue;
+                    if (_hostAircraft.TryGetValue(candidate.Aircraft.GetInstanceID(), out var state)
+                        && state.EntityId == entityId)
+                        return candidate.Aircraft;
+                }
+                return null;
+            }
+            return _spawner.GetCampaignAircraft(entityId);
+        }
+
+        internal void GetLivingTrackedAircraft(List<UniAircraft> destination)
+        {
+            if (destination == null) return;
+            if (_session.IsHost)
+            {
+                foreach (var candidate in _hostCandidates.Values)
+                {
+                    var aircraft = candidate.Aircraft;
+                    if (!candidate.IsAir || aircraft == null) continue;
+                    if (!_hostAircraft.ContainsKey(aircraft.GetInstanceID())) continue;
+                    if (aircraft.ArePilotsEjected || (aircraft.Damage != null && aircraft.Damage.IsDestroyed)) continue;
+                    destination.Add(aircraft);
+                }
+                return;
+            }
+            foreach (var state in _clientAircraft.Values)
+            {
+                var aircraft = state.Aircraft;
+                if (!state.IsSpawned || aircraft == null) continue;
+                if (aircraft.ArePilotsEjected || (aircraft.Damage != null && aircraft.Damage.IsDestroyed)) continue;
+                destination.Add(aircraft);
+            }
+        }
+
+        internal void GetLivingTrackedVehicles(List<JVehicle2> destination)
+        {
+            if (destination == null) return;
+            if (_session.IsHost)
+            {
+                foreach (var state in _hostVehicles.Values)
+                {
+                    var vehicle = state.Vehicle;
+                    if (vehicle == null || (vehicle.Damage != null && vehicle.Damage.IsDestroyed)) continue;
+                    destination.Add(vehicle);
+                }
+                return;
+            }
+            foreach (var state in _clientVehicles.Values)
+            {
+                var vehicle = state.Vehicle;
+                if (vehicle == null || (vehicle.Damage != null && vehicle.Damage.IsDestroyed)) continue;
+                destination.Add(vehicle);
+            }
+        }
+
         public JVehicle2 GetVehicle(uint entityId)
         {
             if (_session.IsHost)

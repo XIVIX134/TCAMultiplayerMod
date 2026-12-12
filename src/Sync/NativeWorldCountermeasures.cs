@@ -389,6 +389,7 @@ namespace TCAMultiplayer.Sync
             if (result.Kind == WorldInputKind.GunShot) RejectPredictedBullet(result.Sequence);
             if (result.Kind == WorldInputKind.MunitionRelease) RejectPredictedMunition(result.Sequence);
             if (result.Kind == WorldInputKind.Rearm && result.Sequence == _pendingRearm) _pendingRearm = 0;
+            if (result.Kind == WorldInputKind.AirfieldRepair) HandleAirfieldRepairRejected(result);
         }
 
         private void RemoveCountermeasurePrediction(uint sequence)

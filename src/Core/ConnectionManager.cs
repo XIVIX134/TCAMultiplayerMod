@@ -278,6 +278,12 @@ namespace TCAMultiplayer.Core
 
         private void RequireLoadedModState()
         {
+            string[] issues = Api.TcampApi.GetModIssues();
+            if (issues.Length != 0)
+            {
+                SetStatusMessage(issues[0]);
+                throw new InvalidOperationException(issues[0]);
+            }
             if (!Compatibility.ModManifestCollector.RestartRequired) return;
             const string reason = "Restart to activate the prepared lobby mods, or cancel that setup before joining or hosting another lobby.";
             SetStatusMessage(reason);
@@ -431,6 +437,13 @@ namespace TCAMultiplayer.Core
         public int GetReliablePendingCount(ulong peerId)
         {
             return _reliability.GetPendingCount(WirePeer(peerId));
+        }
+
+        internal bool HasReliableSendCapacity(ulong peerId)
+        {
+            if (!(_transport is IReliableFrameTransport reliable)) return true;
+            ulong wire = WirePeer(peerId);
+            return wire != 0 && reliable.GetPendingReliableBytes(wire) < reliable.ReliableBufferBytes(wire);
         }
 
         /// <summary>Per-peer smoothed reliable RTT in milliseconds, or -1 if unmeasured.</summary>

@@ -13,21 +13,57 @@ using TCAMultiplayer.Core;
 namespace TCAMultiplayer.Transport
 {
     /// <summary>Steam lobby discovery and authenticated SteamNetworkingSockets connections.</summary>
-    public sealed class SteamP2PTransport : ITransport, ITransportFrameLimits, ITransportDiagnostics
+    public sealed class SteamP2PTransport : ITransport, ITransportFrameLimits, IReliableFrameTransport, ITransportDiagnostics
     {
         private const string Tag = "STEAM";
         private const byte Control = 0xFC, Hello = 1, Welcome = 2, Keepalive = 3;
         internal const int MaxUnreliableFrameBytes = 1200;
+        internal const int MaxReliableFrameBytes = 256 * 1024;
         private const int MaxPendingConnections = 16;
         private const int MaxPendingControlBytes = 256;
         private const long PendingHandshakeTimeoutMs = 15000;
         int ITransportFrameLimits.MaxFrameBytes => MaxUnreliableFrameBytes;
+        int IReliableFrameTransport.MaxReliableFrameBytes => MaxReliableFrameBytes;
+        ulong IReliableFrameTransport.GetReliableConnectionEpoch(ulong peerId)
+            => _running && _peers.TryGetValue(peerId, out var peer) && peer.Connection != 0 ? peer.ConnectionEpoch : 0UL;
+        int IReliableFrameTransport.GetPendingReliableBytes(ulong peerId)
+        {
+            if (!_running || !_peers.TryGetValue(peerId, out var peer) || peer.Connection == 0) return int.MaxValue;
+            var status = _network.Status(peer.Connection);
+            if (!status.HasValue) return 0;
+            int inFlight = Math.Max(0, status.Value.PendingReliable) + Math.Max(0, status.Value.SentUnackedReliable);
+            float quality = EffectiveQuality(status.Value);
+            if (quality > 0f && quality < 0.90f) inFlight = inFlight > int.MaxValue / 4 ? int.MaxValue : inFlight * 4;
+            else if (quality > 0f && quality < 0.96f) inFlight = inFlight > int.MaxValue / 2 ? int.MaxValue : inFlight * 2;
+            return inFlight;
+        }
+        private static float EffectiveQuality(ConnectionStatus status)
+        {
+            float qLocal = status.ConnectionQualityLocal;
+            float qRemote = status.ConnectionQualityRemote;
+            if (qRemote > 0f && qLocal > 0f) return Math.Min(qLocal, qRemote);
+            return qRemote > 0f ? qRemote : qLocal;
+        }
+        int IReliableFrameTransport.ReliableBufferBytes(ulong peerId)
+            => _peers.TryGetValue(peerId, out var peer) ? peer.Rate.BufferBytes : 0;
+        internal int AdaptiveSendRate(ulong peerId)
+            => _peers.TryGetValue(peerId, out var peer) ? peer.Rate.BytesPerSecond : 0;
+        bool IReliableFrameTransport.TrySendReliableFrame(ulong peerId, byte[] data)
+        {
+            if (!_running || data == null || data.Length == 0 || !_peers.TryGetValue(peerId, out var peer) || peer.Connection == 0) return false;
+            if (data.Length > SteamSocketsNetwork.MaxMessageBytes) throw new ArgumentException("Steam message exceeds its size limit.", nameof(data));
+            if (!_network.Send(peer.Connection, data, true)) return false;
+            peer.TotalReliableSentBytes += data.Length;
+            return true;
+        }
         private sealed class Peer
         {
-            internal ulong Id, SteamId, Nonce;
+            internal ulong Id, SteamId, Nonce, ConnectionEpoch;
             internal uint Connection;
             internal long LastReceived;
+            internal long TotalReliableSentBytes;
             internal bool Recovering;
+            internal SteamTransferRate Rate;
         }
         private sealed class Pending
         {
@@ -48,10 +84,10 @@ namespace TCAMultiplayer.Transport
         private Task<RoomEnter> _joinTask;
         private bool _creatingLobby, _disposed, _nativeConnected;
         private volatile bool _running;
-        private ulong _localSteamId, _hostSteamId, _nonce, _hostNonce, _nextPeerId = 2;
+        private ulong _localSteamId, _hostSteamId, _nonce, _hostNonce, _nextPeerId = 2, _nextConnectionEpoch = 1;
         private uint _clientConnection;
-        private long _started, _lastHello, _lastKeepalive, _nextConnect;
         private string _map;
+        private long _started, _lastHello, _lastKeepalive, _nextConnect, _lastRateCheck;
         // Steam membership belongs to the account, including across transport replacements.
         private static readonly Dictionary<ulong, (object Owner, ulong Lobby)> LobbyOwners = new Dictionary<ulong, (object, ulong)>();
 
@@ -106,6 +142,7 @@ namespace TCAMultiplayer.Transport
             _nonce = NewNonce(); _hostNonce = host ? _nonce : 0;
             _started = _lastKeepalive = _now(); _lastHello = long.MinValue / 2;
             _nextConnect = _started;
+            _lastRateCheck = _started;
         }
 
         public void StartHost(int port)
@@ -220,7 +257,9 @@ namespace TCAMultiplayer.Transport
         private void ValidateLobby(Lobby lobby, bool joined)
         {
             var data = _network.Describe(lobby);
-            if (data.Owner != _hostSteamId || data.Host != _hostSteamId)
+            // Steam's GetLobbyOwner returns 0 before JoinLobby completes; require an exact
+            // owner match once joined, or whenever Steam already reports a non-zero owner.
+            if (data.Host != _hostSteamId || ((joined || data.Owner != 0) && data.Owner != _hostSteamId))
                 throw new InvalidOperationException("The lobby host changed. Refresh the lobby list.");
             if (data.Version != Version) throw new InvalidOperationException("Host and client need the same mod version.");
             if (!joined && data.Capacity > 0 && data.Members >= data.Capacity
@@ -333,6 +372,13 @@ namespace TCAMultiplayer.Transport
                     _peers.TryAdd(peer.Id, peer); _steamPeers.Add(peer.SteamId, peer); _connectedPeerIds.Add(peer.Id);
                 }
                 if (peer.Connection != 0 && peer.Connection != message.Connection) _network.Close(peer.Connection, "Connection replaced");
+                if (peer.Connection != message.Connection)
+                {
+                    peer.ConnectionEpoch = _nextConnectionEpoch++;
+                    peer.TotalReliableSentBytes = 0;
+                    peer.Rate = new SteamTransferRate(_now());
+                    _network.UpdateSendRate(message.Connection, peer.Rate.BytesPerSecond, initialize: true);
+                }
                 peer.Connection = message.Connection;
                 _pending.Remove(message.Connection);
                 Received(peer);
@@ -355,6 +401,13 @@ namespace TCAMultiplayer.Transport
                 {
                     peer = new Peer { Id = 1, SteamId = _hostSteamId };
                     _peers.TryAdd(1, peer); _steamPeers.Add(_hostSteamId, peer); _connectedPeerIds.Add(1);
+                }
+                if (peer.Connection != message.Connection)
+                {
+                    peer.ConnectionEpoch = _nextConnectionEpoch++;
+                    peer.TotalReliableSentBytes = 0;
+                    peer.Rate = new SteamTransferRate(_now());
+                    _network.UpdateSendRate(message.Connection, peer.Rate.BytesPerSecond, initialize: true);
                 }
                 peer.Connection = message.Connection; Received(peer);
                 SetStatus("Steam connection established");
@@ -397,9 +450,26 @@ namespace TCAMultiplayer.Transport
             }
             if (!IsHost && _lobby.HasValue && _joinTask == null && _clientConnection == 0 && now >= _nextConnect) OpenClientConnection();
             if (!IsHost && _nativeConnected && (!IsConnected || _peers[1].Connection == 0) && now - _lastHello >= 1000) SendHello();
+            UpdateAdaptiveSendRate(now);
             if (now - _lastKeepalive < Math.Max(.05f, _config.KeepaliveInterval) * 1000) return;
             _lastKeepalive = now;
             foreach (var peer in _peers.Values) if (peer.Connection != 0) _network.Send(peer.Connection, new byte[] { Control, Keepalive }, false);
+        }
+
+        private void UpdateAdaptiveSendRate(long now)
+        {
+            if (_peers.IsEmpty || now - _lastRateCheck < 100) return;
+            _lastRateCheck = now;
+            foreach (var peer in _peers.Values)
+            {
+                if (peer.Connection == 0) continue;
+                var status = _network.Status(peer.Connection);
+                if (!status.HasValue) continue;
+                var link = status.Value;
+                if (peer.Rate.Observe(now, peer.TotalReliableSentBytes, link.PendingReliable,
+                    link.SentUnackedReliable, link.Ping, EffectiveQuality(link)))
+                    _network.UpdateSendRate(peer.Connection, peer.Rate.BytesPerSecond);
+            }
         }
 
         private void Received(Peer peer)
@@ -439,7 +509,9 @@ namespace TCAMultiplayer.Transport
         {
             if (!_running || data == null || data.Length == 0 || !_peers.TryGetValue(peerId, out var peer) || peer.Connection == 0) return;
             if (data.Length > SteamSocketsNetwork.MaxMessageBytes) throw new ArgumentException("Steam message exceeds its size limit.", nameof(data));
-            _network.Send(peer.Connection, data, reliable || data.Length > MaxUnreliableFrameBytes);
+            bool isReliable = reliable || data.Length > MaxUnreliableFrameBytes;
+            if (_network.Send(peer.Connection, data, isReliable) && isReliable)
+                peer.TotalReliableSentBytes += data.Length;
         }
         public void Broadcast(byte[] data, bool reliable, ulong? except = null)
         { foreach (ulong peer in _peers.Keys) if (peer != except) Send(peer, data, reliable); }

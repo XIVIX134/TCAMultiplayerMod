@@ -83,6 +83,8 @@ namespace TCAMultiplayer.UI
             _statusMessage = _connection.StatusMessage ?? "";
             UIFactory.NativeDialogActiveChanged -= OnNativeDialogActiveChanged;
             UIFactory.NativeDialogActiveChanged += OnNativeDialogActiveChanged;
+            Api.ModLobbyRegistry.Changed -= OnLobbyStateChanged;
+            Api.ModLobbyRegistry.Changed += OnLobbyStateChanged;
         }
 
         public void SetLobby(LobbyManager lobby)
@@ -288,6 +290,7 @@ namespace TCAMultiplayer.UI
             if (_lobby != null) _lobby.OnLobbyStateChanged -= OnLobbyStateChanged;
             if (_connection != null) _connection.OnStatusMessage -= OnConnectionStatusMessage;
             UIFactory.NativeDialogActiveChanged -= OnNativeDialogActiveChanged;
+            Api.ModLobbyRegistry.Changed -= OnLobbyStateChanged;
         }
 
         private void OnLobbyStateChanged()
@@ -1684,6 +1687,68 @@ namespace TCAMultiplayer.UI
                 UIFactory.CreateReadOnlyRow("MID-MISSION JOIN:", allowMidJoin ? "OPEN" : "LOCKED",
                     card.transform, labelW, valueColor: allowMidJoin ? UIFactory.NativeGreen : UIFactory.MutedTextColor);
             }
+
+            // Third-party Modding API mission settings (Host interactive, Client read-only)
+            var modSettings = Api.ModLobbyRegistry.GetSettingSnapshot();
+            for (int i = 0; i < modSettings.Length; i++)
+            {
+                var setting = modSettings[i];
+                if (setting == null) continue;
+                bool visible = true;
+                if (setting.IsVisible != null)
+                {
+                    try { visible = setting.IsVisible(); }
+                    catch (Exception ex)
+                    {
+                        Log.Warning(Tag, $"Lobby setting '{setting.Id}' IsVisible failed: {ex.Message}");
+                        visible = false;
+                    }
+                }
+                if (!visible) continue;
+
+                string valueText = "CONFIGURE";
+                if (setting.GetValueText != null)
+                {
+                    try
+                    {
+                        string text = setting.GetValueText();
+                        if (!string.IsNullOrWhiteSpace(text)) valueText = text;
+                    }
+                    catch (Exception ex)
+                    {
+                        Log.Warning(Tag, $"Lobby setting '{setting.Id}' GetValueText failed: {ex.Message}");
+                    }
+                }
+
+                string rowLabel = string.IsNullOrWhiteSpace(setting.Label) ? "MOD SETTING:" : setting.Label;
+                if (isHost)
+                {
+                    var captured = setting;
+                    UIFactory.CreateLabeledButton(
+                        rowLabel,
+                        valueText,
+                        card.transform,
+                        () =>
+                        {
+                            try
+                            {
+                                Transform rootTransform = _canvas != null ? _canvas.transform : card.transform;
+                                captured.OnHostClick?.Invoke(rootTransform);
+                            }
+                            catch (Exception ex)
+                            {
+                                Log.Warning(Tag, $"Lobby setting '{captured.Id}' OnHostClick failed: {ex.Message}");
+                            }
+                            RefreshUI();
+                        },
+                        height: 40f,
+                        labelWidth: labelW);
+                }
+                else
+                {
+                    UIFactory.CreateReadOnlyRow(rowLabel, valueText, card.transform, labelW, valueColor: UIFactory.NativeGreen);
+                }
+            }
         }
 
         private void DrawCampaignMissionSelector(Transform parent, GameSession session, bool isHost, float labelWidth)
@@ -1827,6 +1892,62 @@ namespace TCAMultiplayer.UI
                     _lobby?.SetLocalTeam((MultiplayerTeam)(idx + 1));
                     RefreshUI();
                 }, labelWidth: labelW);
+            }
+
+            // Third-party Modding API lobby rows (fault-isolated per action).
+            var modActions = Api.ModLobbyRegistry.GetSnapshot();
+            for (int i = 0; i < modActions.Length; i++)
+            {
+                var action = modActions[i];
+                if (action == null) continue;
+                bool visible = true;
+                if (action.IsVisible != null)
+                {
+                    try { visible = action.IsVisible(curAircraft); }
+                    catch (Exception ex)
+                    {
+                        Log.Warning(Tag, $"Lobby action '{action.Id}' IsVisible failed: {ex.Message}");
+                        visible = false;
+                    }
+                }
+                if (!visible) continue;
+
+                string btnText = "CONFIGURE";
+                if (action.GetButtonText != null)
+                {
+                    try
+                    {
+                        string text = action.GetButtonText(curAircraft);
+                        if (!string.IsNullOrWhiteSpace(text)) btnText = text;
+                    }
+                    catch (Exception ex)
+                    {
+                        Log.Warning(Tag, $"Lobby action '{action.Id}' GetButtonText failed: {ex.Message}");
+                    }
+                }
+
+                string rowLabel = string.IsNullOrWhiteSpace(action.Label) ? "MOD:" : action.Label;
+                var capturedAction = action;
+                string capturedAircraft = curAircraft;
+                UIFactory.CreateLabeledButton(
+                    rowLabel,
+                    btnText,
+                    card.transform,
+                    () =>
+                    {
+                        try
+                        {
+                            Transform rootTransform = _canvas != null ? _canvas.transform : card.transform;
+                            capturedAction.OnClick?.Invoke(rootTransform, capturedAircraft);
+                        }
+                        catch (Exception ex)
+                        {
+                            Log.Warning(Tag, $"Lobby action '{capturedAction.Id}' OnClick failed: {ex.Message}");
+                        }
+                        RefreshUI();
+                    },
+                    height: 40f,
+                    labelWidth: labelW);
             }
         }
 
@@ -2031,6 +2152,17 @@ namespace TCAMultiplayer.UI
                 statTmp.GetComponent<LayoutElement>().preferredHeight = 44f;
 
                 UIFactory.CreateProgressBar(card.transform, pct, height: 24f);
+
+                var transfer = _modManifest?.Progress ?? default;
+                if (transfer.SecondsRemaining is double remaining)
+                {
+                    var eta = TimeSpan.FromSeconds(Math.Min(Math.Ceiling(remaining), 86400 * 365));
+                    string time = eta.TotalHours >= 1
+                        ? $"{(int)eta.TotalHours}:{eta.Minutes:00}:{eta.Seconds:00}"
+                        : $"{eta.Minutes}:{eta.Seconds:00}";
+                    UIFactory.CreateWrappedText($"{ModManifestCollector.FormatBytes((long)transfer.BytesPerSecond)}/s    ·    {time} remaining",
+                        card.transform, 17f, TextAlignmentOptions.Center, UIFactory.LightBodyColor, useBodyFont: true);
+                }
 
                 string detail = string.IsNullOrWhiteSpace(_statusMessage)
                     ? "Receiving verified mod files from host..."

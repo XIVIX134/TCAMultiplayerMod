@@ -148,6 +148,15 @@ namespace TCAMultiplayer.Core
             OnPlayerLeft?.Invoke(removed);
         }
 
+        internal void CopyRosterTo(List<PlayerInfo> destination)
+        {
+            lock (_lock)
+            {
+                destination.Clear();
+                foreach (var info in _players.Values) destination.Add(info);
+            }
+        }
+
         /// <summary>Get a player by peer ID, or null if not found.</summary>
         public PlayerInfo GetPlayer(ulong peerId)
         {

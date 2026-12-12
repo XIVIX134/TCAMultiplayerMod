@@ -664,26 +664,8 @@ namespace TCAMultiplayer.Sync
             motion.PlayerId = existing.Owner;
             motion.SequenceNumber = d.StreamSeq;
             motion.AircraftType = existing.Archetype;
-            var a = meta.Actor;
-            var reconstructedActor = new WorldActorState
-            {
-                Alive = a.Alive,
-                LoadoutEpoch = a.LoadoutEpoch,
-                Loadout = a.Loadout,
-                GunAmmo = a.GunAmmo,
-                Flares = a.Flares,
-                Chaff = a.Chaff,
-                AmmoBelt = a.AmmoBelt,
-                AmmoBeltCursor = a.AmmoBeltCursor,
-                BeltOnlyEpoch = a.BeltOnlyEpoch,
-                GunInputSequence = a.GunInputSequence,
-                CountermeasureInputSequence = a.CountermeasureInputSequence,
-                ReleaseInputSequence = a.ReleaseInputSequence,
-                Stores = a.Stores,
-                RadarActive = a.RadarActive,
-                RadarTarget = a.RadarTarget,
-                Motion = motion
-            };
+            var reconstructedActor = meta.Actor.ShallowClone();
+            reconstructedActor.Motion = motion;
             var record = WorldRecord.CreateOwned(scope, d.Id, d.Version, WorldObjectKind.Aircraft,
                 existing.Owner, existing.Life, existing.Archetype,
                 reconstructedActor.Serialize(), d.CapturedAt, reconstructedActor);

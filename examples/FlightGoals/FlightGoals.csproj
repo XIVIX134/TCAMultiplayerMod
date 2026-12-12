@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net472</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <AssemblyName>TCAMP.Example.FlightGoals</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../src/TCAMP.csproj" Private="false" />
+    <Reference Include="BepInEx" HintPath="../../libs/BepInEx.dll" Private="false" />
+    <Reference Include="UnityEngine" HintPath="../../libs/UnityEngine.dll" Private="false" />
+    <Reference Include="UnityEngine.CoreModule" HintPath="../../libs/UnityEngine.CoreModule.dll" Private="false" />
+  </ItemGroup>
+</Project>

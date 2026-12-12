@@ -30,6 +30,7 @@ namespace TCAMultiplayer.Sync
         internal event Action<ulong, WorldInput> Command;
         internal event Action<ulong, WorldInput, AircraftStatePacket, string> PoseCommand;
         internal event Action<ulong, WorldInput> CoverageChanged;
+        internal event Action<WorldInputResult> Accepted;
         internal event Action<WorldInputResult> Rejected;
         internal Func<bool> LocalSubmissionBlocked;
 
@@ -265,6 +266,18 @@ namespace TCAMultiplayer.Sync
                 || previous == 0 || ReplicatedWorld.Newer(completed, previous))) _sequences[kind] = completed;
         }
 
+        internal void Acknowledge(ulong peer, WorldInput input)
+        {
+            if (_disposed || !_session.IsHost) return;
+            var result = new WorldInputResult
+            {
+                Scope = input.Scope, Life = input.Life, LoadoutEpoch = input.LoadoutEpoch,
+                Kind = input.Kind, Sequence = input.Sequence, Reason = WorldInputRejection.None
+            };
+            if (peer == _session.LocalPeerId) Accepted?.Invoke(result);
+            else _connection.SendReliable(peer, WorldCodec.InputResult(result));
+        }
+
         internal void Reject(ulong peer, WorldInput input, WorldInputRejection reason)
         {
             if (_disposed || !_session.IsHost) return;
@@ -281,8 +294,14 @@ namespace TCAMultiplayer.Sync
         {
             if (_disposed || _session.IsHost || from != 1) return;
             var result = WorldCodec.ReadInputResult(data);
-            if (result != null && Scope.Equals(result.Scope) && result.Life == _session.GetLocalPlayer()?.LifeId
-                && result.Reason > WorldInputRejection.None && result.Reason <= WorldInputRejection.NotReady)
+            var player = _session.GetLocalPlayer();
+            if (result == null || !Scope.Equals(result.Scope) || result.Life != player?.LifeId)
+                return;
+            if (result.Kind == WorldInputKind.AirfieldRepair && (result.LoadoutEpoch != player.LoadoutEpoch
+                || !player.IsAlive || player.IsAwaitingRespawn || result.Sequence == 0)) return;
+            if (result.Reason == WorldInputRejection.None)
+                Accepted?.Invoke(result);
+            else if (result.Reason <= WorldInputRejection.NotReady)
                 Rejected?.Invoke(result);
         }
 
@@ -338,7 +357,7 @@ namespace TCAMultiplayer.Sync
             _connection.Router.Unregister(PacketType.WorldClockRequest, OnClockRequest);
             _connection.Router.Unregister(PacketType.WorldClockReply, OnClockReply);
             _connection.Router.Unregister(PacketType.WorldInputResult, OnInputResult);
-            Command = null; PoseCommand = null; Rejected = null; CoverageChanged = null;
+            Command = null; PoseCommand = null; Accepted = null; Rejected = null; CoverageChanged = null;
             _pendingClocks.Clear(); _sequences.Clear(); _pendingCoverage.Clear();
         }
     }

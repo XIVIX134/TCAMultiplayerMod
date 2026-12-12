@@ -77,7 +77,7 @@ namespace TCAMultiplayer.Compatibility
             }
             finally { while (pending.Count > 0) pending.Pop().Dispose(); }
         }
-        public static void WriteAtomic(string path, byte[] bytes)
+        public static void WriteAtomic(string path, byte[] bytes, bool flushToDisk = true)
         {
             string directory = Path.GetDirectoryName(path);
             Directory.CreateDirectory(directory);
@@ -87,7 +87,12 @@ namespace TCAMultiplayer.Compatibility
             bool created = false;
             try
             {
-                using (var output = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None)) { created = true; output.Write(bytes, 0, bytes.Length); output.Flush(true); }
+                using (var output = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                {
+                    created = true;
+                    output.Write(bytes, 0, bytes.Length);
+                    if (flushToDisk) output.Flush(true);
+                }
                 if (File.Exists(path)) File.Replace(temp, path, null); else File.Move(temp, path);
             }
             finally { if (created && File.Exists(temp)) File.Delete(temp); }

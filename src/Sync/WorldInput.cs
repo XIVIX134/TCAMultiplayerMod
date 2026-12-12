@@ -7,7 +7,7 @@ namespace TCAMultiplayer.Sync
     internal enum WorldInputKind : byte
     {
         AircraftPose = 1, GunShot = 2, MunitionRelease = 3, Countermeasure = 4,
-        Rearm = 5, EnvironmentalHit = 6, EndSortie = 7
+        Rearm = 5, EnvironmentalHit = 6, EndSortie = 7, AirfieldRepair = 8
     }
 
     internal sealed class WorldInput
@@ -78,7 +78,7 @@ namespace TCAMultiplayer.Sync
                 return WorldInputRejection.Phase;
             var player = _session.GetPlayer(peer);
             if (player != null && (!player.IsConnected || player.IsJoiningMission)) return WorldInputRejection.NotReady;
-            if (input.Sequence == 0 || input.Kind < WorldInputKind.AircraftPose || input.Kind > WorldInputKind.EndSortie
+            if (input.Sequence == 0 || input.Kind < WorldInputKind.AircraftPose || input.Kind > WorldInputKind.AirfieldRepair
                 || input.Payload == null || input.Payload.Length > WorldRecord.MaxPayloadBytes)
                 return WorldInputRejection.Invalid;
             if (player == null || input.Life == 0 || input.Life != player.LifeId)
@@ -111,7 +111,7 @@ namespace TCAMultiplayer.Sync
             TrackNewest(stream, input.Sequence, HasBudget(input.Kind));
             if (unchecked(stream.Newest - input.Sequence) >= SequenceWindow || !stream.Seen.Add(input.Sequence))
                 return WorldInputRejection.Duplicate;
-            if (input.Kind == WorldInputKind.Rearm)
+            if (input.Kind == WorldInputKind.Rearm || input.Kind == WorldInputKind.AirfieldRepair)
                 foreach (var pair in _streams)
                     if (pair.Key.Peer == peer && HasBudget(pair.Key.Kind) && pair.Value.Executing.Count != 0)
                         return WorldInputRejection.NotReady; // reserved above: this refusal cannot replay later
@@ -237,6 +237,7 @@ namespace TCAMultiplayer.Sync
         }
 
         internal static bool UsesLoadout(WorldInputKind kind) => kind == WorldInputKind.GunShot
-            || kind == WorldInputKind.MunitionRelease || kind == WorldInputKind.Countermeasure || kind == WorldInputKind.Rearm;
+            || kind == WorldInputKind.MunitionRelease || kind == WorldInputKind.Countermeasure
+            || kind == WorldInputKind.Rearm || kind == WorldInputKind.AirfieldRepair;
     }
 }

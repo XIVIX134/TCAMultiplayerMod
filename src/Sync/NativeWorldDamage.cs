@@ -2,10 +2,12 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using Falcon.Damage;
+using Falcon.Game2.Arena2;
 using Falcon.Targeting;
 using Falcon.UniversalAircraft;
 using Falcon.Vehicles;
 using HarmonyLib;
+using TCAMultiplayer.Core;
 using TCAMultiplayer.Patches;
 using TCAMultiplayer.Protocol;
 using UnityEngine;
@@ -22,6 +24,7 @@ namespace TCAMultiplayer.Sync
             internal bool WasWing;
             internal ushort Index;
             internal DamageBody Body;
+            internal int InitialMaxHp;
             internal int LastHp;
             internal bool LastDestroyed;
             internal bool LastDetached;
@@ -57,6 +60,8 @@ namespace TCAMultiplayer.Sync
         private readonly List<DamageBody> _damageBodyScratch = new List<DamageBody>(64);
         private readonly List<ulong> _criticalDamagePeerScratch = new List<ulong>(16);
         private static readonly System.Reflection.MethodInfo DestroyRandomParts = AccessTools.Method(typeof(UniAircraft), "DestroyPartsAtRandom");
+        private static readonly System.Reflection.PropertyInfo RecentDamage =
+            typeof(Damageable).GetProperty(nameof(Damageable.MostRecentDamage));
         private static readonly System.Reflection.FieldInfo AircraftDestroyedBy = AccessTools.Field(typeof(UniAircraft), "destroyedBy");
         internal event Action<ulong, string> LocalDamageConfirmed;
         internal event Action<DeathReportPacket> AuthoritativeDeath;
@@ -126,6 +131,7 @@ namespace TCAMultiplayer.Sync
             else if (root is JVehicle2 vehicle)
                 body.Primary = parts.FirstOrDefault(d => ReferenceEquals(d, vehicle.Damage));
             body.Parts = parts.Select(d => new DamagePart { Body = body, Damage = d,
+                InitialMaxHp = d.MaxHitpoints,
                 Key = PartKey(root.transform, d.transform) + "#" + Array.IndexOf(d.GetComponents<Damageable>(), d),
                 Wing = d.GetComponent<WingDamage>() }).OrderBy(p => p.Key, StringComparer.Ordinal).ToArray();
             body.ByKey = new Dictionary<string, DamagePart>();
@@ -944,6 +950,498 @@ namespace TCAMultiplayer.Sync
             if (actor.Owner != _session.LocalPeerId && aircraft != null)
                 _remotes.PlayPeerDeath(actor.Owner, aircraft.transform.position, aircraft.transform.rotation, reason, aircraft.Rigidbody.velocity);
             _connection.BroadcastReliable(PacketSerializer.Serialize(PacketType.AircraftDestructionVfx, PacketSerializer.SerializeAircraftDestructionVfx(packet)));
+        }
+
+        // ── Host-validated Airfield Repair & Refuel (Modding API Pillar 5) ──
+
+        internal const double AirfieldRepairCooldownSeconds = 3.0;
+        private const double AirfieldRepairTimeoutSeconds = 5.0;
+        private readonly Dictionary<ulong, double> _lastAirfieldRepairAt = new Dictionary<ulong, double>();
+        // The request owns its lifetime even when the API caller omits the callback.
+        internal sealed class AirfieldRepairRequest
+        {
+            internal WorldScope Scope;
+            internal uint Life, Epoch, Sequence;
+            internal double Deadline;
+            internal Action<bool, string> Callback;
+            internal bool IsCurrent(WorldScope scope, PlayerInfo player, double now)
+                => Scope.Equals(scope) && player != null && player.IsAlive && !player.IsAwaitingRespawn
+                    && Life == player.LifeId && Epoch == player.LoadoutEpoch && now <= Deadline;
+
+            internal bool Matches(WorldInputResult result, bool synchronousHost)
+                => result != null && result.Kind == WorldInputKind.AirfieldRepair && Scope.Equals(result.Scope)
+                    && Life == result.Life && Epoch == result.LoadoutEpoch && result.Sequence != 0
+                    && (Sequence == result.Sequence || (Sequence == 0 && synchronousHost));
+        }
+
+        private AirfieldRepairRequest _pendingAirfieldRepair, _refuelAfterRebuild;
+
+        private void ResetAirfieldRepair()
+        {
+            _lastAirfieldRepairAt.Clear();
+            _refuelAfterRebuild = null;
+            CompletePendingAirfieldRepair(false, "Airfield repair cancelled");
+        }
+
+        private void UpdateAirfieldRepair()
+        {
+            if (_pendingAirfieldRepair == null && _refuelAfterRebuild == null) return;
+            var player = _session.GetLocalPlayer();
+            double now = _inputs.HostTime;
+            if (_refuelAfterRebuild != null)
+            {
+                if (!_refuelAfterRebuild.IsCurrent(Scope, player, now)) _refuelAfterRebuild = null;
+                else if (LocalRepairPending?.Invoke() != true)
+                {
+                    _refuelAfterRebuild = null;
+                    var current = _localAircraft();
+                    if (current != null) RefillAircraftFuel(current);
+                }
+            }
+            if (_pendingAirfieldRepair != null && !_pendingAirfieldRepair.IsCurrent(Scope, player, now))
+                CompletePendingAirfieldRepair(false, now > _pendingAirfieldRepair.Deadline
+                    ? "Airfield repair request timed out" : "Aircraft life or loadout changed");
+        }
+
+        internal bool SubmitAirfieldRepair(Action<bool, string> onResult)
+        {
+            if (!Active || _session.StateMachine.CurrentState != GameState.InGame)
+            {
+                InvokeAirfieldRepairCallback(onResult, false, "Multiplayer world is not active");
+                return false;
+            }
+            if (LocalRepairPending?.Invoke() == true || _pendingAirfieldRepair != null)
+            {
+                InvokeAirfieldRepairCallback(onResult, false, "Aircraft repair already in progress");
+                return false;
+            }
+            var player = _session.GetLocalPlayer();
+            var aircraft = _localAircraft();
+            if (player == null || player.LifeId == 0 || player.LoadoutEpoch == 0 || !player.IsAlive
+                || player.IsAwaitingRespawn || aircraft == null)
+            {
+                InvokeAirfieldRepairCallback(onResult, false, "No living local aircraft");
+                return false;
+            }
+
+            byte needsFuelFlag = AircraftNeedsFuel(aircraft) ? (byte)1 : (byte)0;
+            var request = new AirfieldRepairRequest
+            {
+                Scope = Scope, Life = player.LifeId, Epoch = player.LoadoutEpoch, Callback = onResult,
+                Deadline = _inputs.HostTime + AirfieldRepairTimeoutSeconds
+            };
+            _pendingAirfieldRepair = request;
+            try
+            {
+                // The host can complete inline, including a callback that submits a new request.
+                request.Sequence = _inputs.Submit(WorldInputKind.AirfieldRepair, new[] { needsFuelFlag });
+                return request.Sequence != 0;
+            }
+            finally
+            {
+                if (request.Sequence == 0 && ReferenceEquals(_pendingAirfieldRepair, request))
+                    CompletePendingAirfieldRepair(false, "Cannot submit airfield repair right now");
+            }
+        }
+
+        private void OnWorldInputAccepted(WorldInputResult result)
+        {
+            var request = _pendingAirfieldRepair;
+            if (request == null || !request.Matches(result, _session.IsHost)
+                || !request.IsCurrent(Scope, _session.GetLocalPlayer(), _inputs.HostTime)) return;
+
+            // If a rebuild has already captured the fuel level, completing the swap
+            // restores that sample. Apply this grant once to the verified replacement.
+            if (LocalRepairPending?.Invoke() == true)
+            {
+                request.Deadline = _inputs.HostTime + AirfieldRepairTimeoutSeconds;
+                _refuelAfterRebuild = request;
+            }
+            else
+            {
+                var local = _localAircraft();
+                if (local != null) RefillAircraftFuel(local);
+            }
+            CompletePendingAirfieldRepair(true, "Aircraft repair and refuel approved");
+        }
+
+        private void HandleAirfieldRepairRejected(WorldInputResult result)
+        {
+            if (_pendingAirfieldRepair?.Matches(result, _session.IsHost) == true)
+                CompletePendingAirfieldRepair(false, DescribeAirfieldRepairRejection(result.Reason));
+        }
+
+        private void CompletePendingAirfieldRepair(bool success, string message)
+        {
+            var request = _pendingAirfieldRepair;
+            _pendingAirfieldRepair = null;
+            InvokeAirfieldRepairCallback(request?.Callback, success, message);
+        }
+
+        private static void InvokeAirfieldRepairCallback(Action<bool, string> callback, bool success, string message)
+        {
+            if (callback == null) return;
+            try { callback(success, message); }
+            catch (Exception ex) { Log.Warning("API", "Airfield repair callback threw: " + ex.Message); }
+        }
+
+        private static string DescribeAirfieldRepairRejection(WorldInputRejection reason)
+        {
+            switch (reason)
+            {
+                case WorldInputRejection.NotReady: return "Repair not ready or on cooldown";
+                case WorldInputRejection.Invalid: return "Must be stopped on an airfield and require repair or fuel";
+                case WorldInputRejection.Life: return "Aircraft life is no longer active";
+                case WorldInputRejection.Loadout: return "Aircraft loadout changed";
+                case WorldInputRejection.Phase: return "Session is not in flight";
+                case WorldInputRejection.NativeFailure: return "Native aircraft repair failed";
+                default: return "Airfield repair rejected (" + reason + ")";
+            }
+        }
+
+        internal static WorldInputRejection ValidateAirfieldRepair(
+            WorldScope scope,
+            ulong peer,
+            PlayerInfo player,
+            WorldRecord record,
+            WorldInput input,
+            string nativeAircraft,
+            bool atAirfield,
+            bool needsRepair,
+            double now,
+            double lastRepairAt,
+            out WorldActorState actor)
+        {
+            actor = null;
+            if (player == null || record == null || input == null) return WorldInputRejection.NotReady;
+            if (!scope.IsValid || !scope.Equals(input.Scope) || !scope.Equals(record.Scope)
+                || record.Kind != WorldObjectKind.Aircraft || record.Owner != peer || player.PeerId != peer
+                || input.Life == 0 || record.Life != input.Life || player.LifeId != input.Life
+                || !player.IsAlive || player.IsAwaitingRespawn)
+                return WorldInputRejection.Life;
+            actor = WorldActorState.Deserialize(record.Payload);
+            if (actor == null || !actor.Alive || actor.Motion.PlayerId != peer || input.LoadoutEpoch == 0
+                || actor.LoadoutEpoch != input.LoadoutEpoch || player.LoadoutEpoch != input.LoadoutEpoch)
+                return WorldInputRejection.Loadout;
+            if (string.IsNullOrWhiteSpace(record.Archetype) || string.IsNullOrWhiteSpace(nativeAircraft)
+                || !string.Equals(record.Archetype, nativeAircraft, StringComparison.OrdinalIgnoreCase))
+                return WorldInputRejection.NotReady;
+            if (input.Payload == null || input.Payload.Length > 1 || (input.Payload.Length == 1 && input.Payload[0] > 1))
+                return WorldInputRejection.Invalid;
+            if (!double.IsNaN(lastRepairAt) && !double.IsInfinity(lastRepairAt)
+                && (double.IsNaN(now) || double.IsInfinity(now) || now - lastRepairAt < AirfieldRepairCooldownSeconds))
+                return WorldInputRejection.NotReady;
+            var motion = actor.Motion;
+            float speed2 = motion.VelX * motion.VelX + motion.VelY * motion.VelY + motion.VelZ * motion.VelZ;
+            // Positive comparisons reject NaN/Infinity at the native eligibility boundary.
+            if (!motion.IsWeightOnWheels || !(speed2 < 1f) || !(motion.Throttle < 0.05f) || !atAirfield || !needsRepair)
+                return WorldInputRejection.Invalid;
+            return WorldInputRejection.None;
+        }
+
+        private void AcceptAirfieldRepair(ulong peer, WorldInput input)
+        {
+            var player = _session.GetPlayer(peer);
+            var aircraft = GetPlayerAircraft(peer);
+            if (player == null || ReferenceEquals(aircraft, null) || aircraft == null
+                || !_playerObjects.TryGetValue(peer, out ulong id) || !World.Objects.TryGetValue(id, out var record)
+                || !_damageBodies.TryGetValue(id, out var body) || body.Root == null)
+            {
+                _inputs.Reject(peer, input, WorldInputRejection.NotReady);
+                return;
+            }
+
+            bool atAirfield = aircraft.AtAirfield != null || Physics.OverlapSphere(
+                aircraft.transform.position,
+                Mathf.Max(1f, aircraft.Wingspan * 0.5f),
+                ~0,
+                QueryTriggerInteraction.Collide)
+                .Any(c => c.isTrigger && c.GetComponentInParent<StrategicTarget2>()?.Airfield != null);
+
+            bool hasPartDamage = false;
+            bool needsRebuild = false;
+            var rootTransform = body.Root.transform;
+            for (int i = 0; i < body.Parts.Length; i++)
+            {
+                var part = body.Parts[i];
+                bool detached = part.WasWing && (part.Wing == null || !part.Wing.transform.IsChildOf(rootTransform));
+                if (detached || part.Damage == null || part.Damage.IsDestroyed)
+                {
+                    hasPartDamage = true;
+                    needsRebuild = true;
+                }
+                else if (part.Damage.HitPoints < part.Damage.MaxHitpoints)
+                {
+                    hasPartDamage = true;
+                }
+            }
+
+            bool clientRequestedRefuel = input.Payload != null && input.Payload.Length == 1 && input.Payload[0] == 1;
+            bool localNeedsFuel = peer == _session.LocalPeerId && AircraftNeedsFuel(aircraft);
+            bool needsRepair = hasPartDamage || needsRebuild || localNeedsFuel
+                || (peer != _session.LocalPeerId && clientRequestedRefuel);
+
+            double now = _inputs.HostTime;
+            double lastRepairAt = _lastAirfieldRepairAt.TryGetValue(peer, out double last) ? last : double.NaN;
+            var rejection = ValidateAirfieldRepair(
+                Scope, peer, player, record, input,
+                aircraft.Data?.Name, atAirfield, needsRepair, now, lastRepairAt, out _);
+            if (rejection != WorldInputRejection.None)
+            {
+                _inputs.Reject(peer, input, rejection);
+                return;
+            }
+
+            try
+            {
+                ApplyHostAircraftRepair(peer, id, record, aircraft, body, needsRebuild, hasPartDamage);
+                _lastAirfieldRepairAt[peer] = now;
+                _inputs.Acknowledge(peer, input);
+                Log.Info("WORLD-COMBAT", $"Airfield repair accepted peer={peer} life={player.LifeId} rebuild={needsRebuild}");
+            }
+            catch (Exception ex)
+            {
+                Log.Warning("WORLD-COMBAT", "Airfield repair failed: " + ex.Message);
+                _inputs.Reject(peer, input, WorldInputRejection.NativeFailure);
+            }
+        }
+
+        private void ApplyHostAircraftRepair(
+            ulong peer,
+            ulong actorId,
+            WorldRecord record,
+            UniAircraft aircraft,
+            DamageBody body,
+            bool needsRebuild,
+            bool hasPartDamage)
+        {
+            if (needsRebuild)
+            {
+                // Reserve the existing same-life factory before changing canonical HP.
+                if (peer == _session.LocalPeerId && RebuildLivingLocalAircraft?.Invoke(record, aircraft) != true)
+                    throw new InvalidOperationException("Cannot start same-life aircraft repair");
+                ClearCombatDamageAttribution(body);
+                var pristine = new WorldDamageState
+                {
+                    Actor = actorId,
+                    Parts = new WorldDamageState.Part[body.Parts.Length],
+                    Attacker = 0,
+                    AttackerPeer = 0,
+                    Weapon = "",
+                    AircraftDestructionReason = WorldDamageState.NoAircraftDestructionReason
+                };
+                for (int i = 0; i < body.Parts.Length; i++)
+                {
+                    var part = body.Parts[i];
+                    int maxHp = part.Damage != null
+                        ? Math.Max(part.InitialMaxHp, part.Damage.MaxHitpoints)
+                        : part.InitialMaxHp;
+                    pristine.Parts[i] = new WorldDamageState.Part
+                    {
+                        Key = part.Key,
+                        Hp = maxHp,
+                        Destroyed = false,
+                        Detached = false
+                    };
+                    part.LastHp = maxHp;
+                    part.LastDestroyed = false;
+                    part.LastDetached = false;
+                }
+
+                byte[] payload = pristine.Serialize();
+                body.LastState = payload;
+                body.LastDamageState = pristine;
+                body.LastPrimaryDestroyed = false;
+                body.HasCaptured = true;
+                if (body.RecordId == 0)
+                    body.RecordId = World.CreateOwned(WorldObjectKind.Damage, record.Owner, record.Life, record.Archetype, payload, cachedParsed: pristine).Id;
+                else if (World.Objects.ContainsKey(body.RecordId))
+                    World.UpdateOwned(body.RecordId, payload, cachedParsed: pristine);
+
+                if (peer != _session.LocalPeerId)
+                    _remotes.RemovePeerForLife(peer, record.Life);
+            }
+            else
+            {
+                if (hasPartDamage)
+                {
+                    if (RecentDamage?.GetSetMethod(true) == null)
+                        throw new InvalidOperationException("Native damage history cannot be reset");
+                    DamagePatch.NetworkDamageDepth++;
+                    try
+                    {
+                        for (int i = 0; i < body.Parts.Length; i++)
+                        {
+                            var damage = body.Parts[i].Damage;
+                            if (damage == null || damage.IsDestroyed) continue;
+                            // CaptureDamage reads every part, including ones that were
+                            // already at full HP, to attribute the last accepted hit.
+                            RecentDamage.SetValue(damage, default(DamageSource));
+                            if (damage.HitPoints < damage.MaxHitpoints)
+                                damage.HitPoints = damage.MaxHitpoints;
+                        }
+                    }
+                    finally
+                    {
+                        DamagePatch.NetworkDamageDepth--;
+                    }
+                    ClearCombatDamageAttribution(body);
+                    body.HasCaptured = false;
+                    body.LastDamageState = null;
+                    body.LastState = null;
+                    CaptureDamage(body);
+                }
+            }
+        }
+
+        /// <summary>
+        /// Host-authoritative aircraft repair (ground or in-flight) through TCAMP's unified
+        /// canonical damage &amp; same-life rebuild pipeline.
+        /// </summary>
+        internal bool HostTryRepairAircraft(ulong peerId, bool allowStructuralRebuild)
+        {
+            if (!Active || !_session.IsHost || peerId == 0)
+                return false;
+            var player = _session.GetPlayer(peerId);
+            if (player == null || !player.IsAlive || player.IsAwaitingRespawn || player.LifeId == 0)
+                return false;
+            if (IsNativeActorRestoring(peerId))
+                return false;
+            if (!_playerObjects.TryGetValue(peerId, out ulong id) || !World.Objects.TryGetValue(id, out var record)
+                || record.Kind != WorldObjectKind.Aircraft || record.Owner != peerId || record.Life != player.LifeId)
+                return false;
+            var aircraft = GetPlayerAircraft(peerId);
+            if (ReferenceEquals(aircraft, null) || aircraft == null
+                || !_damageBodies.TryGetValue(id, out var body) || body.Root == null)
+                return false;
+
+            bool hasPartDamage = false;
+            bool needsRebuild = false;
+            var rootTransform = body.Root.transform;
+            for (int i = 0; i < body.Parts.Length; i++)
+            {
+                var part = body.Parts[i];
+                bool detached = part.WasWing && (part.Wing == null || !part.Wing.transform.IsChildOf(rootTransform));
+                if (detached || part.Damage == null || part.Damage.IsDestroyed)
+                {
+                    hasPartDamage = true;
+                    needsRebuild = true;
+                }
+                else if (part.Damage.HitPoints < part.Damage.MaxHitpoints)
+                {
+                    hasPartDamage = true;
+                }
+            }
+
+            if (needsRebuild && !allowStructuralRebuild)
+                return false;
+            if (!hasPartDamage && !needsRebuild)
+                return true;
+
+            try
+            {
+                ApplyHostAircraftRepair(peerId, id, record, aircraft, body, needsRebuild, hasPartDamage);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Log.Warning("WORLD-COMBAT", $"HostTryRepairAircraft failed peer={peerId}: {ex.Message}");
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// Host-authoritative hull damage injection through TCAMP's canonical damage &amp; death pipeline.
+        /// </summary>
+        internal bool HostTryApplyDamage(ulong victimPeerId, int damageAmount, ulong attackerPeerId, string weaponName)
+        {
+            if (!Active || !_session.IsHost || victimPeerId == 0 || damageAmount <= 0)
+                return false;
+            var victim = _session.GetPlayer(victimPeerId);
+            if (victim == null || !victim.IsAlive || victim.IsAwaitingRespawn || victim.LifeId == 0)
+                return false;
+            if (IsNativeActorRestoring(victimPeerId))
+                return false;
+            if (!_playerObjects.TryGetValue(victimPeerId, out ulong id) || !World.Objects.TryGetValue(id, out var record)
+                || record.Kind != WorldObjectKind.Aircraft || record.Owner != victimPeerId || record.Life != victim.LifeId)
+                return false;
+            if (!_damageBodies.TryGetValue(id, out var body) || body.Root == null
+                || body.Primary == null || body.Primary.IsDestroyed)
+                return false;
+
+            int maxAllowed = Math.Max(1, body.Primary.MaxHitpoints * 2);
+            int clamped = Math.Min(damageAmount, maxAllowed);
+            Target attackerTarget = attackerPeerId != 0 ? GetPlayerAircraft(attackerPeerId)?.Target : null;
+            string cleanWeapon = string.IsNullOrWhiteSpace(weaponName) ? "Mod" : weaponName.Trim();
+            if (cleanWeapon.Length > 48) cleanWeapon = cleanWeapon.Substring(0, 48);
+
+            try
+            {
+                body.Primary.ApplyDamageFromImpact(new DamageSource(
+                    clamped,
+                    int.MaxValue,
+                    0,
+                    0,
+                    attackerTarget,
+                    null,
+                    body.Primary.transform.position,
+                    attackerPeerId != 0,
+                    cleanWeapon));
+                CaptureDamage(body);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Log.Warning("WORLD-COMBAT", $"HostTryApplyDamage failed victim={victimPeerId}: {ex.Message}");
+                return false;
+            }
+        }
+
+        private static void ClearCombatDamageAttribution(DamageBody body)
+        {
+            body.LastAttacker = 0;
+            body.LastWeapon = null;
+            body.LastHitAt = 0;
+            body.LastAiAttackerName = null;
+            body.LastAiWeapon = null;
+            body.LastAiHitAt = 0;
+            body.HasAiHit = false;
+            body.TookCombatDamage = false;
+            body.WasCriticallyDamaged = false;
+            body.RecentAttackers?.Clear();
+        }
+
+        private static bool AircraftNeedsFuel(UniAircraft aircraft)
+        {
+            var fuel = aircraft?.Fuel;
+            if (fuel == null) return false;
+            if (fuel.MaxFuelWeightKg > 0f && fuel.CurrentFuelWeightKg < fuel.MaxFuelWeightKg * 0.995f)
+                return true;
+            if (fuel.ExternalTanks != null)
+            {
+                foreach (var tank in fuel.ExternalTanks)
+                {
+                    if (tank != null && tank.MaxFuelWeightKg > 0f && tank.CurrentFuelWeightKg < tank.MaxFuelWeightKg * 0.995f)
+                        return true;
+                }
+            }
+            return false;
+        }
+
+        private static void RefillAircraftFuel(UniAircraft aircraft)
+        {
+            var fuel = aircraft?.Fuel;
+            if (fuel == null) return;
+            if (fuel.MaxFuelWeightKg > 0f)
+                fuel.CurrentFuelWeightKg = fuel.MaxFuelWeightKg;
+            if (fuel.ExternalTanks != null)
+            {
+                foreach (var tank in fuel.ExternalTanks)
+                {
+                    if (tank != null && tank.MaxFuelWeightKg > 0f)
+                        tank.CurrentFuelWeightKg = tank.MaxFuelWeightKg;
+                }
+            }
         }
     }
 }

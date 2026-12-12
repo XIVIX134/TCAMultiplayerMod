@@ -343,7 +343,7 @@ namespace TCAMultiplayer.Tests
             RoundTripReverse(recordFrame, 1400);
             var chunkScope = new ModSyncMessage { Session = 1, Client = Guid.NewGuid().ToString("N"),
                 Offer = Guid.NewGuid().ToString("N"), Operation = Guid.NewGuid().ToString("N"), File = 0, Chunk = 0 };
-            var chunkFrame = ModSyncProtocol.Chunk(chunkScope, Data(ModProfileManifest.ChunkBytes));
+            var chunkFrame = ModSyncProtocol.Chunk(chunkScope, Data(ModProfileManifest.ChunkBytes), allowCompress: false);
             Assert.AreEqual(65606, chunkFrame.Length);
             Assert.AreEqual(ModProfileManifest.ChunkBytes, ModSyncProtocol.ReadChunk(chunkFrame).Data.Length);
             RoundTripReverse(chunkFrame, 1400);

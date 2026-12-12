@@ -35,7 +35,7 @@ namespace TCAMultiplayer.Sync
             return true;
         }
 
-        private bool TryGetCurrentAircraftRecord(ulong peer, out WorldRecord record, out WorldActorState state)
+        internal bool TryGetCurrentAircraftRecord(ulong peer, out WorldRecord record, out WorldActorState state)
         {
             record = null; state = null;
             var player = _session.GetPlayer(peer);

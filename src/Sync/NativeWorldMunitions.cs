@@ -36,6 +36,7 @@ namespace TCAMultiplayer.Sync
         private int _releasingStation;
         private WorldInput _releaseInput;
         private bool _materializingMunition;
+        internal bool IsMaterializingReplica => _materializingMunition;
         private static Action<Store> _captureMunitionAllocation;
         private static readonly AccessTools.FieldRef<Munition, PhysicMaterial> MunitionImpactMaterial = AccessTools.FieldRefAccess<Munition, PhysicMaterial>("impactMaterial");
         private static readonly AccessTools.FieldRef<Bomblet, PhysicMaterial> BombletImpactMaterial = AccessTools.FieldRefAccess<Bomblet, PhysicMaterial>("impactMaterial");

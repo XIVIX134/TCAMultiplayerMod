@@ -6,6 +6,35 @@ All notable changes to TCAMP are tracked here.
 
 - Add new changes here before running `.\scripts\Release-Version.ps1`.
 
+## v1.1.0-T - 2026-12-12
+
+**Targets Tiny Combat Arena 0.18.2.1T (Steam `testers` branch, build 25143682).** Every player in the lobby must install this update (`v1.0.0-T` through `v1.0.2-T` installs automatically check for updates on launch).
+
+### Added
+
+- **Public Multiplayer Modding API**
+  - Mod authors can now add custom rules to **Mission Settings**, give pilots extra options under **Your Aircraft & Loadout**, and display in-flight HUD messages.
+  - Create shared objectives, track everyone's progress, and award points on the `TAB` scoreboard.
+  - Sync settings and player data with late joiners and reconnecting pilots, and send custom messages that expire when a mission ends, a pilot respawns, or a loadout changes.
+  - Track joins, disconnects, respawns and rearms, check aircraft damage, ammo and scores, and request aircraft changes from the host.
+  - Plugins can require matching versions and gameplay settings when joining a lobby. Players still install BepInEx plugins separately from Mod Sync.
+- **Modding Guide & Example Plugin** — Added a [step-by-step guide](https://github.com/XIVIX134/TCAMultiplayerMod/blob/v1.1.0-T/docs/modding-api.md) to building your first multiplayer plugin. The [Flight Goals example](https://github.com/XIVIX134/TCAMultiplayerMod/blob/v1.1.0-T/examples/FlightGoals/FlightGoals.cs) lets the host choose a `+50` or `+100` point bonus for the pilot who completes a shared Campaign objective.
+- **Mod Sync Download Speed & ETA** — The Mod Sync screen now shows your current download speed and estimated time remaining alongside the progress bar.
+
+### Improved
+
+- **Faster Steam & Direct IP Mod Sync**
+  - Direct IP now requests several parts of a file at once so high-ping downloads spend less time waiting for the host to respond.
+  - Steam hosts now adjust upload speeds separately for each joining player based on their ping and connection quality.
+  - Moved file reads, compression and verification into the background. Mod Sync now sends compressed data only when it saves bandwidth.
+
+### Fixed
+
+- **Steam Lobby Join Failures** — Fixed an issue where you couldn't join a valid lobby if Steam hadn't finished looking up the lobby owner.
+- **Stalled Mod Sync Downloads After Reconnecting** — Fixed Steam downloads getting stuck after a connection drop. Mod Sync now resumes without downloading the parts it already verified.
+- **Cancelled Downloads Restarting** — Fixed delayed messages from an earlier download restarting Mod Sync after you pressed `CANCEL JOIN` or interrupting a new download.
+- **Corrupted Mod Cache Files** — Mod Sync now replaces damaged files that previously blocked the download and reuses the repaired files the next time you join.
+
 ## v1.0.2-T - 2026-12-02
 
 **Targets Tiny Combat Arena 0.18.2.1T (Steam `testers` branch, build 25143682).** Every player in the lobby must install this update (`v1.0.0-T` and `v1.0.1-T` installs will update automatically on launch).

@@ -113,6 +113,10 @@ namespace TCAMultiplayer.Protocol
         WorldInputResult = 117,
         WorldStateBatch = 118,
         WorldPoseInput = 119,
+
+        // Public Modding API scoped custom mod channel and synced property envelopes.
+        ModApiMessage = 120,
+        ModApiProperties = 121,
     }
 
     /// <summary>

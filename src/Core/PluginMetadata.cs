@@ -20,7 +20,8 @@ namespace TCAMultiplayer.Core
             // Catalog approval can add game builds without recompiling this DLL. Admission must still
             // identify the actual running game rather than the original compile-time target, and
             // requires an exact TCAMP version match so older/newer mod versions never mix in a lobby.
-            return "TCAMP/" + ReleaseMetadata.Version + "/" + ReleaseMetadata.NetworkRevision + "/" + gameVersion + "/" + moduleId.ToString("D");
+            string baseVersion = "TCAMP/" + ReleaseMetadata.Version + "/" + ReleaseMetadata.NetworkRevision + "/" + gameVersion + "/" + moduleId.ToString("D");
+            return Api.ModHandshakeRegistry.AppendToNetworkVersion(baseVersion);
         }
 
         public static bool SupportsGameBuild(string gameVersion, System.Guid moduleId)

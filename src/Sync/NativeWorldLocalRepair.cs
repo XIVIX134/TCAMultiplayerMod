@@ -94,7 +94,7 @@ namespace TCAMultiplayer.Sync
             view.Application.Invalidate(); _viewSchedule.Changed(record.Id, record.Kind);
         }
 
-        private bool IsNativeActorRestoring(ulong peer)
+        internal bool IsNativeActorRestoring(ulong peer)
         {
             if (IsNativeActorRestorePending(peer)) return true;
             if (!_session.IsHost || !TryGetCurrentAircraftRecord(peer, out var record, out var state)) return false;

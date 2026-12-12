@@ -193,6 +193,8 @@ namespace TCAMultiplayer
             _connection.OnSessionCreated += OnSessionCreated;
             _connection.OnSessionEnded += OnSessionEnded;
             _connection.OnConnectionFailed += OnConnectionFailed;
+            Api.ModHandshakeRegistry.Changed += RefreshModVersionConfig;
+            RefreshModVersionConfig();
             _presence = new MultiplayerRichPresence();
 
             if (ModConfig.GetTransportType() == Core.TransportType.SteamLobby && Steamworks.SteamClient.IsValid)
@@ -345,6 +347,7 @@ namespace TCAMultiplayer
             SafeSubsystemTick("campaignPvE", () => _campaignPvE?.Update(dt)); ts = Accum("campaignPvE", ts);
             SafeSubsystemTick("localRepair", TickLocalAircraftRepair);
             SafeSubsystemTick("worldSync", () => _world?.Update(dt));        ts = Accum("worldSync", ts);
+            SafeSubsystemTick("modApi", Api.TcampApi.Tick);
             SafeSubsystemTick("respawn", () => _respawnManager?.Update());   ts = Accum("respawn", ts);
 
             var localAircraft = _spawnManager?.LocalAircraft;
@@ -1209,6 +1212,7 @@ namespace TCAMultiplayer
 
             _eventBridge.Subscribe();
             _aircraftSpawner.IsFriendlyPeer = peerId => session.ArePlayersOnSameTeam(session.LocalPeerId, peerId);
+            _aircraftSpawner.GetPeerLifeId = peerId => session.GetPlayer(peerId)?.LifeId ?? 0;
             _remoteManager = new RemoteAircraftManager(session, _aircraftSpawner, _originService);
             _stateReader = new LocalAircraftStateReader(_originService);
             _modManifest = new ModManifestCollector(session, _connection, router);
@@ -1373,6 +1377,8 @@ namespace TCAMultiplayer
             _scoreTracker.RemoteDeathReported = _world.HandleRemoteDeathReport;
             _campaignEntities.TargetIdResolver = _world.ResolveTargetId;
             _campaignEntities.TargetResolver = _world.ResolveTarget;
+            Api.TcampApi.BindSession(session, _connection, _spawnManager, _remoteManager, _world,
+                _scoreTracker, _campaignEntities, _originService, _modManifest);
             Log.Info(Tag, "Session systems wired up");
         }
 
@@ -2980,6 +2986,8 @@ namespace TCAMultiplayer
             }
 
             // Clear UI references to disposed systems and prevent stale lobby UI after host loss.
+            Api.TcampApi.UnbindSession();
+            if (_aircraftSpawner != null) _aircraftSpawner.GetPeerLifeId = null;
             _menu?.HandleSessionEnded();
             _respawnScreen?.HideForSessionEnd();
 
@@ -3055,6 +3063,14 @@ namespace TCAMultiplayer
 
         // ── Shutdown ────────────────────────────────────────────────────
 
+        private void RefreshModVersionConfig()
+        {
+            if (_connection?.Config == null) return;
+            _connection.Config.ModVersion = PluginMetadata.NetworkVersionFor(
+                Application.version,
+                typeof(UniAircraft).Assembly.ManifestModule.ModuleVersionId);
+        }
+
         public void Shutdown()
         {
             TeardownSession();
@@ -3070,6 +3086,7 @@ namespace TCAMultiplayer
                 _connection.OnSessionEnded -= OnSessionEnded;
                 _connection.OnConnectionFailed -= OnConnectionFailed;
             }
+            Api.ModHandshakeRegistry.Changed -= RefreshModVersionConfig;
             // Dispose the active transport (may differ from the original if SetTransport was called)
             var activeTransport = _connection?.Transport;
             _connection?.Dispose();

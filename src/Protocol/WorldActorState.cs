@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 
 namespace TCAMultiplayer.Protocol
@@ -20,6 +21,8 @@ namespace TCAMultiplayer.Protocol
         // rearm and living reconnect; zero means no completed prefix yet.
         internal uint GunInputSequence, CountermeasureInputSequence, ReleaseInputSequence;
         internal WorldStoreSlot[] Stores = Array.Empty<WorldStoreSlot>();
+        // Optional shared reserve per store type. Published dictionaries are immutable.
+        internal Dictionary<string, int> StoreReserves;
         internal bool RadarActive;
         internal ulong RadarTarget;
 
@@ -48,6 +51,7 @@ namespace TCAMultiplayer.Protocol
             CountermeasureInputSequence = CountermeasureInputSequence,
             ReleaseInputSequence = ReleaseInputSequence,
             Stores = Stores,
+            StoreReserves = StoreReserves,
             RadarActive = RadarActive,
             RadarTarget = RadarTarget
         };
@@ -157,6 +161,7 @@ namespace TCAMultiplayer.Protocol
             if (RadarActive) flags |= 0x04;
             if (RadarTarget != 0) flags |= 0x08;
             if (!string.IsNullOrEmpty(Motion.AircraftType)) flags |= 0x10;
+            if (StoreReserves != null) flags |= 0x20;
             writer.Write(flags);
             writer.WriteVarUInt32(LoadoutEpoch);
             writer.Write(Loadout ?? "");
@@ -192,6 +197,15 @@ namespace TCAMultiplayer.Protocol
                     writer.Write((short)Math.Max(short.MinValue, Math.Min(short.MaxValue, Stores[i].Count)));
                 }
             }
+            if (StoreReserves != null)
+            {
+                writer.Write((byte)StoreReserves.Count);
+                foreach (var entry in StoreReserves)
+                {
+                    writer.Write(entry.Key);
+                    writer.WriteVarUInt32((uint)entry.Value);
+                }
+            }
             if ((flags & 0x08) != 0) writer.WriteVarUInt64(RadarTarget);
             writer.WriteVarUInt64(Motion.PlayerId);
             writer.WriteVarUInt32(Motion.SequenceNumber);
@@ -213,6 +227,13 @@ namespace TCAMultiplayer.Protocol
                 || ReleaseInputSequence != other.ReleaseInputSequence
                 || RadarActive != other.RadarActive || RadarTarget != other.RadarTarget)
                 return false;
+            if (!ReferenceEquals(StoreReserves, other.StoreReserves))
+            {
+                if (StoreReserves == null || other.StoreReserves == null || StoreReserves.Count != other.StoreReserves.Count)
+                    return false;
+                foreach (var entry in StoreReserves)
+                    if (!other.StoreReserves.TryGetValue(entry.Key, out int reserve) || reserve != entry.Value) return false;
+            }
             int len = Stores?.Length ?? 0;
             if (len != (other.Stores?.Length ?? 0)) return false;
             for (int i = 0; i < len; i++)
@@ -232,7 +253,7 @@ namespace TCAMultiplayer.Protocol
             try
             {
                 byte flags = reader.ReadByte();
-                if ((flags & ~0x1F) != 0) return null;
+                if ((flags & ~0x3F) != 0) return null;
                 var state = new WorldActorState
                 {
                     Alive = (flags & 0x01) != 0,
@@ -277,6 +298,20 @@ namespace TCAMultiplayer.Protocol
                         var slot = new WorldStoreSlot { Station = station, Type = typeTable[typeIdx], Count = slotCount };
                         if (slot.Station < 0 || slot.Station > 128 || slot.Count < 0 || slot.Count > 256 || !stations.Add(slot.Station)) return null;
                         state.Stores[i] = slot;
+                    }
+                }
+                if ((flags & 0x20) != 0)
+                {
+                    int types = reader.ReadByte();
+                    if (types > 64) return null;
+                    state.StoreReserves = new Dictionary<string, int>(types, StringComparer.Ordinal);
+                    for (int i = 0; i < types; i++)
+                    {
+                        string type = reader.ReadString();
+                        uint reserve = reader.ReadVarUInt32();
+                        if (type.Length == 0 || type.Length > 128 || reserve > 100000 || state.StoreReserves.ContainsKey(type))
+                            return null;
+                        state.StoreReserves.Add(type, (int)reserve);
                     }
                 }
                 if ((flags & 0x08) != 0) state.RadarTarget = reader.ReadVarUInt64();

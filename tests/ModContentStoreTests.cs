@@ -69,6 +69,31 @@ namespace TCAMP.Tests
             Assert.IsTrue(client.Verified(file));
             CollectionAssert.IsEmpty(new ModContentStore(client.Root).MissingChunks(file, CancellationToken.None));
         }
+        [Test] public void DownloadRepairsAnExistingCorruptSingleChunkAndReusesItOnRejoin()
+        {
+            var file = Capture().Files.Single(f => f.Path == "Mod.json");
+            var client = new ModContentStore(Path.Combine(_root, "client-cache"));
+            var bytes = _store.ReadChunk(file, 0);
+            client.StoreChunk(file, 0, bytes, CancellationToken.None);
+            File.WriteAllBytes(client.BlobPath(file.Sha256), new byte[bytes.Length]);
+            CollectionAssert.AreEqual(new[] { 0 }, client.MissingChunks(file, CancellationToken.None));
+            client.BeginTransferBatch();
+            try { client.StoreChunk(file, 0, bytes, CancellationToken.None); }
+            finally { client.EndTransferBatch(); }
+            Assert.IsTrue(client.Verified(file));
+            CollectionAssert.IsEmpty(new ModContentStore(client.Root).MissingChunks(file, CancellationToken.None));
+        }
+
+        [Test] public void PreflightSeesSpaceUsedByAnotherStoreAfterTheFirstTransfer()
+        {
+            var profile = Capture();
+            var client = new ModContentStore(Path.Combine(_root, "client-cache"), profile.TotalBytes * 2 + 16);
+            client.Preflight(profile);
+            var other = new ModContentStore(client.Root);
+            other.SaveManifest(profile);
+            Assert.Throws<IOException>(() => client.Preflight(profile));
+        }
+
         [Test] public void BadChunkAndCancelledWriteNeverBecomeVerifiedContent()
         {
             var file = Capture().Files.Single(f => f.Path == "data.bin"); var client = new ModContentStore(Path.Combine(_root, "client-cache"));
